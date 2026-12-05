@@ -1,0 +1,26 @@
+<section class="target-card" style="border:2px solid var(--fg,#1f2a37);border-radius:12px;padding:14px 18px;margin:12px 0;max-width:760px">
+  <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">
+    <strong style="font-size:1.2em">{{ card.archive.name }}</strong>
+    <span class="mono" title="fingerprint: genesis, channel, book, identity">{{ card.fingerprint }}</span>
+  </div>
+  <table class="mono" style="margin-top:8px">
+    <tr><th style="text-align:left;padding-right:16px">Chain</th>
+      <td>{{ card.archive.permalink_host or "no permalink host" }} · {{ card.archive.genesis_short or "genesis not known" }}</td></tr>
+    <tr><th style="text-align:left">Acting as</th>
+      <td>{{ card.identity.name }}{% if card.identity.address_short %} <span class="faint">{{ card.identity.address_short }}</span>{% endif %}</td></tr>
+    <tr><th style="text-align:left">Project</th>
+      <td>{% if card.project %}{{ card.project.project_id }}{% if card.project.project_uuid_short %} <span class="faint">{{ card.project.project_uuid_short }}</span>{% endif %}{% if card.project.roles %} · {{ card.project.roles | join(", ") }}{% endif %}{% else %}<span class="faint">not recorded</span>{% endif %}</td></tr>
+    <tr><th style="text-align:left">Data book</th>
+      <td>ch{{ card.data_book.channel }} · {{ card.data_book.uuid_short }} · {{ card.data_book.label or "no label" }}</td></tr>
+    <tr><th style="text-align:left">Code book</th>
+      <td>{% if card.code_book %}ch{{ card.code_book.channel }} · {{ card.code_book.uuid_short }}{% else %}<span class="faint">no code book known</span>{% endif %}</td></tr>
+    {% if card.folder %}
+    <tr><th style="text-align:left">Folder</th><td>{{ card.folder.path }}</td></tr>
+    {% if card.folder.permalink %}<tr><th style="text-align:left">Permalink</th><td>{{ card.folder.permalink }}</td></tr>{% endif %}
+    {% endif %}
+    {% if card.action %}<tr><th style="text-align:left">Action</th><td>{{ card.action }}</td></tr>{% endif %}
+  </table>
+  {% for w in card.warnings %}
+  <p class="mono" style="color:var(--danger);margin:6px 0 0">⚠ {{ w }}</p>
+  {% endfor %}
+</section>

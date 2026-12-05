@@ -1,0 +1,82 @@
+"""Graph routes: the predicate vocabulary, add-edge (staged, user-approved), edges-of,
+cache rebuild, and the graph page."""
+from __future__ import annotations
+
+from typing import Optional
+
+from fastapi import FastAPI, Form
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from .graph import GraphService, predicate_groups
+from .session import JoinError
+
+
+def _err(e: JoinError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"error": str(e)})
+
+
+def mount_graph(app: FastAPI, svc: GraphService) -> None:
+    @app.get("/graph/{archive}/{book}", response_class=HTMLResponse)
+    def graph_page(archive: str, book: str) -> HTMLResponse:
+        return app.state.render("graph.html", archive=archive, book=book)
+
+    @app.get("/map/{archive}/{book}", response_class=HTMLResponse)
+    def map_page(archive: str, book: str) -> HTMLResponse:
+        """The channel's map: every record that links or is linked, drawn as one graph."""
+        return app.state.render("map.html", archive=archive, book=book)
+
+    @app.get("/api/archives/{archive}/books/{book}/graph/map")
+    def channel_map(archive: str, book: str):
+        try:
+            return svc.channel_map(archive, book)
+        except JoinError as e:
+            return _err(e)
+
+    @app.get("/api/graph/predicates")
+    def predicates():
+        return predicate_groups()
+
+    @app.get("/api/archives/{archive}/books/{book}/graph")
+    def edges_of(archive: str, book: str, path: str):
+        try:
+            return svc.edges_of(archive, book, path)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/archives/{archive}/books/{book}/graph/edge")
+    def add_edge(archive: str, book: str, path: str = Form(...), predicate: str = Form(...),
+                 target_path: str = Form(...), valid_from: str = Form("")):
+        try:
+            return svc.add_edge(archive, book, path, predicate, target_path,
+                                valid_from or None)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/archives/{archive}/books/{book}/graph/edge/remove")
+    def remove_edge(archive: str, book: str, path: str = Form(...), predicate: str = Form(...),
+                    target_path: str = Form(...), valid_from: str = Form("")):
+        try:
+            return svc.remove_edge(archive, book, path, predicate, target_path, valid_from or None)
+        except JoinError as e:
+            return _err(e)
+
+    @app.get("/api/archives/{archive}/books/{book}/graph/candidate")
+    def candidate(archive: str, book: str, path: str, kuri: Optional[str] = None):
+        try:
+            return svc.candidate(archive, book, path, kuri)
+        except JoinError as e:
+            return _err(e)
+
+    @app.get("/api/archives/{archive}/books/{book}/graph/backlinks")
+    def backlink_state(archive: str, book: str):
+        try:
+            return svc.backlink_state(archive, book)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/archives/{archive}/books/{book}/graph/rebuild")
+    def rebuild(archive: str, book: str):
+        try:
+            return svc.rebuild(archive, book)
+        except JoinError as e:
+            return _err(e)

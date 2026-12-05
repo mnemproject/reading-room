@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}QR cards{% endblock %}
+{% block content %}
+<div class="qr-screen">
+  <h1>QR cards</h1>
+  <p class="sub mono">{{ archive }} / {{ book }} ·
+    <a href="/browse/{{ archive }}/{{ book }}">← browse</a> ·
+    <a href="/review/{{ archive }}/{{ book }}">review &amp; push →</a></p>
+  <p class="sub">A QR card is a placeholder for files you will upload later. Each card gets its own folder in
+    this book and a QR of its <b>permalink</b>, which never changes. A scan goes wherever the card says: to its
+    upload while it is open, then to the IPFS copy or the original URL of what it holds.</p>
+
+  <div class="qr-base" id="qr-base">
+    <span class="eyebrow">cards point at</span>
+    <span class="mono" id="qr-base-url">…</span>
+    <span class="chip">this archive's permalink</span>
+  </div>
+
+  <div class="qr-layout" id="qr-layout">
+    <span class="eyebrow">sheet</span>
+    <label>paper <select id="qr-paper" class="mono"></select></label>
+    <label>layout <select id="qr-lay" class="mono"></select></label>
+    <label>start at label <input type="number" id="qr-start" min="1" value="1" class="mono" style="width:56px"></label>
+    <span class="faint" id="qr-lay-info"></span>
+  </div>
+
+  <form id="qr-make" class="qr-make">
+    <label>cards <input type="number" name="count" min="1" max="200" value="8" class="mono" style="width:64px"></label>
+    <label>title <input name="title" maxlength="80" placeholder="optional — e.g. Family map, Nov 2026" style="width:280px"></label>
+    <button class="primary">Make cards</button>
+    <span class="mono faint" id="qr-note"></span>
+  </form>
+</div>
+
+<section class="qr-print-area">
+  <div class="qr-screen qr-sheet-head">
+    <h2 id="qr-sheet-title">Sheet</h2>
+    <select id="qr-batch" class="mono"></select>
+    <button type="button" class="primary" id="qr-print">Print sheet</button>
+    <button type="button" class="secondary" id="qr-pdf">Download PDF</button>
+    <span class="faint" id="qr-staged-note"></span>
+  </div>
+  <div class="qr-sheet" id="qr-sheet"></div>
+</section>
+
+<div class="qr-screen">
+  <h2 style="margin-top:24px">All cards</h2>
+  <table class="qr-table"><thead><tr><th>card</th><th>title</th><th>state</th><th>a scan goes to</th><th></th></tr></thead>
+    <tbody id="qr-rows"></tbody></table>
+
+  <form id="qr-edit" class="qr-edit" hidden>
+    <div class="eyebrow">edit card <span class="mono" id="qr-edit-id"></span></div>
+    <label>title <input name="label" maxlength="80"></label>
+    <label>IPFS CIDs <input name="ipfs" class="mono" placeholder="bafy… (space or comma separated)"></label>
+    <label>original URL <input name="original_url" class="mono" placeholder="https://…"></label>
+    <label>a scan goes to
+      <select name="redirect_to"><option value="upload">upload (open card)</option>
+        <option value="ipfs">the IPFS copy</option><option value="original_url">the original URL</option></select></label>
+    <div><button class="primary">Stage the change</button> <button type="button" class="secondary" id="qr-edit-cancel">cancel</button></div>
+    <p class="faint">The printed permalink does not change. This edits the card's record, which you push in review.
+      To fill the card with a new file, upload into its folder (<span class="mono" id="qr-edit-folder"></span>) from browse.</p>
+  </form>
+
+  <form id="qr-attach" class="qr-edit" hidden>
+    <div class="eyebrow">attach something already in this book</div>
+    <label>path <input name="target" class="mono" required placeholder="/photos/2026/map.jpg.yobj"></label>
+    <p class="faint">The card then stands for that record. Its IPFS CID and original URL are taken from the record
+      when it has them; otherwise fill them in above.</p>
+    <div><button class="primary">Attach</button></div>
+  </form>
+
+  <div id="qr-lock" class="qr-edit" hidden>
+    <div class="eyebrow">lock</div>
+    <p class="faint">Locking stages the card's <b>final</b> record. After that nothing about the card can change, and
+      a reprint carries its CID and original URL in the QR. A change after that is a new card.</p>
+    <div><button type="button" class="danger" id="qr-lock-btn">Lock this card</button></div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>window.QR = {archive: {{ archive | tojson }}, book: {{ book | tojson }}};</script>
+<script src="{{ static('qrcards.js') }}"></script>
+{% endblock %}

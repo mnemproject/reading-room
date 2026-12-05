@@ -1,0 +1,15 @@
+{
+  "name": "mnem-taxonomies",
+  "version": "1.1.0",
+  "description": "manifest of all mnem book-type taxonomies \u2014 a book's folder convention (named folders, ytype->folder routing, per-folder shard strategy, placement rules) as versioned data, one per book TYPE",
+  "book_types": [
+    {
+      "name": "inventoryBook",
+      "label": "Inventory Book",
+      "description": "The operator's infrastructure custody graph + the custodian's operational record \u2014 33 folders of sealed yObjs, folder decided by function (ytype), per-folder shard strategy; infrastructure folders flagged for the census.",
+      "version": "1.1.0",
+      "permalink": "https://mnemproject.net/taxonomies/inventoryBook/1.1.0/inventoryBook.taxonomy.json",
+      "latest": "https://mnemproject.net/taxonomies/inventoryBook/latest.taxonomy.json"
+    }
+  ]
+}

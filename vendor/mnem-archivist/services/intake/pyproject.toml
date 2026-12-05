@@ -1,0 +1,19 @@
+[project]
+name = "mnem-intake"
+version = "0.0.1"
+description = "Onboarding intake: the public, keyless Packet-1 front door (join_request/join_response)"
+requires-python = ">=3.11"
+
+# Core needs mnem-content (join packet types + schema validation). Live adds the GCS store + sr25519
+# self-sig verify; api serves the HTTP surface. Unit tests run offline with an in-memory store + fakes.
+[project.optional-dependencies]
+live = ["google-cloud-storage>=2.14", "substrate-interface>=1.7"]
+api = ["fastapi>=0.110", "uvicorn>=0.27"]
+test = ["pytest>=8", "fastapi>=0.110", "httpx>=0.27", "jsonschema>=4", "blake3>=0.4", "cryptography>=42"]
+
+[tool.setuptools]
+packages = ["intake"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,36 @@
+[project]
+name = "mnem-index"
+version = "0.0.1"
+description = "Lookup-path index (control plane): path→kuri resolution + root_kuri, a rebuildable cache"
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.110", "uvicorn[standard]>=0.30"]  # uvicorn runs build_index_app (the HTTP runtime)
+
+[project.optional-dependencies]
+# jsonschema / cryptography / blake3: NOT direct imports of this package — they ride the SIBLINGS
+# tests/conftest.py puts on sys.path (`physical` → jsonschema, `content.crypto` → cryptography,
+# `content.store` → blake3), because the index's tests project from a REAL content book rather than from
+# hand-written index rows. The sibling packages are made importable by path rather than installed, but their
+# third-party deps still have to be in the venv, so the test extra has to carry them (exactly as
+# services/physical and services/bootstrap already do). Omitting them is not a degraded run: without
+# jsonschema/cryptography a fresh `pip install -e '.[test]'` errors out 7 test modules at COLLECTION and
+# reports "1 skipped" — everything bar one test never gets to execute. blake3 does not show up there and has
+# to be declared anyway: content.store imports it LAZILY inside _kuri (deliberately, to keep the dep off
+# non-hashing import paths), so its absence passes collection and then fails 28 tests at run time.
+test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.0", "cryptography>=42", "blake3>=0.4"]
+# `live` — the index runtime connects to a REAL chain (index.runtime.main -> mnembook.connect) for the
+# read-ACL, so serving against a real node needs the chain client. `ops/setup.sh` installs it.
+live = ["substrate-interface>=1.7"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+# Only `index` is the importable package. Pin it explicitly so setuptools' flat-layout
+# auto-discovery doesn't trip on the sibling `deploy/` dir (App Engine app.yaml/index.yaml,
+# no .py) — "Multiple top-level packages discovered: ['index', 'deploy']" breaks `pip install -e`.
+[tool.setuptools]
+packages = ["index"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

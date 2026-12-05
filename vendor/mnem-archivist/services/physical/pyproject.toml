@@ -1,0 +1,17 @@
+[project]
+name = "mnem-physical"
+version = "0.0.1"
+description = "Physical layer: machine / hardware_wallet / network_policy yType drafts + validator"
+requires-python = ">=3.11"
+# blake3: the inventory book shards addresses/credentials by blake3(address) (Phase 3b).
+dependencies = ["jsonschema>=4.0", "blake3>=0.4"]
+
+[project.optional-dependencies]
+# cryptography: the persisted-inventory tests build a REAL content stack (Archiver seals via content.crypto),
+# so the inventory book's restart-survival is exercised end-to-end (not against a fake). The sibling
+# `content`/`index` packages are made importable by tests/conftest.py (sys.path), not installed here.
+test = ["pytest>=8", "jsonschema>=4.0", "qrcode[pil]>=7", "blake3>=0.4", "cryptography>=42"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,26 @@
+{
+  "name": "anthropic-api",
+  "date": "2026-11-03",
+  "currency": "USD",
+  "about": "Anthropic first-party API list prices. Token rates are US dollars per million tokens, which is the same number as micro-dollars per token; web_search is US dollars per thousand searches. cache_write_5m and cache_write_1h are the 5-minute and 1-hour prompt-cache write rates. `fast` holds the rates for replies made with speed=fast; a model without it leaves a fast reply unpriced. `above` holds the rates for a request whose prompt (input + cache write + cache read) is longer than `above.tokens`. A model not listed here is unpriced: its replies keep their tokens and carry no cost. Change a rate by adding a NEW table with a new date; a saved record names the table it used and is never repriced.",
+  "models": {
+    "claude-fable-5-2":  {"input": 8.0,  "cache_write_5m": 10.0,  "cache_write_1h": 16.0, "cache_read": 0.20, "output": 40.0, "web_search": 10.0,
+                          "fast": {"input": 16.0, "cache_write_5m": 20.0, "cache_write_1h": 32.0, "cache_read": 0.40, "output": 80.0}},
+    "claude-mythos-5-2": {"input": 8.0,  "cache_write_5m": 10.0,  "cache_write_1h": 16.0, "cache_read": 0.20, "output": 40.0, "web_search": 10.0},
+    "claude-fable-5-1":  {"input": 10.0, "cache_write_5m": 12.5,  "cache_write_1h": 20.0, "cache_read": 0.25, "output": 50.0, "web_search": 10.0},
+    "claude-mythos-5-1": {"input": 10.0, "cache_write_5m": 12.5,  "cache_write_1h": 20.0, "cache_read": 0.25, "output": 50.0, "web_search": 10.0},
+    "claude-fable-5":    {"input": 10.0, "cache_write_5m": 12.5,  "cache_write_1h": 20.0, "cache_read": 1.00, "output": 50.0, "web_search": 10.0},
+    "claude-opus-5-5":   {"input": 4.0,  "cache_write_5m": 5.0,   "cache_write_1h": 8.0,  "cache_read": 0.20, "output": 20.0, "web_search": 10.0,
+                          "fast": {"input": 8.0, "cache_write_5m": 10.0, "cache_write_1h": 16.0, "cache_read": 0.40, "output": 40.0}},
+    "claude-opus-5":     {"input": 5.0,  "cache_write_5m": 6.25,  "cache_write_1h": 10.0, "cache_read": 0.50, "output": 25.0, "web_search": 10.0},
+    "claude-opus-4-8":   {"input": 5.0,  "cache_write_5m": 6.25,  "cache_write_1h": 10.0, "cache_read": 0.50, "output": 25.0, "web_search": 10.0},
+    "claude-opus-4-7":   {"input": 5.0,  "cache_write_5m": 6.25,  "cache_write_1h": 10.0, "cache_read": 0.50, "output": 25.0, "web_search": 10.0},
+    "claude-opus-4-6":   {"input": 5.0,  "cache_write_5m": 6.25,  "cache_write_1h": 10.0, "cache_read": 0.50, "output": 25.0, "web_search": 10.0},
+    "claude-sonnet-5-5": {"input": 2.0,  "cache_write_5m": 2.5,   "cache_write_1h": 4.0,  "cache_read": 0.10, "output": 10.0, "web_search": 10.0},
+    "claude-sonnet-5":   {"input": 2.0,  "cache_write_5m": 2.5,   "cache_write_1h": 4.0,  "cache_read": 0.20, "output": 10.0, "web_search": 10.0},
+    "claude-sonnet-4-6": {"input": 3.0,  "cache_write_5m": 3.75,  "cache_write_1h": 6.0,  "cache_read": 0.30, "output": 15.0, "web_search": 10.0},
+    "claude-haiku-5-5":  {"input": 0.10, "cache_write_5m": 0.125, "cache_write_1h": 0.20, "cache_read": 0.01, "output": 0.50, "web_search": 10.0,
+                          "above": {"tokens": 100000, "input": 0.50, "cache_write_5m": 0.625, "cache_write_1h": 1.0, "cache_read": 0.05, "output": 2.50}},
+    "claude-haiku-4-5":  {"input": 1.0,  "cache_write_5m": 1.25,  "cache_write_1h": 2.0,  "cache_read": 0.10, "output": 5.0,  "web_search": 10.0}
+  }
+}

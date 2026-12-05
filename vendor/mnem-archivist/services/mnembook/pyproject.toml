@@ -1,0 +1,14 @@
+[project]
+name = "mnem-mnembook"
+version = "0.0.1"
+description = "mnembook client: channel lifecycle + arikuri (content) placement on the metarium pallet"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+live = ["substrate-interface>=1.7"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

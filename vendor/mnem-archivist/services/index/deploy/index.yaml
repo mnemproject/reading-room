@@ -1,0 +1,131 @@
+# Datastore composite indexes for the index service.
+# The bounded children() query is an ANCESTOR query (scoped to the book's entity group) that filters
+# `parent ==` and orders/keysets by `path`. Ancestor queries with a property filter + sort order need a
+# composite index with `ancestor: yes`. The book_uuid is NOT an indexed property — the ancestor (the
+# book key) carries it, so this index is (ancestor, parent, path), not (book_uuid, parent, path).
+#
+# entries_by_ytype() is the same ancestor shape filtering `ytype ==` and keyseting by `path`. Sort
+# DIRECTION is part of a Datastore composite index, and that query's whole point is newest-first
+# (descending), so the two directions are two index entries — shipping only the ascending one would 400
+# every descending call at runtime.
+indexes:
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: parent
+      - name: path
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: ytype
+      - name: path
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: ytype
+      - name: path
+        direction: desc
+
+  # ---- the public feed: the SAME kind, queried WITHOUT an ancestor ------------------------------
+  # An ancestor is a key PREFIX, not a query restriction — a query that supplies none matches every
+  # prefix, so it spans every book's paths. That is `public_feed()`, and it is why the feed needs no
+  # second kind and none of the three indexes above redefined. What it did need was for the path row to
+  # STORE its `book_uuid`: the ancestor key carried that fact, and a query that declines to constrain the
+  # prefix has no way to read it back.
+  #
+  # ANCESTOR IS PART OF THE INDEX, exactly like direction: the `ancestor: yes` entries above do NOT serve
+  # these ancestor-less queries, which is why these two are separate entries rather than reuse.
+  #
+  # `feed_cursor` is `feed_cursor(posted_at, book_uuid, path)`, whose leading component is the record's
+  # own `posted_at` — so ordering by it DESC is newest-first with a unique keyset tiebreak.
+  #
+  # DEPLOY THESE BEFORE the code that queries them (`gcloud datastore indexes create
+  # services/index/deploy/index.yaml`, then wait for SERVING): a missing or still-CREATING index 400s the
+  # query, and a `desc` sort is not served by an `asc` index.
+
+  # public_feed(): the CROSS-BOOK public timeline. No `book_uuid` and no ancestor — omitting the book
+  # scope is what makes it span every member.
+  - kind: ArchivistPath
+    properties:
+      - name: visibility
+      - name: feed_cursor
+        direction: desc
+
+  # public_feed(book_uuid=…): the same page narrowed to one book's public posts.
+  - kind: ArchivistPath
+    properties:
+      - name: book_uuid
+      - name: visibility
+      - name: feed_cursor
+        direction: desc
+
+  # ---- IX2 recent(): a book's LEAVES under a prefix, newest CHANGED first -----------------------
+  # An ANCESTOR query (the book's group) with equality on `is_folder` (false: leaves only), the prefix's
+  # levels and, for a type, the LIST property `ytypes`, ordered `changed_at DESC, path ASC` and keyset by
+  # that pair (`changed_at < c OR (changed_at = c AND path > p)`, one query per page). The path is part
+  # of the ORDER, not a detail: commit times are canonical at seconds, so one commit's rows tie.
+  #
+  # ONE INDEX PER FILTER SHAPE, sized to the feed's layout (every record under
+  # `/archive/<type>/<actant>/`): All = level1, a kind = level1+level2, an actant or a curated resource
+  # folder = level1+level2+level3, each with and without a type. A prefix is required, so there is no
+  # whole-book shape. `ytypes` is a list property: its entries multiply by the row's ancestry length.
+  #
+  # CREATE THESE BEFORE the code that queries them is served (see the deploy note above), and wait
+  # for SERVING: a missing index 400s `/recent` for that shape.
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: is_folder
+      - name: level1
+      - name: changed_at
+        direction: desc
+      - name: path
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: is_folder
+      - name: level1
+      - name: level2
+      - name: changed_at
+        direction: desc
+      - name: path
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: is_folder
+      - name: level1
+      - name: level2
+      - name: level3
+      - name: changed_at
+        direction: desc
+      - name: path
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: is_folder
+      - name: level1
+      - name: ytypes
+      - name: changed_at
+        direction: desc
+      - name: path
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: is_folder
+      - name: level1
+      - name: level2
+      - name: ytypes
+      - name: changed_at
+        direction: desc
+      - name: path
+  - kind: ArchivistPath
+    ancestor: yes
+    properties:
+      - name: is_folder
+      - name: level1
+      - name: level2
+      - name: level3
+      - name: ytypes
+      - name: changed_at
+        direction: desc
+      - name: path

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Services{% endblock %}
+{% block content %}
+<h1>Services</h1>
+<p class="sub">Artworks and applications from your books, each on its own address on this computer,
+  <span class="mono">https://&lt;name&gt;.local</span>. Installing copies the app's folder from what was pushed;
+  nothing is written to any chain. <a href="/">← home</a></p>
+
+<!-- YOUR ARCHIVE'S SERVICES (A6): an archive that runs on this computer (arann). Read through `arann status`,
+     started and stopped through `arann up` / `arann down`; the room starts no process itself. -->
+<section id="ar-section" aria-labelledby="ar-h" hidden>
+  <h2 id="ar-h">Your archive's services</h2>
+  <p class="note">The chain, store, index and pipeline of an archive that runs on this computer, as
+    <span class="mono">arann status</span> reports them.</p>
+  <div id="ar-list"></div>
+  <p id="ar-msg" role="status" class="note"></p>
+</section>
+
+<section aria-labelledby="sv-list-h">
+  <h2 id="sv-list-h">Installed</h2>
+  <p id="sv-empty" class="note" hidden>Nothing installed yet.</p>
+  <table id="sv-list" class="sv-table" hidden>
+    <thead><tr><th>Name</th><th>Address</th><th>From</th><th>State</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section aria-labelledby="sv-new-h">
+  <h2 id="sv-new-h">Install from a book</h2>
+  <p class="note">A folder holding a <span class="mono">mnem-service.json</span>. You see what it is before
+    anything is copied.</p>
+  <form id="sv-new" class="dr-form">
+    <label>Archive <input name="archive" required class="mono"></label>
+    <label>Book <input name="book" required class="mono"></label>
+    <label>Folder <input name="folder" required class="mono" placeholder="/apps/lighthouse"></label>
+    <label>Ref (code books: a branch, tag or commit) <input name="ref" class="mono"></label>
+    <button type="submit">Look at it</button>
+  </form>
+  <div id="sv-sheet" hidden>
+    <h3 id="sv-sheet-title"></h3>
+    <p id="sv-sheet-what" class="note"></p>
+    <label>Its address <input id="sv-sheet-name" class="mono"> <span class="mono">.local</span></label>
+    <p id="sv-sheet-problem" class="note warn" hidden></p>
+    <button id="sv-sheet-install" type="button">Install</button>
+  </div>
+  <p id="sv-msg" role="status" class="note"></p>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('services.js') }}"></script>
+{% endblock %}

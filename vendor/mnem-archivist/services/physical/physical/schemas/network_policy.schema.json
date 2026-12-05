@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "network_policy",
+  "description": "Gate 1 (reachability) of the two-gate model: a provider-tagged firewall policy. RESTRICTED data.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["provider", "provider_ref", "rpc_exposure", "status", "rules"],
+  "properties": {
+    "provider": { "enum": ["gcp", "aws", "azure", "local"] },
+    "provider_ref": { "type": "string", "description": "provider coordinates: GCP network tags / AWS SG id / Azure NSG / local ruleset" },
+    "rpc_exposure": { "enum": ["localhost-only", "external", "gated-gateway"] },
+    "status": { "enum": ["enforced", "drifted", "unknown"] },
+    "applies_to": { "type": "string", "description": "machine_id this policy applies to" },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["direction", "action", "protocol", "purpose"],
+        "properties": {
+          "direction": { "enum": ["ingress", "egress"] },
+          "action": { "enum": ["allow", "deny"] },
+          "protocol": { "enum": ["tcp", "udp", "icmp", "all"] },
+          "ports": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 65535 } },
+          "source_ranges": { "type": "array", "items": { "type": "string" } },
+          "purpose": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}{{ archive }} · Profile{% endblock %}
+{% block content %}
+<h1>Profile <span class="faint">· {{ archive }}</span></h1>
+<p class="sub mono" id="prof-sub">reading…</p>
+<p class="mono"><a class="hash" href="/">← Back to archives</a> · <a class="hash" id="prof-review" href="#" hidden>review &amp; store your changes →</a></p>
+
+<section class="prof-grid">
+  <!-- WHO THE CUSTODIAN SAYS YOU ARE. The whoami is their statement: read-only here, re-filed only by them
+       (a join, a role change). Shown live from the principal book; the vault copy is the fallback. -->
+  <div class="card">
+    <div class="eyebrow">whoami — your custodian's statement <span class="chip" id="prof-whoami-source"></span></div>
+    <p class="note">What you may do on this deployment. Read-only: it changes when your custodian re-files it — a join, a role change.</p>
+    <dl class="fields" id="prof-whoami"></dl>
+    <div class="eyebrow">projects and roles</div>
+    <div id="prof-projects"></div>
+  </div>
+
+  <!-- WHO YOU SAY YOU ARE. The principal is yours; its proof binds only the id, so the name, profile and
+       mailbox fields change without re-signing. A save STAGES the record; your key stores it on review. -->
+  <div class="card">
+    <div class="eyebrow">principal — yours to declare</div>
+    <p class="note" id="prof-principal-note">The proof binds your id to your keys. Everything below the line is self-declared and saves through the book's own pipeline — staged here, stored with your key on review.</p>
+    <dl class="fields" id="prof-fixed"></dl>
+    <form id="profile-form">
+      <label class="prof-field"><span class="k">display name</span><input name="display_name" id="pf-display_name"></label>
+      <div class="eyebrow">profile</div>
+      <div id="pf-profile"></div>
+      <div class="eyebrow">mailbox — how a sender deposits to you</div>
+      <label class="prof-field"><span class="k">deposit endpoint</span><input name="mailbox.deposit_endpoint" id="pf-mb-deposit_endpoint" placeholder="https://… (blank = the well-known relay)"></label>
+      <label class="prof-field"><span class="k">inbox book uuid</span><input name="mailbox.inbox_book_uuid" id="pf-mb-inbox_book_uuid" placeholder="blank = your principal book"></label>
+      <label class="prof-field"><span class="k">accepts</span><input name="mailbox.accepts" id="pf-mb-accepts" placeholder="substrate, api"></label>
+      <div class="btn-row">
+        <button id="pf-save">Save — stage the change</button>
+        <span id="profile-note" class="note mono" role="status"></span>
+      </div>
+    </form>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>window.PROFILE = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('links.js') }}"></script>
+<script src="{{ static('profile.js') }}"></script>
+{% endblock %}

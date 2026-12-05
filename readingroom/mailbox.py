@@ -1,0 +1,600 @@
+"""The mailbox: the operator's incoming correspondence, read off their OWN principal book.
+
+A custodian answers into the operator's principal book, never out of band: a `correspondence_response`
+(the reply to a request, with its outcome), a `correspondence_relay` (a request routed to this operator),
+a `discovery_response` (the custodian's curated coordinates — what you may join), and inbound `email`
+(the post office files it into the same `/correspondence` shard tree). Each lands at
+`<lane>/<YYYY-MM>/<DD>/<uuid>.yobj` as a CLEARTEXT envelope whose `sealed` payload only the operator's
+enc-private key opens — so the room reads the leaf RAW (a book-key unseal would fail on plaintext) and
+opens it with the key the join minted.
+
+The mechanics are `ops/read-correspondence.py`'s, verbatim: `walk_all_leaves` (the whole lane tree, never
+path-pruned — a reply can land in any past shard, late), `select_unread` (seen by uuid, never a
+water-mark), and `content.correspondence`'s openers. What this adds is the room's own attention model:
+the principal book's anchored ROOT is remembered per visit, so a moved root — the only signal that
+anything new can be in the book — is what flags "your inbox changed" on the home page without walking a
+single folder; the walk itself runs only when the root moved. Opened envelopes are cached by kuri (a kuri
+names immutable bytes, so the cache can never be stale).
+"""
+from __future__ import annotations
+
+import json
+import re
+import os
+from typing import Any, Callable, Optional
+
+from . import archivist
+from .books import BookService, _now, is_principal_label
+from .browse import BrowseService
+from .session import JoinError, _call
+
+#: The ENVELOPE lanes — the three trees whose leaves are messages with an unread model. `/deployments` is
+#: deliberately NOT here: it carries standing facts (what is RUNNING), one leaf per (project, code book),
+#: superseded in place by a redeploy. Putting it in this dict would give every redeploy an "unread" badge
+#: and file it in the mailbox as if the custodian had written to you. It is read by `deployments()` below.
+LANES = {"correspondence": "/correspondence", "relay": "/relay", "discovery": "/discovery"}
+
+
+#: The shape version of a cached summary. The cache is keyed by kuri and deliberately never invalidated —
+#: a kuri names immutable bytes, so re-opening an envelope can only produce the same payload. That
+#: reasoning covers the CONTENT and not the SUMMARY: when `_summary` learns to keep a new field (the
+#: books-scope share's `project_uuid`, which is what teaches the home page a book's project), every
+#: already-cached envelope keeps its older shape for good, and the feature reads as broken on exactly the
+#: envelopes the operator already has. Bump this whenever `_summary`'s output gains or loses a field.
+SUMMARY_VERSION = 6
+
+
+def _seen_key(lane: str, uuid: str) -> str:
+    """The read-state key. A leaf's basename is the REQUEST's uuid, and one request can have a leaf in two
+    lanes (a relayed request AND its reply), so the uuid alone marked one read when the other was."""
+    return f"{lane or 'correspondence'}:{uuid}"
+
+
+# The actions a delivered envelope makes possible, derived from `physical.requests`' CLOSED vocabulary.
+# WHY THIS IS SERVER-SIDE: which kind answers which intent, and what params that kind accepts, are facts
+# about the request vocabulary — `_validate_join_project_params`, `_validate_connect_book_params` and the
+# rest are the authority, and a browser guessing them files governance records that get refused at the
+# custodian (or worse, accepted with a field nothing reads). The page renders what this offers.
+#
+# WHERE EACH KIND LANDS. Some kinds the custodian's CONSOLE can act on directly. Every other delegable kind — `grant_read`, `grant_write`,
+# `message` — is filed exactly the same way and is just as valid; it is simply answered by the
+# custodian or a standing policy rather than by a button. The console says so itself
+# ("grant_read isn't a recognized console action"), so an action that does not say it up front leaves
+# the operator watching a console queue their ask will never appear in.
+CONSOLE_KINDS = ("create_book", "join_project", "new_project", "connect_book",
+                 "expose_service", "attach_apex", "link_domain", "connect_drive",
+                 # a tap's shelf records into the custodian's inventory (ops/shelf.py file; pointer-only)
+                 "file_shelf_records")
+
+
+def _route(kind: str) -> dict:
+    """The lane this kind is answered on — annotated onto every offered action, so a new kind cannot
+    be added without one."""
+    if kind in CONSOLE_KINDS:
+        return {"route": "console",
+                "route_note": "your custodian approves this in their console"}
+    if kind == "message":
+        return {"route": "correspondence",
+                "route_note": "correspondence, not a governance decision — it asks a person"}
+    return {"route": "custodian loop",
+            "route_note": "a standing policy may answer this, otherwise your custodian does — their "
+                          "console does not act on this kind"}
+
+
+# The mapping is INTENT → KIND, straight from the operator skill's own table:
+#   a shared PROJECT  -> join_project   (the coordinates came from a human's curated share, so the
+#                                        operator never joins against a uuid they guessed)
+#   a shared BOOK     -> connect_book  (book A subscribes to book B's channel — needs one of MY books;
+#                                        offered first while I hold one, because it is the one the
+#                                        custodian's console can approve)
+#                     -> grant_read / grant_write  (seat me directly on the book — decided off-console)
+#   a shared APEX     -> nothing one-click: `link_domain` needs a host and a resource to bind, which is a
+#                        decision, not a coordinate. Offered as a message instead.
+#   a REPLY / a RELAY -> message, threaded with in_reply_to
+def envelope_actions(item: dict, *, my_books: list, my_address: str) -> list:
+    """The offerable actions for one opened envelope. Each is `{kind, target, params, label, note,
+    in_reply_to}` plus the `needs` a form must collect — never a half-filled ask."""
+    p = item.get("payload") or {}
+    kind, req = item.get("kind"), item.get("request_uuid")
+    out: list = []
+    if kind == "discovery":
+        scope = p.get("scope")
+        # a books-scope share always names the project its books belong to (the builder requires it), and
+        # the approver of a carriage ask benefits from seeing which project the book came from
+        under = p.get("project_uuid")
+        for entry in p.get("shared") or []:
+            if not isinstance(entry, dict):
+                continue
+            if scope == "projects" and entry.get("project_uuid"):
+                pid, puuid = entry.get("project_id"), entry["project_uuid"]
+                label = entry.get("display") or pid or puuid[:8]
+                params = {"project_uuid": puuid}
+                if pid:
+                    params["project_id"] = pid          # the validator checks the pair AGREES
+                out.append({"kind": "join_project", "target": pid or puuid, "params": params,
+                            "label": f"Join {label}", "subject": label, "in_reply_to": req,
+                            "note": "human-approved by your custodian; the coordinates are the ones they "
+                                    "shared, so nothing here is guessed",
+                            "needs": [{"name": "role", "label": "requested role (optional)",
+                                       "kind": "role", "optional": True}]})
+            elif scope == "books" and entry.get("book_uuid"):
+                buuid, ch = entry["book_uuid"], entry.get("channel_id")
+                label = entry.get("purpose") or buuid[:8]
+                subscribers = [b for b in my_books if b.get("uuid") != buuid]
+                # a share's channel_id is custodian-supplied text; a non-numeric one drops the field
+                # rather than raising out of here and taking EVERY action on this envelope with it
+                chan = str(ch) if ch is not None else ""
+                chan = int(chan) if chan.lstrip("-").isdigit() else None
+                # carriage needs a book of mine to subscribe AND an address to seat. Offering it
+                # without either renders a required picker with nothing in it — a form that cannot be
+                # submitted, which is worse than not offering the ask at all.
+                if subscribers and my_address:
+                    out.append({"kind": "connect_book", "target": buuid,
+                                "params": {"grantee": my_address,
+                                           **({"channel_id": chan} if chan is not None else {})},
+                                "label": f"Subscribe one of my books to {label}", "subject": label,
+                                "in_reply_to": req,
+                                "note": "book-to-book carriage: one of YOUR books subscribes to this one's "
+                                        "channel. The chain seats an ADDRESS, so the grantee is named, not "
+                                        "inferred." + (f" Shared under project {under}." if under else ""),
+                                "needs": [{"name": "subscriber_book_uuid", "label": "which of your books subscribes",
+                                           "kind": "book", "options": subscribers},
+                                          {"name": "access", "label": "access", "kind": "choice",
+                                           "options": [{"value": "read", "label": "read (listener)"},
+                                                       {"value": "read_write", "label": "read + write (listener + actant)"}]},
+                                          {"name": "reason", "label": "why (for the approver)", "optional": True}]})
+                for k, verb in (("grant_read", "read"), ("grant_write", "read + write")):
+                    out.append({"kind": k, "target": buuid, "params": {},
+                                "label": f"Ask for {verb} on {label}", "subject": label,
+                                "in_reply_to": req,
+                                "note": f"asks your custodian to seat you directly for {verb} on this "
+                                        f"book. Delegable, so it is decided off the console."
+                                + ("" if subscribers and my_address else
+                                   " Book-to-book carriage is the other route and is not offered here: "
+                                   "it needs a book of your own to do the subscribing."),
+                                "needs": []})
+            elif scope == "domains" and entry.get("apex"):
+                out.append({"kind": "message", "target": f"about the apex {entry['apex']}", "params": {},
+                            "label": f"Ask about {entry['apex']}", "subject": entry["apex"],
+                            "in_reply_to": req,
+                            "note": "binding a host under an apex (`link_domain`) needs a host AND the "
+                                    "resource to bind it to — a decision, not a coordinate — so this opens "
+                                    "the question with your custodian instead of filing a half-formed ask",
+                            "needs": [{"name": "body", "label": "your question", "kind": "text"}]})
+    if kind in ("response", "relay"):
+        subj = p.get("target") or (f"your request {str(req or '')[:8]}" if req else "your request")
+        out.append({"kind": "message", "target": f"re: {subj}", "params": {},
+                    "label": "Reply to your custodian", "subject": subj, "in_reply_to": req,
+                    "note": "continues this thread — a re-ask is a new question, never an edit of a "
+                            "settled one, so it files with in_reply_to rather than overwriting",
+                    "needs": [{"name": "body", "label": "your reply", "kind": "text"}]})
+    for a in out:
+        a.update(_route(a["kind"]))
+    return out
+
+
+class MailboxService:
+    def __init__(self, books: BookService, browse: BrowseService):
+        self.books = books
+        self.browse = browse
+
+    # ------------------------------------------------------------- plumbing
+
+    def _rc(self):
+        return archivist.ops_module("read-correspondence")
+
+    def _state_path(self, archive: str) -> str:
+        return os.path.join(self.books.join.workspace(archive), "mailbox-state.json")
+
+    def _load(self, archive: str) -> dict:
+        try:
+            with open(self._state_path(archive), encoding="utf-8") as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def _save(self, archive: str, state: dict) -> None:
+        from content.keyring import atomic_write_text
+        os.makedirs(os.path.dirname(self._state_path(archive)), exist_ok=True)
+        atomic_write_text(self._state_path(archive), json.dumps(state, indent=1), mode=0o600)
+
+    def principal(self, archive: str) -> dict:
+        """The operator's principal book — the join response names its channel; books.json (the keyring
+        the same response delivered) names the book on that channel."""
+        resp = self.books.join._read(archive, "join-response.json") or {}
+        coords = self.books.join._read(archive, "books.json") or {}
+        pch = resp.get("principal_channel")
+        # compare as STRINGS: `build_join_response` carries `principal_channel` as an int while
+        # `ops/seal-content-key.py` writes a keyring entry's channel as a str, and a type-strict compare
+        # fell through to the label heuristic and then to a refusal whose remedy would not have helped
+        if pch is not None:
+            for uuid, info in coords.items():
+                if str(info.get("channel")) == str(pch):
+                    return {"book": uuid, "channel": info.get("channel"), "label": info.get("label")}
+        for uuid, info in coords.items():
+            if is_principal_label(info.get("label")):
+                return {"book": uuid, "channel": info.get("channel"), "label": info.get("label")}
+        raise JoinError(f"{archive}: no principal book known — the join response names none, and none of "
+                        "your books is labelled as one; re-poll the join response")
+
+    def _enc_priv(self, archive: str) -> bytes:
+        keys = self.books.join.keys(archive) or {}
+        hexkey = keys.get("enc_private_hex")
+        if not hexkey:
+            raise JoinError(f"{archive}: no enc-private key in the join workspace — the mailbox is sealed "
+                            "to the key the join minted")
+        return bytes.fromhex(hexkey)
+
+    def _raw(self, kl, kuri: str) -> bytes:
+        """The envelope bytes. Delivered envelopes are PUBLIC leaves (plaintext JSON, payload sealed to the
+        operator's enc key); a leaf delivered the old way is opaque book-sealed bytes — unseal those.
+
+        DISCRIMINATE BY PARSE, never by a leading byte. A sealed blob is `nonce || ciphertext` with a
+        12-byte random nonce, so ~0.8% of sealed envelopes begin with `{` or `[` (2 in 256) — those were
+        handed to `json.loads` as if they were cleartext and cached as permanently unreadable, since the
+        cache is keyed by kuri and deliberately never invalidated. A parse either yields the envelope or
+        it does not.
+
+        Both branches read the CONTENT kuri: a source-bearing leaf (a `Stack.commit`/`ingest()` envelope)
+        is a cleartext wrapper naming the sealed bytes elsewhere, so unsealing the LEAF kuri there fails
+        with a DecryptionError and the envelope could never open."""
+        store = kl._proxy_store()
+        content_kuri = kl._content_kuri(store, kuri)
+        raw = bytes(store.get(content_kuri))
+        try:
+            json.loads(raw)
+            return raw
+        except (ValueError, UnicodeDecodeError):
+            return kl._archiver().retrieve(content_kuri, kl.origin.channel_id, key=kl.key)
+
+    # ---------------------------------------------------------------- walk
+
+    def _walk(self, archive: str, book: str) -> tuple[list[dict], list[str]]:
+        """Every envelope in the three lanes, and the listings that FAILED.
+
+        A lane the book has never received lists as empty, and an index that refused or timed out ALSO
+        raises `JoinError` — telling them apart is the difference between "there is nothing" and "we
+        could not look". A truncated walk stamped as complete is invisible until the root moves again,
+        so the failures come back with the listing and the caller declines to remember it."""
+        rc = self._rc()
+        failed: list[str] = []
+
+        def list_fn(folder: str) -> list[dict]:
+            try:
+                return list(self.browse.list_folder(archive, book, folder).get("entries") or [])
+            except JoinError as e:
+                msg = str(e)
+                # `list_folder` names the two cases differently: an unreachable/refusing index says so,
+                # while a folder the book simply does not have resolves to an empty listing
+                if "unreachable" in msg or "refused" in msg or "does not serve" in msg:
+                    failed.append(f"{folder}: {msg}")
+                return []
+
+        out: list[dict] = []
+        for lane, folder in LANES.items():
+            for e in rc.walk_all_leaves(list_fn, folder):
+                out.append({"lane": lane, "path": e["path"], "kuri": e.get("kuri"),
+                            "uuid": rc._leaf_uuid(e["path"])})
+        return out, failed
+
+    # ---------------------------------------------------------------- open
+
+    def deployments(self, archive: str) -> dict:
+        """What the custodian is RUNNING for this operator, keyed `"<project_uuid>/<code_book>"`.
+
+        The fourth lane, and the only one that answers no ask — so it is read here rather than shown in the
+        mailbox: a service is a standing fact, superseded in place by a redeploy, and an unread badge on a
+        redeploy would be a message the custodian never wrote.
+
+        Reads the operator's OWN principal book: `DeploymentDeliverer` files the leaf PUBLIC (plaintext
+        envelope) with the facts sealed to the enc-key the join minted, so the bytes come back raw and
+        `open_deployment_leaf` recovers them. Degrades per leaf — one unreadable service must not cost the
+        row of every other, and an absent `/deployments` tree simply means nothing is deployed yet."""
+        import content.correspondence as corr
+        from content.keywrap import KeyUnwrapError
+
+        rc = self._rc()
+        pb = self.principal(archive)
+        kl, _ = self.books.worktree(archive, pb["book"])
+
+        def list_fn(folder: str) -> list[dict]:
+            try:
+                return list(self.browse.list_folder(archive, pb["book"], folder).get("entries") or [])
+            except JoinError:
+                return []
+
+        out: dict = {}
+        enc_priv = self._enc_priv(archive)
+        for e in rc.walk_all_leaves(list_fn, rc.DEPLOYMENTS_FOLDER):
+            path = e["path"]
+            try:
+                leaf = json.loads(_call(self._raw, kl, e.get("kuri")))
+                payload = corr.open_deployment_leaf(leaf, enc_priv)
+            except (JoinError, KeyUnwrapError, ValueError, UnicodeDecodeError, KeyError) as exc:
+                out[path] = {"path": path, "unreadable": str(exc)}
+                continue
+            key = f"{payload.get('project_uuid')}/{payload.get('code_book')}"
+            out[key] = {**payload, "path": path, "kuri": e.get("kuri")}
+        return out
+
+    def open_item(self, archive: str, lane: str, kuri: str, path: str) -> dict:
+        """One envelope, opened: the cleartext meta plus the payload the operator's key recovers. A leaf
+        that will not open is reported as such — never dropped, never a 500."""
+        import content.correspondence as corr
+        import content.envelope as env
+        from content.keywrap import KeyUnwrapError
+        pb = self.principal(archive)
+        kl, _ = self.books.worktree(archive, pb["book"])
+        raw = _call(self._raw, kl, kuri)
+        try:
+            leaf = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as e:
+            raise JoinError(f"{path}: not a readable envelope (sealed or foreign bytes) — ask the custodian "
+                            f"to redeliver: {e}") from e
+        if not isinstance(leaf, dict):
+            raise JoinError(f"{path}: not an envelope")
+        item: dict = {"lane": lane, "path": path, "kuri": kuri, "uuid": self._rc()._leaf_uuid(path),
+                      "ytype": leaf.get("ytype"), "request_uuid": leaf.get("request_uuid"),
+                      "meta": {k: leaf.get(k) for k in ("responded_at", "relayed_at", "shared_at", "origin_book",
+                                                        "requester", "received_at", "from", "to") if leaf.get(k)}}
+        enc_priv = self._enc_priv(archive)
+        try:
+            if leaf.get("ytype") == env.EMAIL_YTYPE:
+                body = env.open_email_body(leaf, enc_priv)
+                item.update({"kind": "email", "subject": body.get("subject"), "text": body.get("text"),
+                             "html": body.get("html"), "meta": dict(item["meta"], quarantined=leaf.get("quarantined"),
+                                                                    verdicts=leaf.get("verdicts"))})
+            elif leaf.get("ytype") == corr.RELAY_YTYPE:
+                item.update({"kind": "relay", "payload": corr.open_relay_leaf(leaf, enc_priv)})
+            elif leaf.get("ytype") == corr.DISCOVERY_RESPONSE_YTYPE:
+                item.update({"kind": "discovery", "payload": corr.open_discovery_leaf(leaf, enc_priv)})
+            elif leaf.get("ytype") == corr.RESPONSE_YTYPE:
+                item.update({"kind": "response", "payload": corr.open_response_leaf(leaf, enc_priv)})
+            else:
+                item.update({"kind": "unknown", "error": f"not a correspondence envelope (ytype {leaf.get('ytype')!r})"})
+        except KeyUnwrapError as e:
+            item.update({"kind": item.get("kind") or lane, "error": f"could not open the sealed payload ({e}) — "
+                                                                    "is this the key the join minted?"})
+        except Exception as e:  # noqa: BLE001 — one bad leaf must never take the inbox down
+            item.update({"kind": item.get("kind") or lane, "error": f"{type(e).__name__}: {e}"})
+        return item
+
+    @staticmethod
+    def _summary(item: dict) -> dict:
+        """What the list shows for an item — one title, one preview line, one date."""
+        p = item.get("payload") or {}
+        kind = item.get("kind")
+        meta = item.get("meta") or {}
+        extra: dict = {}
+        if kind == "response":
+            title = f"Reply to your request {str(item.get('request_uuid') or '')[:8]}"
+            preview = str(p.get("response") or "")
+            # A FULFILMENT REPORT IS A SHARE TOO. `new_project`'s reply names the project and its code +
+            # data books as `key: value` lines (the tool's own report shape); read them, and the holdings
+            # group those books under their project exactly as a curated books-scope share would — instead
+            # of two `granted book …` rows under "project not recorded" right after the project was made.
+            facts = dict(re.findall(r"^([a-z_]+):\s*(\S.*?)\s*$", preview, flags=re.M))
+            books = [v for k, v in facts.items() if k.endswith("_book_uuid") and v]
+            if facts.get("project_uuid") and books:
+                labels = {facts[k]: f"{k[:-len('_book_uuid')]} book · {facts.get('project_id') or facts['project_uuid'][:8]}"
+                          for k in facts if k.endswith("_book_uuid")}
+                extra = {"scope": "books", "project_uuid": facts["project_uuid"], "shared_books": books,
+                         "shared_projects": [{"project_uuid": facts["project_uuid"],
+                                              "project_id": facts.get("project_id"),
+                                              "display": facts.get("project_id")}],
+                         "book_labels": labels, "facts": facts}
+            elif facts.get("book_uuid"):
+                # `create_book`'s reply names the ONE book it made as `book_uuid:` and no project — the
+                # project and the name are in the ask this answers, which the holdings join by
+                # `request_uuid` against the filed log
+                extra = {"created_book": facts["book_uuid"], "facts": facts}
+            status = p.get("status")
+            when = meta.get("responded_at")
+        elif kind == "relay":
+            title = f"A request routed to you: {p.get('kind') or 'request'}"
+            preview = f"{p.get('target') or ''} — from {p.get('requester') or meta.get('requester') or '?'}"
+            status = p.get("status")
+            when = meta.get("relayed_at")
+        elif kind == "discovery":
+            shared = p.get("shared") or []
+            title = f"What you may join — {p.get('scope') or 'discovery'} ({len(shared)})"
+            preview = ", ".join(str(s.get("display") or s.get("project_id") or s.get("book_uuid") or s.get("apex") or "")
+                                for s in shared[:4] if isinstance(s, dict))
+            status = None
+            when = meta.get("shared_at")
+            # A books-scope share is the ONE place an operator legitimately learns that a book belongs to
+            # a project: it arrives scoped to a `project_uuid`, carrying that project's books. Kept on the
+            # summary so the home page can group by project without re-walking or re-unsealing anything —
+            # and so the grouping can only ever say what a human actually curated.
+            extra = {"scope": p.get("scope"), "project_uuid": p.get("project_uuid"),
+                     "shared_books": [s["book_uuid"] for s in shared
+                                      if isinstance(s, dict) and s.get("book_uuid")],
+                     # the project's own NAME travels with its uuid: a curated share carries
+                     # `{project_id, project_uuid, display}`, and dropping the first two left the home page
+                     # showing a raw uuid for a project the custodian had just named in plain words
+                     "shared_projects": [{"project_uuid": s["project_uuid"],
+                                          "project_id": s.get("project_id"),
+                                          "display": s.get("display")}
+                                         for s in shared
+                                         if isinstance(s, dict) and s.get("project_uuid")],
+                     # A DOMAINS share carries apexes, and they were being dropped here — so the one
+                     # place an operator learns which apexes they may bind a host under never reached the
+                     # page. A share is a flat SET of apexes by construction (`validate_shared` refuses an
+                     # apex nested under another, because a listing beneath a shared parent is an
+                     # enumeration oracle over other operators' deployments), so this keeps a set.
+                     "shared_apexes": [s["apex"] for s in shared
+                                       if isinstance(s, dict) and isinstance(s.get("apex"), str)
+                                       and s["apex"]]}
+        elif kind == "email":
+            title = item.get("subject") or "(no subject)"
+            preview = f"from {meta.get('from') or '?'} — " + str(item.get("text") or "")[:160]
+            status = "quarantined" if meta.get("quarantined") else None
+            when = meta.get("received_at")
+        else:
+            title = f"{item.get('lane')} leaf {item.get('uuid', '')[:8]}"
+            preview = item.get("error") or ""
+            status = None
+            when = None
+        return {"_v": SUMMARY_VERSION,
+                "lane": item["lane"], "kind": kind, "uuid": item["uuid"], "path": item["path"],
+                "kuri": item["kuri"], "request_uuid": item.get("request_uuid"), "title": title,
+                "preview": preview[:200], "status": status, "at": when, "error": item.get("error"),
+                **extra}
+
+    # --------------------------------------------------------------- inbox
+
+    def inbox(self, archive: str, force: bool = False) -> dict:
+        """The inbox: the principal book's live root, whether it moved since the operator last looked,
+        and every envelope with its read state. The lane walk runs only when the root moved (or on
+        `force`) — the root IS the change signal; opened envelopes are cached by kuri.
+
+        ONE lock spans the state's read-modify-write. Between loading it and writing it back this does
+        seconds of network I/O (a chain read, a lane walk, an authorize+fetch+unwrap per uncached leaf),
+        and a `mark_read` filed in that window was overwritten by the poll's own stale `seen` — the click
+        vanished with no error. Same discipline as the staging lock."""
+        pb = self.principal(archive)
+        head = self.books.head(archive, pb["book"])
+        root = head.get("root_kuri")
+        lock = self.books._build_lock(("mailbox", archive, pb["book"]))
+        with lock:
+            state = self._load(archive)
+            cache: dict = state.get("cache") or {}
+            listing: list = state.get("listing") or []
+            walked_root = state.get("walked_root")
+        failed: list = []
+        if force or root is None or root != walked_root or not listing:
+            listing, failed = self._walk(archive, pb["book"]) if root else ([], [])
+        items = []
+        for e in listing:
+            k = e.get("kuri")
+            # a row cached under an OLDER summary shape is re-read: same bytes, better reading
+            stale = cache.pop(k, None) if k and (cache.get(k) or {}).get("_v") != SUMMARY_VERSION else None
+            if k and k not in cache:
+                try:
+                    cache[k] = self._summary(self.open_item(archive, e["lane"], k, e["path"]))
+                except JoinError as err:
+                    # a re-read that fails must not COST the row. The envelope was readable once and
+                    # this is a relay/unwrap failure now, so the older-shape summary stays; only an
+                    # envelope never read at all degrades to "unreadable".
+                    cache[k] = stale or {
+                        "lane": e["lane"], "kind": "unreadable", "uuid": e["uuid"], "path": e["path"],
+                        "kuri": k, "title": f"{e['lane']} leaf {e['uuid'][:8]}", "preview": str(err),
+                        "status": None, "at": None, "error": str(err)}
+            items.append(dict(cache.get(k) or {"lane": e["lane"], "uuid": e["uuid"], "path": e["path"],
+                                               "kuri": k, "title": e["uuid"], "preview": "",
+                                               "kind": "unknown"}))
+        # `at` is whatever the writer put on the leaf: an epoch int beside an ISO string made the
+        # comparison raise, and one odd leaf took the WHOLE inbox down
+        items.sort(key=lambda s: (str(s.get("at") or ""), str(s.get("path") or "")), reverse=True)
+        with lock:
+            state = self._load(archive)          # re-read: a mark_read may have landed during the I/O
+            state["cache"] = cache
+            state["listing"] = listing
+            # remember the root ONLY for a COMPLETE walk. Stamping a truncated one hides every envelope
+            # it missed until the root happens to move again, so a reply lost to a momentary index blip
+            # would never reach a polling inbox.
+            if root is not None and not failed:
+                state["walked_root"] = root
+            self._save(archive, state)
+            seen = set(state.get("seen") or [])
+        for s in items:
+            s["read"] = _seen_key(s["lane"], s["uuid"]) in seen
+        return {"principal": pb, "root": root, "seen_root": state.get("seen_root"),
+                "changed": bool(root) and root != state.get("seen_root"),
+                "unread": sum(1 for s in items if not s["read"]), "count": len(items), "items": items,
+                "incomplete": bool(failed), "listing_errors": failed[:4],
+                "head_error": head.get("error")}
+
+    # ---------------------------------------------------------------- apply (the machine's read)
+
+    def apply(self, archive: str, collect: Optional[Callable[[str], dict]] = None) -> dict:
+        """READ THE MAIL AS THE ROOM, not as the operator. Correspondence is for two readers: the human,
+        who marks envelopes read at their own pace (`seen`), and the room itself, which must ACT on what
+        arrived — a fulfilment reply names a new project's books (the holdings group them), a curated share
+        offers coordinates, a key delivery lands under `/keyring` (the room collects it). Those effects
+        used to wait on the human opening the inbox, or on a page happening to re-read a cache.
+
+        TWO CURSORS, DELIBERATELY. `applied` (envelope kuris the room has acted on) and `applied_root` (the
+        principal-book root at the last apply) are kept BESIDE `seen` and never touch it: what the room has
+        applied is not what the operator has read, and marking one as the other would clear a human's
+        unread count for mail they never saw. Idempotent — a second call with nothing new applies nothing.
+
+        `collect` is the key-collection seam (`BrowseService.collect_keys`): a grants leaf is not an
+        envelope in any lane, but it moves the same root, so a root change is what triggers a collection."""
+        box = self.inbox(archive)
+        pb = self.principal(archive)
+        lock = self.books._build_lock(("mailbox", archive, pb["book"]))   # the inbox's own lock
+        with lock:
+            state = self._load(archive)
+        applied = set(state.get("applied") or [])
+        new = [s for s in box.get("items") or [] if s.get("kuri") and s["kuri"] not in applied]
+        effects: list = []
+        for s in new:
+            kind = s.get("kind")
+            if kind == "response" and s.get("scope") == "books" and s.get("shared_books"):
+                pid = ((s.get("shared_projects") or [{}])[0] or {}).get("project_id") or s.get("project_uuid")
+                effects.append({"kind": "project_learned", "project": pid, "books": list(s["shared_books"]),
+                                "labels": s.get("book_labels") or {}, "from": s["kuri"]})
+            elif kind == "response":
+                effects.append({"kind": "reply", "request_uuid": s.get("request_uuid"), "from": s["kuri"]})
+            elif kind == "discovery":
+                effects.append({"kind": "offered", "scope": s.get("scope"), "from": s["kuri"],
+                                "books": list(s.get("shared_books") or []),
+                                "projects": [x.get("project_id") or x.get("project_uuid")
+                                             for x in (s.get("shared_projects") or []) if isinstance(x, dict)]})
+            elif kind == "relay":
+                effects.append({"kind": "relayed_request", "from": s["kuri"]})
+        root = box.get("root")
+        root_moved = bool(root) and root != state.get("applied_root")
+        collected: dict = {}
+        if collect is not None and (root_moved or not state.get("applied_root")):
+            try:
+                collected = collect(archive) or {}
+            except Exception as e:  # noqa: BLE001 — a collection that fails is reported, not fatal to the apply
+                collected = {"error": str(e)}
+            if collected.get("collected"):
+                effects.append({"kind": "keys_collected", "books": list(collected["collected"])})
+        with lock:
+            state = self._load(archive)          # re-read: a mark_read may have landed meanwhile
+            state["applied"] = sorted(applied | {s["kuri"] for s in new})
+            if root:
+                state["applied_root"] = root
+            state["applied_at"] = _now()
+            self._save(archive, state)
+        return {"new": len(new), "effects": effects, "applied": len(state["applied"]),
+                "root": root, "root_moved": root_moved, "collected": collected,
+                # the human's view rides along so one call serves the badge too — and is untouched by it
+                "unread": box.get("unread"), "changed": box.get("changed"), "count": box.get("count")}
+
+    def actions_for(self, archive: str, lane: str, kuri: str, path: str = "") -> dict:
+        """The actions this envelope makes possible, with everything the room already knows filled in.
+
+        The envelope is re-opened rather than trusted from the client: a caller-supplied kind could
+        otherwise choose which actions are offered, and these file GOVERNANCE records."""
+        item = self.open_item(archive, lane, kuri, path)
+        addr = self.books.join.address(archive) or ""
+        return {"kind": item.get("kind"), "request_uuid": item.get("request_uuid"),
+                "address": addr,
+                "actions": envelope_actions(item, my_books=self.books.books(archive), my_address=addr)}
+
+
+    def mark_read(self, archive: str, uuids: list[str], lane: str = "") -> dict:
+        """Mark envelopes read, under the SAME lock as `inbox` — whose long I/O would otherwise write back
+        a `seen` snapshot taken before this call and silently discard it."""
+        pb = self.principal(archive)
+        with self.books._build_lock(("mailbox", archive, pb["book"])):
+            state = self._load(archive)
+            seen = set(state.get("seen") or [])
+            seen.update(_seen_key(lane, u) for u in uuids if u)
+            state["seen"] = sorted(seen)
+            self._save(archive, state)
+        return {"seen": len(seen)}
+
+    def seen_root(self, archive: str) -> dict:
+        """The operator has LOOKED at the inbox at this root — the 'changed' flag clears until it moves."""
+        pb = self.principal(archive)
+        root = self.books.head(archive, pb["book"]).get("root_kuri")
+        state = self._load(archive)
+        state["seen_root"] = root
+        self._save(archive, state)
+        return {"seen_root": root}

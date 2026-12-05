@@ -1,0 +1,518 @@
+{% extends "base.html" %}
+{% block title %}{{ (identity.project_id if identity and identity.project_id else book[:8]) }}{% if identity and identity.kind %} · {{ identity.kind }}{% endif %} · Browse{% endblock %}
+{% block body_class %}workstation{% endblock %}
+{% block main_class %}ws{% endblock %}
+{% block content %}
+<header class="ws-book">
+  <div class="min0">
+    {% if identity and identity.project_id %}
+    <h1 id="book-title" title="{{ book }}">{{ identity.project_id }}{% if identity.kind %} <span class="book-kind mono" id="book-kind">{{ identity.kind }}</span>{% endif %}</h1>
+    <div class="ws-sub mono">book <span class="mono" title="{{ book }}">{{ book }}</span> · Channel ID: <span id="book-channel">…</span>{% if identity.project_uuid %} · project <span title="{{ identity.project_uuid }}">{{ identity.project_uuid }}</span>{% endif %} · {{ archive }} · Chain: <span id="book-chain">…</span></div>
+    {% else %}
+    <h1 id="book-title" class="mono" title="{{ book }}">{{ book }}</h1>
+    <div class="ws-sub mono">{% if identity and identity.kind %}<span id="book-kind" class="book-kind">{{ identity.kind }}</span> · {% endif %}{{ archive }} · Channel ID: <span id="book-channel">…</span> · Chain: <span id="book-chain">…</span></div>
+    {% endif %}
+    <!-- is this book on the archive's drive? the drive's own word, read at page load and kept a minute -->
+    <div class="ws-drive"><button type="button" id="book-drive" class="chip drive-chip" hidden>mnemdrive …</button></div>
+  </div>
+  <a class="btn" href="/digest/{{ archive }}/{{ book }}" title="a short reel cut from this book's videos">Digest</a>
+  <a class="btn" href="/map/{{ archive }}/{{ book }}" title="every record on this channel that links, drawn as one graph">Map</a>
+  <a class="btn" href="/qrcards/{{ archive }}/{{ book }}" title="printable QR placeholders for files to be uploaded later">QR cards</a>
+  <a class="btn" href="/">← Back to archives</a>
+</header>
+
+<!-- TWO VIEWS of one book. A codebook (kilai's /repo/meta/repo.yobj) opens as a repository; every
+     other book opens as folders. The server has already chosen `view`, so the served HTML IS the
+     right surface; the toggle remembers your choice per book in this browser. -->
+<div class="viewbar" id="viewbar" data-view="{{ view }}" role="tablist" aria-label="how to read this book">
+  <button type="button" id="view-folder" role="tab" aria-selected="{{ 'true' if view != 'code' else 'false' }}">folder view</button>
+  <button type="button" id="view-code" role="tab" aria-selected="{{ 'true' if view == 'code' else 'false' }}"
+          {% if not is_codebook %}disabled title="this book carries no /repo/meta/repo.yobj — there is no repository in it"{% endif %}>code view</button>
+</div>
+
+<nav id="crumbs" class="crumbbar mono" aria-label="folder path"{% if view == 'code' %} hidden{% endif %}></nav>
+
+<div class="toolbar" role="toolbar" aria-label="archive actions">
+  <span id="folder-tools"{% if view == 'code' %} hidden{% endif %}>
+  <button type="button" id="tb-new-folder">new folder</button>
+  <button type="button" id="tb-upload">Upload</button>
+  <button type="button" id="tb-open" disabled>Open</button>
+  <button type="button" id="tb-download" disabled>Download</button>
+  <!-- hidden until GET …/drive says the signed drive lane is available; disabled at the book's root -->
+  <button type="button" id="tb-share" hidden disabled title="a link opens a folder, never the whole book — open a folder first">Share</button>
+  <!-- the selected FILE as a read link that opens in mnemdrive's viewer (a player for a video); hidden with Share -->
+  <button type="button" id="tb-share-file" hidden disabled title="select a file to share it on its own">Share file</button>
+  <!-- shown when the open folder holds an index.html: the folder served as a site on its own origin -->
+  <a class="btn" id="tb-present" hidden title="play this folder's deck full screen in this room (on this machine only)">Present</a>
+  <a class="btn" id="tb-site" hidden target="_blank" rel="noopener noreferrer" title="serve this folder as a website, at an address of its own on this machine">Open as website</a>
+  <button type="button" id="tb-store" class="pending">Store changes <span id="staged-count"></span></button>
+  <button type="button" id="tb-abort">Abort session</button>
+  <span class="toolbar-sep"></span>
+  </span>
+  <span class="tray" id="tray" aria-label="windows"></span>
+  <input id="upload-file" type="file" name="file" multiple hidden>
+</div>
+
+<!-- THE CODE VIEW — the repository the book already is: its branches, the worktree at a branch tip,
+     the commit log along the first parent, and any two references compared. Every read here is
+     index → kuri → store; the chain is never on this path. -->
+<section id="code-view" class="code"{% if view != 'code' %} hidden{% endif %} aria-label="code view">
+  <div class="code-bar">
+    <label class="code-branch-label" for="code-branch">branch</label>
+    <select id="code-branch" class="mono"></select>
+    <span class="code-tabs" role="tablist" aria-label="repository views">
+      <button type="button" id="code-tab-files" role="tab" class="on">files</button>
+      <button type="button" id="code-tab-commits" role="tab">commits</button>
+      <button type="button" id="code-tab-compare" role="tab">compare</button>
+    </span>
+    <span class="toolbar-sep"></span>
+    <button type="button" id="code-book-history" title="the BOOK's own commit chain — every anchored flip, not only the vcs commits">book history…</button>
+    <a class="btn" id="code-site" hidden target="_blank" rel="noopener noreferrer" title="serve this folder of the branch as a website, at an address of its own on this machine">Open as website</a>
+    <span class="note mono" id="code-repo-note"></span>
+  </div>
+  <p class="note danger mono" id="code-error" hidden></p>
+
+  <div id="code-files" class="code-panel">
+    <nav id="code-crumbs" class="crumbbar mono" aria-label="path in the worktree"></nav>
+    <table class="code-table"><tbody id="code-rows"></tbody></table>
+    <p class="win-empty" id="code-empty" hidden></p>
+    <!-- the folder's README, rendered below the listing the way a repository host does. It is the
+         folder's own description, so it shows for a folder and stands down while a file is open. -->
+    <section id="code-readme" class="code-readme" hidden aria-label="readme">
+      <div class="code-readme-head"><span class="mono" id="code-readme-name"></span></div>
+      <div class="code-readme-body markdown" id="code-readme-body"></div>
+    </section>
+    <div id="code-file" class="code-file" hidden>
+      <div class="code-file-head">
+        <span class="mono" id="code-file-name"></span>
+        <span class="faint mono" id="code-file-meta"></span>
+        <a class="btn" id="code-file-download" href="#">Download</a>
+      </div>
+      <div class="code-file-body" id="code-file-body"></div>
+    </div>
+  </div>
+
+  <div id="code-commits" class="code-panel" hidden>
+    <div class="code-log" id="code-log"></div>
+    <div class="code-log-foot">
+      <button type="button" id="code-log-more" class="secondary" hidden>older commits…</button>
+      <span class="note mono" id="code-log-note"></span>
+    </div>
+    <div class="code-commit" id="code-commit"></div>
+  </div>
+
+  <div id="code-compare" class="code-panel" hidden>
+    <form id="code-compare-form" class="code-compare-form">
+      <label class="sheet-label" for="code-compare-from">from <span class="faint">— a branch, tags/&lt;name&gt;, or a commit address</span></label>
+      <input id="code-compare-from" class="mono" autocomplete="off" placeholder="main">
+      <label class="sheet-label" for="code-compare-to">to</label>
+      <input id="code-compare-to" class="mono" autocomplete="off" placeholder="blake3://…">
+      <button type="submit" class="primary" id="code-compare-go">compare</button>
+    </form>
+    <div id="code-compare-out"></div>
+  </div>
+</section>
+
+<div class="ws-body" id="folder-view"{% if view == 'code' %} hidden{% endif %}>
+  <aside class="sidebar" aria-label="top-level folders">
+    <div class="sidebar-head">home</div>
+    <ul id="side-list"></ul>
+  </aside>
+  <section id="canvas" class="canvas">
+    <div id="entries" class="icons" role="grid" aria-label="objects in this folder"></div>
+    <button id="more" hidden>Show more</button>
+    <p id="empty" class="empty" hidden></p>
+  </section>
+</div>
+
+<!-- context panel: the current selection, its actions, and its record -->
+<aside id="win-context" class="win" data-win="context" data-title="context panel" hidden role="dialog" aria-label="context panel">
+  <header class="win-title"><span class="win-name">context panel</span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body">
+    <div class="eyebrow">current selection</div>
+    <div class="fields" id="ctx-fields"></div>
+    <div class="win-actions">
+      <button type="button" id="act-open">Open</button>
+      <a class="btn" id="act-download" href="#">Download</a>
+      <button type="button" id="act-relations" hidden>Relationships</button>
+      <button type="button" id="act-yobj" hidden>View yObj</button>
+      <button type="button" id="act-link" hidden>Link…</button>
+      <button type="button" id="act-mint" hidden>Mint as NFT…</button>
+      <button type="button" class="pending" id="act-unstage" hidden>Unstage</button>
+      <span class="note mono" id="panel-note"></span>
+    </div>
+    <div class="eyebrow">context</div>
+    <div id="panel-body"></div>
+  </div>
+</aside>
+
+<!-- Mint as NFT: derive an NFT's metadata from the selected record, stage it into the identity's nfts book, show
+     the batch (the pallet_nfts calls, the deposits against the balance, the commit), and sign only on the person's
+     own click (readingroom/nft_mint_api.py, ui/static/mint.js) -->
+<aside id="win-mint" class="win win-wide" data-win="mint" data-title="mint as NFT" hidden role="dialog" aria-label="mint as NFT">
+  <header class="win-title"><span class="win-name">Mint as NFT</span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body" id="mint-body">
+    <p class="win-empty">Select a stored record and choose “Mint as NFT…”.</p>
+  </div>
+</aside>
+
+<!-- pending actions: what is staged, and the store (push) with YOUR commit message -->
+<aside id="win-pending" class="win" data-win="pending" data-title="pending actions" hidden role="dialog" aria-label="pending actions">
+  <header class="win-title"><span class="win-name">pending actions <span class="win-count" id="pending-count">( 0 )</span></span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body">
+    <table>
+      <thead><tr><th>action</th><th>path</th><th>item</th><th>status</th><th>created</th><th>actions</th></tr></thead>
+      <tbody id="pending-rows"></tbody>
+    </table>
+    <p class="win-empty" id="pending-empty">Nothing pending. Upload files or create a folder to stage changes.</p>
+    <div class="actions-row">
+      <button type="button" id="pending-refresh">↻ Refresh</button>
+      <span class="toolbar-sep"></span>
+      <button type="button" id="pending-store" class="primary">Store changes…</button>
+    </div>
+  </div>
+</aside>
+
+<!-- messages: what the session did -->
+<aside id="win-messages" class="win" data-win="messages" data-title="messages" hidden role="log" aria-label="messages">
+  <header class="win-title"><span class="win-name">messages</span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body"><ul class="log" id="messages"></ul></div>
+</aside>
+
+<!-- session info: who you are, where the book is, the chain -->
+<aside id="win-session" class="win" data-win="session" data-title="session info" hidden role="dialog" aria-label="session info">
+  <header class="win-title"><span class="win-name">Session Info</span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body">
+    <div class="fields" id="session-fields"></div>
+    <details><summary>Chain status JSON</summary><pre class="json mono" id="session-json"></pre></details>
+    <details><summary>Latest commit JSON</summary><pre class="json mono" id="commit-json">—</pre></details>
+  </div>
+</aside>
+
+<!-- STATISTICS — the book as numbers, from the records that already carry them: the commit chain
+     (commit 2.3.0: size_bytes, size_delta_bytes, documents, actions_count, signer) and the folder yObjs
+     (list 2.1.0: leaf_count, per-item size + ytype). Nothing here is counted by reading leaves. -->
+<aside id="win-stats" class="win win-wide" data-win="stats" data-title="statistics" hidden role="dialog" aria-label="statistics">
+  <header class="win-title"><span class="win-name">Statistics</span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body" id="stats-body">
+    <p class="win-empty" id="stats-empty">Open to read the book's statistics.</p>
+    <div id="stats-cards" class="stat-cards" hidden></div>
+    <div class="eyebrow">size over the history</div>
+    <div id="stats-spark"></div>
+    <div class="eyebrow">latest commit</div>
+    <div id="stats-latest"></div>
+    <div class="eyebrow">by type (the current tree)</div>
+    <table><thead><tr><th>ytype</th><th>records</th><th>bytes</th></tr></thead><tbody id="stats-ytypes"></tbody></table>
+    <div class="eyebrow">folders (the current tree)</div>
+    <table><thead><tr><th>folder</th><th>leaves</th><th>items</th><th>bytes</th></tr></thead><tbody id="stats-folders"></tbody></table>
+    <p class="note mono" id="stats-note"></p>
+  </div>
+</aside>
+
+<!-- HISTORY — the commit chain walked newest → oldest, each commit with its own statistics, and every
+     changed path a link back into the folder it lives in. Older pages load on demand. -->
+<aside id="win-history" class="win win-wide" data-win="history" data-title="history" hidden role="dialog" aria-label="history">
+  <header class="win-title"><span class="win-name">History <span class="win-count" id="history-count"></span></span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body history">
+    <div class="history-list" id="history-list"></div>
+    <div class="history-detail" id="history-detail"><p class="win-empty">Select a commit to see what it changed.</p></div>
+    <div class="history-foot"><button type="button" id="history-more" class="secondary" hidden>older commits…</button><span class="note mono" id="history-note"></span></div>
+  </div>
+</aside>
+
+<!-- the viewer — double-click, or Open -->
+<aside id="viewer" class="win viewer" data-win="viewer" hidden role="dialog" aria-labelledby="viewer-name">
+  <header class="win-title"><span class="win-name mono" id="viewer-name"></span>
+    <a class="btn" id="viewer-download" href="#">Download</a>
+    <span class="win-ctl"><button class="icon-btn" data-close aria-label="Close viewer">×</button></span></header>
+  <div class="viewer-body" id="viewer-body"></div>
+</aside>
+
+<!-- the relationships window: what this record points at, and what points back. Forward edges are the
+     record's own (the source of record, staged view included); reverse edges are DERIVED by a local scan
+     and can only be as fresh as their last rebuild, which the window says out loud. -->
+<aside id="win-relations" class="win" data-win="relations" data-title="relationships" hidden role="dialog" aria-label="relationships">
+  <header class="win-title"><span class="win-name">relationships <span class="win-count" id="rel-count"></span></span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body">
+    <div class="rel-subject">
+      <div class="eyebrow">this record</div>
+      <div class="rel-name mono" id="rel-subject"></div>
+      <div class="rel-trail mono" id="rel-trail" hidden></div>
+    </div>
+    <div class="win-actions">
+      <button type="button" id="rel-link">Link…</button>
+      <button type="button" id="rel-open">Open in panel</button>
+      <a class="button secondary" id="rel-metarium" href="#" target="_blank" rel="noopener" hidden>metarium link &amp; QR</a>
+    </div>
+    <div class="eyebrow">points at <span class="mono" id="rel-out-n"></span></div>
+    <div class="rel-list" id="rel-outgoing"></div>
+    <div class="eyebrow">pointed at by <span class="mono" id="rel-in-n"></span> <span class="faint">· derived</span></div>
+    <p class="note" id="rel-backlink-note"></p>
+    <div class="rel-list" id="rel-incoming"></div>
+    <div class="win-actions">
+      <button type="button" id="rel-rebuild">↻ Rebuild the reverse view</button>
+      <span class="note mono" id="rel-rebuild-note"></span>
+    </div>
+    <p class="note danger mono" id="rel-error" hidden></p>
+  </div>
+</aside>
+
+<!-- the link editor — a relationship is yObj -> yObj: name the subject, pick the predicate, browse to
+     the object. Saving re-stages the SUBJECT record, so a link is reviewed and signed like any edit. -->
+<aside id="win-link" class="win" data-win="link" data-title="link records" hidden role="dialog" aria-label="link records">
+  <header class="win-title"><span class="win-name">link records</span>
+    <span class="win-ctl"><button class="icon-btn" data-min aria-label="Minimise">–</button><button class="icon-btn" data-close aria-label="Close">×</button></span></header>
+  <div class="win-body">
+    <div class="link-triple">
+      <div class="link-end" id="link-subject"><div class="eyebrow">subject</div><div class="link-name mono" id="link-subject-name">—</div><div class="link-type" id="link-subject-type"></div></div>
+      <button type="button" id="link-swap" class="link-arrow" title="Swap which record carries the edge">→</button>
+      <div class="link-end" id="link-object"><div class="eyebrow">object</div><div class="link-name mono" id="link-object-name">choose below</div><div class="link-type" id="link-object-type"></div></div>
+    </div>
+    <p class="note" id="link-direction"></p>
+    <label class="sheet-label" for="link-predicate">Relationship <span class="faint">— the closed vocabulary; the archive refuses anything else</span></label>
+    <select id="link-predicate" class="mono"></select>
+    <p class="note mono" id="link-predicate-note"></p>
+    <div class="eyebrow">choose the other record</div>
+    <nav id="link-crumbs" class="crumbbar mono" aria-label="picker path"></nav>
+    <div class="link-picker" id="link-picker"></div>
+    <label class="sheet-label" for="link-valid-from">Valid from <span class="faint">— optional; when the relationship began</span></label>
+    <input id="link-valid-from" class="mono" placeholder="2026-09-09T00:00:00Z" autocomplete="off">
+    <p class="note danger mono" id="link-error" hidden></p>
+    <div class="win-actions">
+      <button type="button" id="link-save" class="primary" disabled>Stage this link</button>
+      <span class="note mono" id="link-note"></span>
+    </div>
+  </div>
+</aside>
+
+<!-- the commit sheet — the formal act: what will be sealed, signed and anchored, in whose name, on what base -->
+<dialog id="commit-dialog" class="dialog sheet" aria-labelledby="commit-title">
+  <form id="commit-form" method="dialog">
+    <div class="dialog-title" id="commit-title">Store changes into the archive</div>
+    <section class="sheet-section" id="commit-stage">
+      <div class="eyebrow">what will be stored</div>
+      <div class="fields" id="commit-facts"></div>
+      <p class="sheet-statement" id="commit-statement"></p>
+      <div class="sheet-changes-head">
+        <div class="eyebrow">changes <span class="mono" id="commit-count"></span></div>
+        <label class="sheet-toggle"><input type="checkbox" id="commit-details"> show record details</label>
+      </div>
+      <div class="sheet-table"><table>
+        <thead><tr><th>change</th><th>path</th><th>type</th><th>size</th><th>recorded</th></tr></thead>
+        <tbody id="commit-rows"></tbody>
+      </table></div>
+      <label class="sheet-label" for="commit-msg">Commit message
+        <span class="faint">— saved on the signed commit; every reader of the book sees it</span></label>
+      <textarea id="commit-msg" class="mono" rows="3" required placeholder="what this batch is, and why"></textarea>
+      <label class="sheet-ack"><input type="checkbox" id="commit-ack">
+        I have reviewed these changes and want them stored permanently.</label>
+      <p class="note mono" id="commit-unknown" hidden>Reading the chain and the book's anchored root — the
+        facts above are not complete yet, so storing is held until they are.</p>
+      <p class="note danger mono" id="commit-error" hidden></p>
+      <p class="note mono" id="commit-progress" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="commit-cancel">Cancel</button>
+        <button type="submit" id="commit-go" class="primary" disabled>Sign and store</button>
+      </div>
+    </section>
+    <section class="sheet-section" id="commit-receipt" hidden>
+      <div class="eyebrow">stored</div>
+      <div class="fields" id="receipt-facts"></div>
+      <div class="sheet-changes-head"><div class="eyebrow">documents in this commit</div></div>
+      <div class="sheet-table"><table>
+        <thead><tr><th>change</th><th>path</th><th>kuri</th></tr></thead>
+        <tbody id="receipt-rows"></tbody>
+      </table></div>
+      <div class="dialog-actions"><button type="button" id="commit-done" class="primary">Done</button></div>
+    </section>
+  </form>
+</dialog>
+
+<!-- share this folder — ask the archive's drive for a read or an upload link into ONE folder. The ask is signed
+     with the person's own key, so it is a formal sheet: what the link opens, for whom, for how long, and an
+     acknowledgement. The link itself is shown once, in this sheet, and is gone from the page when it closes. -->
+<dialog id="share-dialog" class="dialog sheet" aria-labelledby="share-title">
+  <form id="share-form" method="dialog">
+    <div class="dialog-title" id="share-title">Share this folder</div>
+    <p class="mono share-folder" id="share-folder"></p>
+    <!-- the book is not on the drive (yet): said here, before a mint that could only fail -->
+    <div class="share-not-on-drive" id="share-not-on-drive" hidden>
+      <p class="note" id="share-not-on-drive-line"></p>
+      <div class="dialog-actions"><button type="button" id="share-open-drive">Connect this book to mnemdrive…</button></div>
+    </div>
+    <section class="sheet-section" id="share-drive">
+      <div class="eyebrow">mnemdrive</div>
+      <div class="share-drive-set" id="share-drive-set" hidden>
+        <span class="mono" id="share-drive-shown"></span>
+        <button type="button" id="share-drive-change" class="secondary">change</button>
+      </div>
+      <div id="share-drive-edit" hidden>
+        <label class="sheet-label" for="share-drive-url">mnemdrive URL <span class="faint">— this archive's mnemdrive; set once for the archive</span></label>
+        <div class="share-row">
+          <input id="share-drive-url" class="mono" type="url" autocomplete="off" placeholder="https://drive.&lt;your archive's domain&gt;">
+          <button type="button" id="share-drive-save">Save</button>
+        </div>
+      </div>
+      <p class="note danger mono" id="share-drive-note" hidden></p>
+      <!-- the URL is one of mnemdrive's other names: links work, and its main address is suggested, gently -->
+      <p class="note" id="share-drive-prefer" hidden></p>
+      <p class="note mono" id="share-progress"></p>
+    </section>
+    <section class="sheet-section" id="share-body" hidden>
+      <fieldset class="share-modes">
+        <legend class="sheet-label">What the link lets them do</legend>
+        <label class="share-mode"><input type="radio" name="mode" value="read" id="share-mode-read">
+          <span id="share-mode-read-words"><strong>Read</strong> — whoever holds the link can list and download this folder</span></label>
+        <label class="share-mode" id="share-mode-upload-row"><input type="radio" name="mode" value="upload" id="share-mode-upload">
+          <span><strong>Upload</strong> — whoever holds the link can add files to this folder</span></label>
+      </fieldset>
+      <!-- an upload link's file-type filter: mnemdrive judges each file's name AND contents against its table -->
+      <fieldset class="share-modes" id="share-types" hidden>
+        <legend class="sheet-label">What files it takes</legend>
+        <label class="share-mode"><input type="radio" name="types-mode" value="some" id="share-types-some" checked>
+          <span><strong>Only these kinds</strong> — mnemdrive checks each file's name and its contents</span></label>
+        <div class="share-type-list" id="share-type-list"></div>
+        <label class="share-mode"><input type="radio" name="types-mode" value="any" id="share-types-any">
+          <span><strong>Any file</strong> — nothing is checked</span></label>
+      </fieldset>
+      <p class="note" id="share-types-off" hidden>This mnemdrive cannot limit file types yet: an upload link takes any file.</p>
+      <label class="sheet-label" for="share-who">Who is it for <span class="faint">— a name, recorded with the link in the book</span></label>
+      <input id="share-who" type="text" placeholder="their name (not an email)" required maxlength="320" autocomplete="off">
+      <p class="note danger" id="share-who-email" hidden>A name, please — the link's record stays in the book. Send the link to their address yourself.</p>
+      <label class="sheet-label" for="share-ttl">How long it lasts</label>
+      <select id="share-ttl">
+        <option value="1">1 day</option>
+        <option value="30" selected>30 days</option>
+        <option value="90">90 days</option>
+      </select>
+      <p class="sheet-statement" id="share-statement"></p>
+      <label class="sheet-ack"><input type="checkbox" id="share-ack"> I want this link made in my name.</label>
+      <p class="note danger mono" id="share-error" hidden></p>
+      <!-- the drive's own seat is not a writer on this book: only the custodian can change that -->
+      <div class="share-ask" id="share-ask" hidden>
+        <p class="note">Mnemdrive files each link's record in this book as its own seat, so that seat must be a
+          writer here. Your custodian grants that.</p>
+        <div class="fields" id="share-ask-seat"></div>
+        <div class="dialog-actions"><button type="button" id="share-ask-go">Ask the custodian</button></div>
+        <p class="note mono" id="share-ask-note" hidden></p>
+      </div>
+    </section>
+    <div class="dialog-actions">
+      <button type="button" id="share-cancel">Close</button>
+      <button type="submit" id="share-go" class="primary" disabled>Sign and make the link</button>
+    </div>
+    <section class="sheet-section" id="share-result" hidden>
+      <div class="eyebrow">the link</div>
+      <div class="fields" id="share-result-link"></div>
+      <p class="note">This is the only time the link is shown. Copy it now and send it yourself — the room does
+        not keep it and does not mail it.</p>
+      <p class="note mono" id="share-result-expiry"></p>
+    </section>
+    <section class="sheet-section" id="share-links" hidden>
+      <div class="eyebrow">live links in this folder</div>
+      <p class="note mono" id="share-links-note"></p>
+      <div class="sheet-table"><table>
+        <thead><tr><th>mode</th><th>path</th><th>for</th><th>expires</th><th>uses</th><th></th></tr></thead>
+        <tbody id="share-links-rows"></tbody>
+      </table></div>
+      <p class="note" id="share-links-empty" hidden>No live links in this folder.</p>
+      <p class="note danger mono" id="share-links-error" hidden></p>
+    </section>
+    <!-- files mnemdrive's safety check HELD in this folder: never sealed into the book, kept in quarantine for a
+         writer of the book to release (seal it as it is, in your name) or discard (drop it; the record stays) -->
+    <section class="sheet-section" id="share-held" hidden>
+      <div class="eyebrow">held for a safety check</div>
+      <p class="note">Mnemdrive's scan found something in these files, so it did not put them in the book. Release
+        seals a file into the book as it is (it is not scanned again); discard drops it. Either one is signed in
+        your name, and the book keeps the record.</p>
+      <p class="note mono" id="share-held-note"></p>
+      <div class="sheet-table"><table>
+        <thead><tr><th>file</th><th>found</th><th>held since</th><th></th></tr></thead>
+        <tbody id="share-held-rows"></tbody>
+      </table></div>
+      <p class="note" id="share-held-empty" hidden>Nothing is held in this folder.</p>
+      <p class="note danger mono" id="share-held-error" hidden></p>
+    </section>
+    <!-- scan this folder again now (mnemdrive security S6): every file in it, older ones included, with today's
+         signatures; the drive records each result in the book (one commit). A finding flags a file, never removes it -->
+    <section class="sheet-section" id="share-scan" hidden>
+      <div class="eyebrow">scan this folder again</div>
+      <p class="note">Mnemdrive checks every file in this folder now with today's signatures — older files too —
+        and records each result in the book, in one commit. A file it finds something in is flagged, not removed.
+        Asked in your name.</p>
+      <div class="dialog-actions"><button type="button" id="share-scan-go">Scan this folder now</button></div>
+      <p class="note mono" id="share-scan-note"></p>
+    </section>
+  </form>
+</dialog>
+
+<!-- this book and the drive — the drive URL (the Share sheet's own setting section, moved in while this is
+     open), the book's status in words, and, when it is not on the drive, the ask to connect it. Connecting is
+     a chain write the custodian approves; the room files the ask (`connect_drive`) in the person's name. -->
+<dialog id="drive-dialog" class="dialog sheet" aria-labelledby="drive-title">
+  <form id="drive-form" method="dialog">
+    <div class="dialog-title" id="drive-title">This book and mnemdrive</div>
+    <div id="drive-setting"></div>
+    <section class="sheet-section">
+      <div class="eyebrow">this book</div>
+      <p class="sheet-statement" id="drive-state"></p>
+      <p class="note mono" id="drive-progress"></p>
+    </section>
+    <section class="sheet-section" id="drive-connect" hidden>
+      <div class="eyebrow">connect this book to mnemdrive</div>
+      <p class="note">The custodian approves this. Once it is done, mnemdrive's seat writes this book and holds its
+        key, and you can make read or upload links into its folders.</p>
+      <label class="sheet-label" for="drive-reason">Why <span class="faint">— optional, for the custodian</span></label>
+      <input id="drive-reason" type="text" maxlength="500" autocomplete="off" placeholder="e.g. collecting uploads from the team">
+      <!-- whose ask this is: the identity this opening read, sent back with the ask -->
+      <p class="note mono" id="drive-identity"></p>
+      <label class="sheet-ack"><input type="checkbox" id="drive-ack"> I want this book connected to mnemdrive in my
+        name — whoever I later give a mnemdrive link to can reach the folder I share.</label>
+      <p class="note danger mono" id="drive-error" hidden></p>
+    </section>
+    <p class="note" id="drive-asked" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" id="drive-cancel">Close</button>
+      <button type="submit" id="drive-go" class="primary" disabled hidden>Connect this book to mnemdrive</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- new folder — a name, then the folder lives as staged intent until it holds something -->
+<dialog id="folder-dialog" class="dialog">
+  <form id="folder-form" method="dialog">
+    <div class="dialog-title">new folder</div>
+    <h2>Name the folder</h2>
+    <p class="note">A folder lives through what it holds: it appears here at once (pending), and lands in
+      the archive when you add records to it and store. A folder name is part of a URL: spaces become dashes, special
+      characters are removed, accents folded, letters lowercased — the name it will get is shown below as you type.</p>
+    <input name="name" class="mono" placeholder="e.g. photos" autocomplete="off" required maxlength="80">
+    <!-- the NORMALIZED name, before anything is created: what the server will write, or why it can't -->
+    <p class="note mono" id="folder-preview" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button type="button" id="folder-cancel">Cancel</button>
+      <button type="submit" class="primary">Create</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script>window.BROWSE = {archive: {{ archive | tojson }}, book: {{ book | tojson }},
+                 is_codebook: {{ is_codebook | tojson }}, view: {{ view | tojson }}};</script>
+<script src="{{ static('links.js') }}"></script>
+<script src="{{ static('windows.js') }}"></script>
+<script src="{{ static('mint.js') }}"></script>
+<script src="{{ static('browse.js') }}"></script>
+<script src="{{ static('highlight.js') }}"></script>
+<script src="{{ static('markdown.js') }}"></script>
+<script src="{{ static('reading.js') }}"></script>
+<script src="{{ static('code.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mnem-content"
+version = "0.0.1"
+description = "Content layer: content-addressed store (blake3 kuri) + pluggable backends"
+requires-python = ">=3.11"
+dependencies = ["blake3>=0.4", "cryptography>=42", "certifi>=2024"]
+
+[tool.setuptools.packages.find]
+include = ["content*"]
+
+# Runtime-loaded bundled DATA — NOT importable modules, so `pip install` drops them unless declared here.
+# `content/schemas/yettagam/*.ytype` (the yType snapshot resolve_schema reads — `schema._BUNDLE`) and
+# `content/taxonomies/*.json` (`taxonomy._BUNDLE`), `content/wordlists/bip39_english.txt` (`chain_sleep`). Missing these = FileNotFoundError on base.ytype the
+# moment an installed copy (e.g. the intake image) validates a yObj. Keep in sync with those `_BUNDLE`s.
+[tool.setuptools.package-data]
+content = ["schemas/*", "schemas/**/*", "taxonomies/*", "taxonomies/**/*", "wordlists/*"]
+
+[project.optional-dependencies]
+# jsonschema: Phase 2d's address/credential tests validate the demo yObjs against the resolved
+# (base ⊕ type) yettagam schema when a local checkout is present (see tests/_yschema.py).
+test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "qrcode[pil]>=7", "jsonschema>=4"]
+# media: the RICH still-image extractors media_meta uses when present — EXIF/GPS/camera facts flat on the
+# record and HEIC/HEIF (every iPhone photo) dimensions + thumbnails where ffprobe cannot read them. Optional
+# by design: without it media_meta is the ffprobe-only baseline, and the require-an-extractor gate is unchanged.
+media = ["Pillow>=10", "pillow-heif>=0.16"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Graph{% endblock %}
+{% block content %}
+<h1>Relationships</h1>
+<p class="sub mono">{{ archive }} / {{ book }} ·
+  <a href="/browse/{{ archive }}/{{ book }}">← browse</a> ·
+  <a href="/map/{{ archive }}/{{ book }}">map of the channel</a> ·
+  <a href="/review/{{ archive }}/{{ book }}">review &amp; push →</a></p>
+
+<label class="mono">record path
+  <input id="path" class="mono" style="width:100%" placeholder="/records/2026-09/08/x.yobj">
+</label>
+<button id="load" class="secondary">Load edges</button>
+<button id="rebuild" class="secondary">Rebuild backlink cache</button>
+<span id="graph-note" class="mono"></span>
+
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:16px">
+  <div>
+    <h3>Outgoing</h3>
+    <table><tbody id="outgoing"></tbody></table>
+    <h3>Add relationship</h3>
+    <form id="edge-form">
+      <select id="predicate" name="predicate"></select>
+      <input name="target_path" class="mono" placeholder="target record path (.yobj)" required>
+      <input name="valid_from" class="mono" placeholder="valid from (RFC-3339, optional)">
+      <button>Add edge (stages an edit)</button>
+    </form>
+  </div>
+  <div>
+    <h3>Incoming (derived)</h3>
+    <table><tbody id="incoming"></tbody></table>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>window.GRAPH = {archive: {{ archive | tojson }}, book: {{ book | tojson }}};</script>
+<script src="{{ static('graph.js') }}"></script>
+{% endblock %}

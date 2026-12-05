@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Feed{% endblock %}
+{% block content %}
+<h1>Feed</h1>
+<p class="sub mono">{% if archive %}{{ archive }} · {% endif %}every channel you can read, one timeline ·
+  {% if archive %}<a href="/feed">all archives</a> · {% endif %}<a href="/">← home</a></p>
+<div class="feed-bar">
+  <button id="poll" class="secondary">Check for new commits</button>
+  <span id="feed-note" class="mono"></span>
+</div>
+<div id="sync" class="feed-sync mono" hidden></div>
+<div id="rows" class="feed-rows"></div>
+<button id="more" class="secondary" hidden>older…</button>
+<style>
+  .feed-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .feed-sync { font-size: 12px; margin-top: 8px; }
+  .feed-sync .sync-line { display: block; }
+  .feed-rows { margin-top: 16px; }
+  .feed-row { padding: 14px 0; border-bottom: 1px solid var(--line); min-width: 0; }
+  .feed-row .who { font-weight: 600; }
+  .feed-row .meta { font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+  .feed-row .title { margin: 6px 0; overflow-wrap: anywhere; }
+  .feed-divider { margin: 18px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+                  border-top: 2px solid var(--accent); padding-top: 6px; color: var(--accent); }
+  .feed-media { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .feed-media .tile { width: 112px; min-width: 0; font-size: 11px; overflow-wrap: anywhere; }
+  .feed-media .tile img { width: 112px; height: 84px; object-fit: cover; border-radius: 6px; display: block;
+                          background: var(--line); }
+  .feed-media .tile.wide { width: min(100%, 360px); }
+  .feed-media video, .feed-media audio { width: 100%; max-width: 360px; display: block; border-radius: 6px; }
+  .feed-media .more { align-self: center; font-size: 12px; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.FEED = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('links.js') }}"></script>
+<script src="{{ static('feed.js') }}"></script>
+{% endblock %}

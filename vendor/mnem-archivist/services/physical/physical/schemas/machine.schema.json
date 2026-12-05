@@ -1,0 +1,20 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "machine",
+  "description": "A physical/virtual server in the fleet. Cloud-agnostic: neutral core + provider + provider_ref.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["machine_id", "provider", "provider_ref", "status"],
+  "properties": {
+    "machine_id": { "type": "string" },
+    "provider": { "enum": ["gcp", "aws", "azure", "local"] },
+    "provider_ref": { "type": "string", "description": "instance id / hostname in the provider" },
+    "roles": {
+      "type": "array",
+      "items": { "enum": ["validator", "archive", "rpc", "gateway", "coordinator", "build"] }
+    },
+    "location": { "type": "string", "description": "spatial:within place ref (the universal locator terminates here)" },
+    "runs_nodes": { "type": "array", "items": { "type": "string" }, "description": "node addresses that run-on this machine (custody edge)" },
+    "status": { "enum": ["running", "stopped", "decommissioned", "unknown"] }
+  }
+}

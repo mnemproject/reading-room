@@ -1,0 +1,252 @@
+{% extends "base.html" %}
+{% block title %}Join an archive{% endblock %}
+{% block content %}
+<h1>Join an archive</h1>
+<p class="sub">One screen: choose the archive, choose who you join it as, and the page says what will happen
+before anything is done. Your keys never leave this computer; the custodian reviews your request and seats you.</p>
+
+<div id="wizard">
+  <!-- 1 · WHICH ARCHIVE. THE NAME COMES FROM THE LINK (docs/archive-name-build-plan.md): the archive is held under
+       the name its intake gives it, which is also its permalink host <name>.local. Nobody types it. -->
+  <section id="pick-archive" class="join-section">
+    <h2>1 · Which archive</h2>
+    <label class="mono">a new archive — paste its intake URL, or the invite link your custodian sent
+      <input id="link" class="mono" placeholder="https://join.example.net/join/archive?invite=…" autocomplete="off">
+    </label>
+    <label id="alias-row" class="mono" hidden>a name for this one on this machine (lowercase letters, digits and hyphens)
+      <input id="alias" class="mono" placeholder="e.g. family-archive" autocomplete="off">
+    </label>
+    <button id="load" class="secondary">Look up this link</button>
+    {% if deployments %}
+    <p class="sub">…or an archive this room already holds:</p>
+    <div id="held-list" class="held-list" role="radiogroup" aria-label="archives this room holds">
+      {% for d in deployments %}<button type="button" class="held" role="radio" aria-checked="false"
+          data-dep="{{ d.name }}"><strong>{{ d.name }}</strong>
+        <span class="note">{% if d.error %}does not read{% else %}{{ d.count }} identit{{ 'y' if d.count == 1 else 'ies' }}{% if d.active_label %} · active: {{ d.active_label }}{% endif %}{% endif %}</span></button>
+      {% endfor %}
+    </div>
+    {% endif %}
+    <input id="dep" type="hidden" value="">
+  </section>
+
+  <!-- 2 · WHO YOU JOIN AS. Built from /api/join/<archive>/who: the identities this room holds there, the ones on
+       other archives that could join with the same keys, and minting a new one. Exactly one is selected and
+       visibly so, and #will-happen says in words what Continue will do. Nothing is done until Continue. -->
+  <section id="who" class="join-section" hidden>
+    <h2>2 · Who you join as</h2>
+    <p id="name-line" class="sub mono">archive <strong id="dep-name"></strong> <span id="dep-host"></span></p>
+    <p id="dep-held" class="sub"></p>
+    <div id="who-list" class="who-list" role="radiogroup" aria-label="who you join as"></div>
+    <!-- moved under “Use an identity from another archive” and shown once it is chosen: one row is picked -->
+    <div id="have-list" class="who-list sub-list" role="radiogroup" aria-label="which identity you already have" hidden></div>
+    <!-- JOIN WITH A BROWSER WALLET (E5): wallet.js draws the wallet, the account and the sign-in here -->
+    <div id="wallet-box" class="id-ext wallet-box" hidden></div>
+    <div id="reuse-extra" hidden>
+      <label class="mono"><input type="checkbox" id="reuse-ok"> I understand: the SAME address on both archives —
+        anyone who reads both chains sees one person, and that cannot be undone</label>
+      <input id="reuse-label" class="mono" placeholder="label on this archive (optional — needed if yours is taken here)">
+    </div>
+    <p id="will-happen" class="will-happen" aria-live="polite"></p>
+    <button id="go">Continue</button>
+    <!-- reached through “From my 12 words, or my encrypted backup file”, then Continue -->
+    <div id="restore" class="restore-box" hidden>
+        <h3>Bring back your identity</h3>
+        <p class="sub">Bring back an identity you already have on this archive, from the 12 words you wrote
+          down or the encrypted backup file you saved. The room checks the chain seats that address, puts the identity in your operator vault, and
+          collects your book keys from your principal book. If the archive does not seat it, you can send a
+          join request with the same words instead. The words go only to this room, on this computer.</p>
+        <form id="restore-form" autocomplete="off">
+          <label class="mono"><input type="radio" name="from" value="words" checked> my 12 words</label>
+          <label class="mono"><input type="radio" name="from" value="file"> my encrypted backup file</label>
+          <div id="restore-words">
+            <textarea name="words" rows="3" class="mono" spellcheck="false" autocapitalize="off"
+                      placeholder="your 12 words, in order"></textarea>
+          </div>
+          <div id="restore-file" hidden>
+            <input type="file" name="file" accept=".json,application/json">
+            <input type="password" name="file_password" placeholder="the file's password" autocomplete="current-password">
+            <p class="note">The file is opened here in your browser; the password is not sent anywhere.</p>
+          </div>
+          <input name="intake_url" class="mono" placeholder="the archive's link (needed if this machine has never joined it)">
+          <input name="label" placeholder="label for this identity (e.g. my-laptop)">
+          <button>Restore</button>
+        </form>
+        <div id="restore-unseated" hidden>
+          <p class="sub" id="restore-unseated-msg"></p>
+          <button id="restore-join" class="secondary">Send a join request with these words</button>
+        </div>
+    </div>
+  </section>
+
+  <!-- 3 · the join itself, for exactly the identity named in this banner -->
+  <p id="as-identity" class="join-as mono" hidden></p>
+
+  <section id="steps" hidden>
+    <div id="step-mint" hidden>
+      <h2>Mint the new identity</h2>
+      <p class="sub">Mint your identity on this machine, then back it up (your 12 words, or an encrypted file).</p>
+      <!-- ONE FIELD PER ROW, label above, helper under (2026-11-29): the old single row of three small boxes cut its own examples off. -->
+      <form id="mint-form" class="mint-form">
+        <div class="mint-field">
+          <label for="mint-name">Identity label</label>
+          <input id="mint-name" name="name" required autocomplete="off" spellcheck="false" autocapitalize="off">
+          <p class="note">For your reference only — a name for this identity on this machine, so you can tell your
+            identities apart. Lowercase works best, for example <code>my-laptop</code>.</p>
+        </div>
+        <div class="mint-field">
+          <label for="mint-full-name">Full name <span class="optional">optional</span></label>
+          <input id="mint-full-name" name="full_name" autocomplete="name">
+          <p class="note">Goes to the custodian with your join request, so they know who is asking.</p>
+        </div>
+        <div class="mint-field">
+          <label for="mint-email">Email <span class="optional">optional</span></label>
+          <input id="mint-email" name="email" type="email" autocomplete="email">
+          <p class="note">Goes to the custodian with your join request, so they can reach you about it.</p>
+        </div>
+        <button class="big">Mint identity</button>
+      </form>
+    </div>
+
+    <!-- NOT a step: a standing reminder, shown beside whatever step you are on until the ack is
+         recorded. Backing up is not optional in substance — a lost key is an unrecoverable seat — but
+         being held at this form is what made the wizard feel like a wall. -->
+    <div id="backup-notice" class="warn-panel" hidden>
+      <h2 id="backup-title">Back up your new identity</h2>
+      <p class="sub">Your address: <span id="addr" class="mono"></span></p>
+      <p class="sub" id="wallet-backup-line" hidden>This identity’s chain key is in your browser wallet — back it up
+        there, with the wallet’s own backup. The room keeps one more key for it, the encryption key your book keys are
+        sealed to: save it as an encrypted file below.</p>
+      <!-- TWO WAYS, EQUALS (2026-11-29): the encrypted file is a first-class way, not an “…or” under the words. Either is a full backup. -->
+      <p class="sub" id="backup-ways-line">Choose one way — either is a full backup of this identity.</p>
+      <div class="who-list backup-ways" id="backup-ways" role="radiogroup" aria-label="how to back up">
+        <label class="who-option selected"><input type="radio" name="backup-way" value="words" checked>
+          <span><strong>Write down the 12 words</strong>
+            <span class="note mono who-detail">on paper, in order · shown once, then three are asked back</span></span></label>
+        <label class="who-option"><input type="radio" name="backup-way" value="file">
+          <span><strong>Save an encrypted backup file</strong>
+            <span class="note mono who-detail">you choose where — a pen drive is a good place · locked with a password you choose</span></span></label>
+      </div>
+      <div id="way-words">
+      <!-- TWO PAGES, NOT ONE (2026-11-29). Page 1 shows the words and asks only
+           “written them down?”; page 2 HIDES them and asks for a few by number — a check typed with the words on
+           screen proves nothing. The words exist on this page only between the mint and the check: in one browser
+           variable, never stored, never sent anywhere, never shown again. -->
+      <div id="words-once" hidden>
+        <p class="sub">These 12 words are your identity — your address and your encryption key both come
+          from them. <strong>Write them down, in order, on paper.</strong> They are shown this once. Anyone
+          who has them can act as you; lose them and nobody — not even your custodian — can restore this seat.</p>
+        <p class="sub danger-note"><strong>Paper only.</strong> Do not take a screenshot or a photo of these words, and do
+          not paste or type them into a chat, an email, a note app or a password field anywhere. A copy anywhere but your
+          paper is a copy someone else can read.</p>
+        <ol id="words-list" class="mono words-grid"></ol>
+        <button type="button" id="words-written">I've written them down</button>
+      </div>
+      <div id="words-check" hidden>
+        <p class="sub" id="words-ask">The words are hidden now. From your paper, type these words, to show the backup works:</p>
+        <form id="words-form" autocomplete="off">
+          <div id="words-checks"></div>
+          <button>Check my words</button>
+          <button type="button" id="words-back" class="secondary" hidden>Show the words again</button>
+        </form>
+      </div>
+      </div>
+      <div id="file-backup" hidden>
+        <p class="sub">A file holding both your keys, locked with a password you choose. It is locked here in your
+          browser — the password never leaves this page — and saved where you pick. Forget the password and the file
+          cannot be opened by anyone.</p>
+        <form id="file-form" class="mint-form" autocomplete="off">
+          <div class="mint-field">
+            <label for="file-pw">Password</label>
+            <div class="pw-row">
+              <input id="file-pw" type="password" name="password" autocomplete="new-password" required spellcheck="false" autocapitalize="off">
+              <button type="button" class="secondary eye" data-for="file-pw" aria-controls="file-pw" aria-label="Show password" aria-pressed="false">Show</button>
+            </div>
+            <p class="note" id="pw-len">at least 10 characters</p>
+          </div>
+          <div class="mint-field">
+            <label for="file-pw2">The same password again</label>
+            <div class="pw-row">
+              <input id="file-pw2" type="password" name="password2" autocomplete="new-password" required spellcheck="false" autocapitalize="off">
+              <button type="button" class="secondary eye" data-for="file-pw2" aria-controls="file-pw2" aria-label="Show the repeated password" aria-pressed="false">Show</button>
+            </div>
+            <p class="note" id="pw-match">the two must match</p>
+          </div>
+          <button class="big" id="file-save">Choose where to save…</button>
+          <button type="button" class="secondary" id="backup-again-cancel" hidden>Not now</button>
+          <p class="note">Opens your computer's save dialog, so you pick the folder or the pen drive. Where a browser has
+            no save dialog, the file goes to its downloads folder, and this page says so.</p>
+        </form>
+      </div>
+    </div>
+    <p id="file-saved" class="note mono ok" hidden></p>
+    <!-- ANOTHER BACKUP, ANY TIME (2026-12-03). Once the gate is passed the panel above goes away, and with it the
+         only way to save an encrypted file — a person who wrote the words down could never add a file later. This
+         opens the same file form again; the gate is not re-recorded (it records the first backup only). -->
+    <p id="backup-again" class="note" hidden><span id="backup-again-text">This identity is backed up.</span>
+      <button type="button" id="backup-again-btn" class="secondary">Save an encrypted backup file…</button></p>
+
+    <div id="step-deposit" hidden>
+      <h2>Send the join request</h2>
+      <p class="sub">The intake URL, or the invite link the custodian sent you — it already carries the
+        archive name and the invite token when it has them.</p>
+      <form id="deposit-form">
+        <input name="intake_url" class="mono" placeholder="https://join.example.net/join/archive?invite=…" required>
+        <button>Send join request</button>
+        <details>
+          <summary class="mono">the link didn't carry it</summary>
+          <p class="note">An intake that fronts several archives needs the name, and a token sent to you
+            separately needs a box — both are already in a proper invite link, so fill these only if the
+            request comes back asking for one.</p>
+          <input name="deployment" class="mono" placeholder="archive name">
+          <input name="invite" class="mono" placeholder="invite token">
+        </details>
+      </form>
+    </div>
+
+    <div id="step-waiting" hidden>
+      <h2>Waiting for the custodian</h2>
+      <p class="sub">Request <span id="req-uuid" class="mono"></span> is with the custodian.</p>
+      <button id="poll">Poll now</button>
+    </div>
+
+    <div id="step-register" hidden>
+      <h2>Accepted — register</h2>
+      <p class="sub">Registration is two acts: your delivered keys are unwrapped into your keyring, and
+        your address is pointed at your principal book on chain. Until that second act lands your
+        custodian cannot reach you — replies, relayed requests and curated shares all resolve through it.</p>
+      <button id="register">Unwrap keys and register</button>
+      <div id="restored-keys" hidden>
+        <p class="sub">This identity came back from its 12 words, so its keys come from the grants your
+          custodian filed in your principal book.</p>
+        <button id="collect-keys">Collect my keys</button>
+        <span class="note mono" id="collect-note"></span>
+      </div>
+    </div>
+
+    <div id="step-done" hidden>
+      <h2>Registered</h2>
+      <p class="sub">Keyring: <span id="ring" class="mono"></span></p>
+      <div id="reach" class="note mono"></div>
+      <div id="grants" hidden></div>
+      <div id="records" class="note mono"></div>
+      <div id="reach-fix" hidden>
+        <p class="sub">Your keys are safe, but nothing your custodian sends can reach you yet.</p>
+        <button id="bind-principal">Point my address at my principal book</button>
+        <span class="note mono" id="bind-note"></span>
+      </div>
+      <!-- THE WAY IN (2026-12-03): registering used to end on a keyring path and nowhere to go. The archive's home
+           (its projects and books) is one click on, AS the identity this step shows: when that is not the archive's
+           active identity, the link says so and makes it active first (the switcher's own route). -->
+      <p><a id="open-archive" class="btn big" href="/">Open the archive</a></p>
+    </div>
+
+    <div id="step-rejected" hidden>
+      <h2>The custodian answered</h2>
+      <p class="sub" id="reject-reason"></p>
+    </div>
+  </section>
+
+  <p id="join-error" class="mono" style="color: var(--danger)" hidden></p>
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ static('keyfile.js') }}"></script><script src="{{ static('join.js') }}"></script>{% endblock %}

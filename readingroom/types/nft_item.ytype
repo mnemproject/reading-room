@@ -1,0 +1,164 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "nft_item",
+  "label": "NFT item",
+  "description": "One pallet_nfts item, as a record in its issuer's nfts channel at /collections/<collection>/items/<item>.yobj. It holds the item metadata JSON (name, description, image, animation_url, external_url, attributes, properties.metarium = the record the NFT stands for) by content address (source), and names that file's exact bytes by IPFS CID. On chain, set_metadata carries a small JSON naming the file by ipfs:// and this record by metarium://.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "chain",
+      "description",
+      "label",
+      "metadata",
+      "properties",
+      "source"
+    ],
+    "properties": {
+      "description": {
+        "type": "string"
+      },
+      "image": {
+        "type": "string",
+        "description": "ipfs://<cid> (or a metarium:// URI) of the picture."
+      },
+      "external_url": {
+        "type": "string",
+        "description": "A public https:// page about it, typed by the person when there is one; never derived. The record it stands for is properties.metarium.uri, and a <name>.local permalink opens only on one machine."
+      },
+      "chain": {
+        "type": "object",
+        "description": "The pallet_nfts coordinates on the minting chain.",
+        "required": [
+          "genesis",
+          "collection"
+        ],
+        "properties": {
+          "genesis": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{64}$"
+          },
+          "collection": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "item": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pallet": {
+            "type": "string",
+            "description": "Always Nfts (pallet_nfts)."
+          }
+        }
+      },
+      "animation_url": {
+        "type": "string",
+        "description": "ipfs://<cid> (or metarium://) of video, audio or other moving media."
+      },
+      "attributes": {
+        "type": "array",
+        "description": "Traits, the NFT metadata convention: {trait_type, value}.",
+        "items": {
+          "type": "object",
+          "required": [
+            "trait_type",
+            "value"
+          ],
+          "properties": {
+            "trait_type": {
+              "type": "string"
+            },
+            "value": {}
+          }
+        }
+      },
+      "properties": {
+        "type": "object",
+        "required": [
+          "metarium"
+        ],
+        "properties": {
+          "metarium": {
+            "type": "object",
+            "description": "Where the record this NFT stands for lives: metarium://<genesis>/<channel>/<path>, and its kuri when pinned to one version.",
+            "required": [
+              "genesis",
+              "channel",
+              "path",
+              "uri"
+            ],
+            "properties": {
+              "genesis": {
+                "type": "string",
+                "pattern": "^0x[0-9a-f]{64}$"
+              },
+              "channel": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "path": {
+                "type": "string"
+              },
+              "kuri": {
+                "type": "string"
+              },
+              "uri": {
+                "type": "string",
+                "pattern": "^metarium://"
+              }
+            }
+          }
+        }
+      },
+      "metadata": {
+        "type": "object",
+        "description": "The NFT metadata JSON this record holds by address (source): the IPFS CIDv1 of its exact bytes, ipfs://<cid>, and its size.",
+        "required": [
+          "cid",
+          "ipfs"
+        ],
+        "properties": {
+          "cid": {
+            "type": "string"
+          },
+          "ipfs": {
+            "type": "string",
+            "pattern": "^ipfs://"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "metadata_onchain": {
+        "type": "string",
+        "description": "The bytes set on chain by set_metadata / set_collection_metadata: a compact JSON {\"ipfs\": \u2026, \"metarium\": \u2026}, at most 256 bytes."
+      },
+      "source": {
+        "type": "object",
+        "description": "The metadata JSON's bytes in the book's store by content address (the preservation model: the folder holds this record, the store holds the file).",
+        "properties": {
+          "ypath": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "kuri": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,240 @@
+"""The join wizard's routes — thin JSON over session.JoinService + the wizard page.
+
+Every route takes an optional `identity=<label>--<addr8>` — in the query, or in the form body of a POST:
+the identity the step acts on. Absent, it is the archive's active identity. Both present and different is a
+refusal, never a guess. The wizard always names it, so a switch made in another tab cannot move a
+half-finished join onto a different identity between two of its steps."""
+from __future__ import annotations
+
+import contextlib
+from typing import Optional
+
+from fastapi import FastAPI, Form, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+from .session import JoinError, JoinService, NotSeated
+
+
+def _err(e: JoinError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"error": str(e)})
+
+
+def _as(svc: JoinService, dep: str, identity: Optional[str], form_identity: Optional[str] = None):
+    """Act as the named identity for this call; the active one when none is named. An identity this
+    room does not hold is a refusal, raised when the block is entered.
+
+    A POST may name it in the query OR in its form body. A body field that was silently ignored made the
+    step act on the ACTIVE identity instead — a deposit signed by the wrong key, a principal channel
+    bound on chain for the wrong address — so both are read, and a disagreement is refused."""
+    q, f = (identity or "").strip(), (form_identity or "").strip()
+    if q and f and q != f:
+        raise JoinError(f"the query names {q} and the form names {f} — name one identity")
+    who = q or f
+    return svc.acting(dep, who) if who else contextlib.nullcontext()
+
+
+def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> None:
+    """`collect(archive)` is the key-collection seam (`BrowseService.collect_keys`) a restore rebuilds its
+    keyring with; `forget(archive, identity)` drops the book caches of a restore that was undone."""
+    @app.get("/join", response_class=HTMLResponse)
+    def join_page() -> HTMLResponse:
+        return app.state.render("join.html", deployments=svc.held_summary())
+
+    @app.get("/api/join/{dep}/who")
+    def who(dep: str):
+        """The join screen's one read for a chosen archive: does this room hold it, the identities it holds there
+        (with the active one marked), and the identities on OTHER archives that could join it with the same keys.
+        Read-only. An archive the room does not hold has no identities here — never another archive's."""
+        try:
+            out = svc.who(dep)
+        except JoinError as e:
+            return _err(e)
+        try:
+            out["portable"] = svc.portable_identities(dep)
+        except Exception as e:  # noqa: BLE001 — an unreadable vault must not hide the choice to mint
+            out["portable"], out["portable_error"] = [], type(e).__name__
+        return out
+
+    @app.post("/api/join/lookup")
+    def lookup(link: str = Form(...)):
+        """What an intake or invite link names — the archive's name, its chain, and whether this machine already
+        holds that name for another chain (then an alias is asked for). Read-only: asks the intake, writes
+        nothing. A POST so an invite token never lands in a URL or a log line."""
+        try:
+            return svc.lookup_link(link)
+        except JoinError as e:
+            return _err(e)
+
+    @app.get("/api/join/{dep}/record")
+    def record(dep: str):
+        """The archive's one local record: its name, the intake's name for it, its chain, its permalink host."""
+        try:
+            return svc.archive_record(dep)
+        except JoinError as e:
+            return _err(e)
+
+    @app.get("/api/join/{dep}/state")
+    def state(dep: str, identity: str = Query("")):
+        try:
+            with _as(svc, dep, identity):
+                return svc.state(dep)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/mint")
+    def mint(dep: str, name: str = Form(...), full_name: str = Form(""), email: str = Form(""),
+             new: str = Form(""), expect: str = Form("")):
+        """`new=1` + `expect=<identities you saw>` mints a FURTHER identity and makes it active."""
+        try:
+            want = new.strip().lower() in ("1", "true", "yes")
+            try:
+                seen = int(expect) if expect.strip() else None
+            except ValueError:
+                raise JoinError("expect is the number of identities you saw") from None
+            out = svc.mint(dep, name, full_name, email, new=want, expect=seen)
+        except JoinError as e:
+            return _err(e)
+        # the answer carries the 12 words: never cached
+        return JSONResponse(out, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    @app.get("/api/join/{dep}/portable")
+    def portable(dep: str):
+        """Identities you already hold on OTHER archives that can join this one with the same keys."""
+        try:
+            return {"archive": dep, "identities": svc.portable_identities(dep)}
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/set-aside")
+    def set_aside(dep: str, identity: str = Form(...), confirm: str = Form("")):
+        """Set aside an identity that was never sent a join request: retired in the vault (keys kept), its room
+        folder moved to `.set-aside/`, the active pointer cleared when it named it. `confirm=set-aside` is the
+        person's own click; nothing is deleted, and “Add from vault” takes it back."""
+        try:
+            if confirm.strip() != "set-aside":
+                raise JoinError("setting an identity aside needs confirm=set-aside")
+            out = svc.set_aside(dep, identity.strip())
+        except JoinError as e:
+            return _err(e)
+        if forget is not None:
+            try:
+                forget(dep, out["identity"])
+            except Exception:  # noqa: BLE001 — a cache that does not drop is not a reason the set-aside failed
+                pass
+        return out
+
+    @app.post("/api/join/{dep}/reuse")
+    def reuse(dep: str, from_archive: str = Form(...), identity: str = Form(...), confirm: str = Form(""),
+              label: str = Form("")):
+        """Join this archive with the keys of an identity held on `from_archive` — the same address on both.
+        `confirm=same-address` is required: it is the person's acknowledgement that the two seats become
+        visibly one person, which no later step can undo."""
+        try:
+            if confirm.strip() != "same-address":
+                raise JoinError("joining with an identity you already have puts the SAME address on both "
+                                "archives, so anyone can see they are one person — confirm with "
+                                "confirm=same-address")
+            return svc.reuse(dep, from_archive.strip(), identity.strip(), label.strip() or None)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/backup-material")
+    def backup_material(dep: str, identity: str = Query(""), form_identity: str = Form("", alias="identity")):
+        """The keys, for the page to encrypt into a backup file — the one response besides the mint's that
+        carries them. A same-origin POST (never a GET a link or a cache could replay), answered `no-store`."""
+        try:
+            with _as(svc, dep, identity, form_identity):
+                out = svc.backup_material(dep)
+        except JoinError as e:
+            return _err(e)
+        return JSONResponse(out, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    @app.post("/api/join/{dep}/confirm-file")
+    def confirm_file(dep: str, filename: str = Form(...), address: str = Form(...),
+                     enc_public_hex: str = Form(""), identity: str = Query(""),
+                     form_identity: str = Form("", alias="identity")):
+        """The encrypted backup file is saved: its public fingerprint and file name, nothing secret."""
+        try:
+            with _as(svc, dep, identity, form_identity):
+                ack = svc.confirm_file(dep, filename, address.strip(), enc_public_hex.strip())
+            return {k: ack.get(k) for k in ("name", "kinds", "fingerprint", "backed_up_at")}
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/confirm-words")
+    async def confirm_words(dep: str, request: Request, identity: str = Query("")):
+        """The backup is the 12 words on paper: `w<N>=<word>` for the positions the mint asked about. Nothing
+        typed here is echoed back — a mismatch names the position, never a word."""
+        form = await request.form()
+        checks = {k[1:]: v for k, v in form.items() if k.startswith("w") and k[1:].isdigit()}
+        who = str(form.get("identity") or "")
+
+        def run():
+            # vault reads, key derivation and the identity lock: off the event loop
+            with _as(svc, dep, identity, who):
+                return svc.confirm_words(dep, checks)
+        try:
+            ack = await run_in_threadpool(run)
+            return {k: ack.get(k) for k in ("name", "kinds", "fingerprint", "backed_up_at")}
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/restore")
+    def restore(dep: str, words: str = Form(...), enc_private_hex: str = Form(""), intake_url: str = Form(""),
+                label: str = Form(""), join: str = Form("")):
+        """“I have my 12 words” (or my backup file, which the PAGE opens with its password and sends as the words
+        plus `enc_private_hex`): bring a seated identity back on `dep` — or, with `join=1`, file
+        an ordinary join request with them when the chain does not seat the address. The words travel from the
+        page to this server on 127.0.0.1 and into the vault; no response carries them."""
+        try:
+            return svc.restore(dep, words, enc_private_hex=enc_private_hex or None,
+                               intake_url=intake_url or None, label=label or None,
+                               join=join.strip().lower() in ("1", "true", "yes"), collect=collect, forget=forget)
+        except NotSeated as e:
+            return JSONResponse(status_code=409, content={"error": str(e), "unseated": True,
+                                                          "address": e.address})
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/deposit")
+    def deposit(dep: str, intake_url: str = Form(...), deployment: str = Form(""),
+                invite: str = Form(""), identity: str = Query(""),
+                form_identity: str = Form("", alias="identity")):
+        try:
+            with _as(svc, dep, identity, form_identity):
+                return svc.deposit(dep, intake_url, deployment or None, invite or None)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/poll")
+    def poll(dep: str, identity: str = Query(""), form_identity: str = Form("", alias="identity")):
+        try:
+            with _as(svc, dep, identity, form_identity):
+                return svc.poll(dep)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/bind-principal")
+    def bind_principal(dep: str, identity: str = Query(""), form_identity: str = Form("", alias="identity")):
+        try:
+            with _as(svc, dep, identity, form_identity):
+                return svc.bind_principal_channel(dep)
+        except JoinError as e:
+            return _err(e)
+
+    @app.get("/api/join/{dep}/principal-channel")
+    def principal_channel(dep: str, identity: str = Query("")):
+        try:
+            with _as(svc, dep, identity):
+                return svc.principal_channel_state(dep)
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/join/{dep}/register")
+    def register(dep: str, identity: str = Query(""), form_identity: str = Form("", alias="identity")):
+        try:
+            with _as(svc, dep, identity, form_identity):
+                return svc.register_keys(dep)
+        except JoinError as e:
+            return _err(e)

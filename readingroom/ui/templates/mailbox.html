@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}{{ archive }} · Mailbox{% endblock %}
+{% block body_class %}workstation{% endblock %}
+{% block main_class %}ws{% endblock %}
+{% block content %}
+<header class="ws-book">
+  <div class="min0">
+    <h1>Mailbox <span class="faint">· {{ archive }}</span></h1>
+    <div class="ws-sub mono" id="mail-sub">principal book … · channel … · root …</div>
+  </div>
+  <div class="ws-actions">
+    <button type="button" id="mail-check">↻ Check now</button>
+    <a class="btn" href="/">← Back to archives</a>
+  </div>
+</header>
+<div class="mail-banner" id="mail-banner" hidden>
+  <span>Your inbox changed since you last looked — the principal book's root moved.</span>
+  <button type="button" id="mail-ack">Seen</button>
+</div>
+<div class="mail">
+  <aside class="mail-list" aria-label="incoming mail">
+    <div class="mail-list-head"><span class="eyebrow">incoming</span><span class="mono" id="mail-count">…</span></div>
+    <ul id="mail-items"></ul>
+    <p class="win-empty" id="mail-empty" hidden>Nothing yet. A custodian's reply, a routed request, a curated share, or an email lands here — sealed to your key.</p>
+  </aside>
+  <section class="mail-read" id="mail-read" aria-live="polite">
+    <p class="win-empty">Select a message to read it.</p>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>window.MAILBOX = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('links.js') }}"></script>
+<script src="{{ static('mailbox.js') }}"></script>
+{% endblock %}

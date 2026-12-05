@@ -1,0 +1,66 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "location",
+  "label": "Location",
+  "description": "A physical or logical PLACE that contains things \u2014 the locations/ inventory folder. Distinct from storage (which holds content bytes): a location holds objects. Nestable via spatial:within (e.g. a safe within a room within a site; a zone within a region). Where a device or storage vessel physically sits.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {
+    "predicateGroups": {}
+  },
+  "schema": {
+    "type": "object",
+    "properties": {
+      "place_kind": {
+        "type": "string",
+        "description": "The kind of place (physical or a cloud/logical locale)",
+        "x:enum": [
+          "rack",
+          "room",
+          "site",
+          "datacenter",
+          "safe",
+          "region",
+          "zone",
+          "other"
+        ]
+      },
+      "postal_address": {
+        "type": "string",
+        "description": "Optional human address of a physical place. Sensitive \u2014 keep in the operator-private inventory tier."
+      },
+      "coordinates": {
+        "type": "object",
+        "description": "Optional geographic point",
+        "properties": {
+          "lat": {
+            "type": "number"
+          },
+          "lon": {
+            "type": "number"
+          }
+        }
+      },
+      "provider": {
+        "type": "string",
+        "description": "For a logical (cloud) locale \u2014 the provider whose region/zone this is",
+        "x:enum": [
+          "gcp",
+          "aws",
+          "azure",
+          "on-prem",
+          "other"
+        ]
+      }
+    },
+    "required": [
+      "place_kind"
+    ]
+  }
+}

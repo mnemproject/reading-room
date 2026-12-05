@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Archive card{% endblock %}
+{% block content %}
+<h1>Archive card <span class="chip warn">experiment</span></h1>
+<p class="sub mono">{{ archive }} / {{ book }} ·
+  <a href="/browse/{{ archive }}/{{ book }}">← browse</a> ·
+  <a href="/review/{{ archive }}/{{ book }}">review &amp; push →</a></p>
+
+<div>
+  <select id="cards"></select>
+  <button id="load" class="secondary">Open</button>
+  <form id="create-form" style="display:inline">
+    <input name="name" placeholder="new card name">
+    <button class="secondary">Create card</button>
+  </form>
+  <label class="mono"><input type="checkbox" id="edit-mode"> edit</label>
+  <span id="card-note" class="mono"></span>
+</div>
+
+<div id="grid" style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:16px"></div>
+
+<div id="player" hidden style="margin-top:16px">
+  <h3 id="player-title" class="mono"></h3>
+  <div id="player-box"></div>
+</div>
+
+<dialog id="cell-dialog">
+  <form id="cell-form" method="dialog">
+    <h3 class="mono">cell <span id="cell-idx"></span></h3>
+    <input name="content" class="mono" placeholder="content path (e.g. /media/…/x.png)" style="width:360px"><br>
+    <input name="image" class="mono" placeholder="cover image path (optional)" style="width:360px"><br>
+    <input name="label" placeholder="label (optional)" style="width:360px"><br>
+    <button value="save">Place</button>
+    <button value="cancel" class="secondary">Cancel</button>
+  </form>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script>window.CARD = {archive: {{ archive | tojson }}, book: {{ book | tojson }}};</script>
+<script src="{{ static('card.js') }}"></script>
+{% endblock %}

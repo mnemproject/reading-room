@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Map{% endblock %}
+{% block main_class %}surface map-surface{% endblock %}
+{% block content %}
+<div class="map-head">
+  <div>
+    <h1>Map <span class="mono map-ch" id="map-ch"></span></h1>
+    <p class="sub mono">{{ archive }} / <span id="map-book">{{ book }}</span> ·
+      <a href="/browse/{{ archive }}/{{ book }}">← browse</a> ·
+      <a href="/graph/{{ archive }}/{{ book }}">relationships</a> ·
+      <a href="/review/{{ archive }}/{{ book }}">review &amp; push →</a></p>
+  </div>
+  <div class="map-state">
+    <span id="map-note" class="mono faint"></span>
+    <button id="map-rebuild" class="secondary" type="button">Rebuild</button>
+  </div>
+</div>
+
+<div class="map-tools">
+  <input id="map-find" class="mono" type="search" placeholder="find a record…" autocomplete="off">
+  <span class="map-kinds" id="map-kinds"></span>
+  <span class="map-preds" id="map-preds"></span>
+  <span class="map-tools-end">
+    <button id="map-labels" class="secondary" type="button" aria-pressed="false">labels</button>
+    <button id="map-fit" class="secondary" type="button">fit</button>
+  </span>
+</div>
+
+<div class="map-body">
+  <div class="map-stage" id="map-stage">
+    <svg id="map-svg" role="img" aria-label="the channel's relationships as a graph">
+      <defs>
+        <marker id="map-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L8,4 L0,8 z" class="map-arrow"></path>
+        </marker>
+        <marker id="map-arrow-on" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L8,4 L0,8 z" class="map-arrow on"></path>
+        </marker>
+      </defs>
+      <g id="map-view"><g id="map-edges"></g><g id="map-nodes"></g><g id="map-labels-g"></g></g>
+    </svg>
+    <div class="map-empty" id="map-empty" hidden></div>
+    <div class="map-legend mono">
+      <span><i class="lg record"></i>record</span>
+      <span><i class="lg chain"></i>other channel</span>
+      <span><i class="lg web"></i>web</span>
+      <span class="faint">size = links · drag to move · scroll to zoom</span>
+    </div>
+  </div>
+  <aside class="map-side" id="map-side">
+    <div class="eyebrow">this channel</div>
+    <dl class="map-stats" id="map-stats"></dl>
+    <div id="map-detail"><p class="faint">Pick a record on the map to see what it points at and what points back.</p></div>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>window.MAP = {archive: {{ archive | tojson }}, book: {{ book | tojson }}};</script>
+<script src="{{ static('map.js') }}"></script>
+{% endblock %}

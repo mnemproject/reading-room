@@ -1,0 +1,109 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$role": "type-definition",
+  "$version": "1.0.0",
+  "name": "located",
+  "label": "Located",
+  "description": "Abstract. A yObj that carries its PRIMARY LOCATION (the chain, channel and path where it was first filed, and its canonical schema URL) and its ENCOUNTER (the latest finalized block on that chain when it was written). Both are write-once: a copy or a move keeps them, so every copy still names its origin. Book-local until proposed as optional fields of /ytypes/base/ through a YIP.",
+  "kind": "abstract",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "primary_location",
+      "encounter"
+    ],
+    "properties": {
+      "primary_location": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_url",
+          "chain",
+          "channel",
+          "path"
+        ],
+        "description": "Where this record was FIRST filed. Write-once.",
+        "properties": {
+          "schema_url": {
+            "type": "string",
+            "pattern": "^https://[a-z0-9.-]+/[a-z0-9][a-z0-9-]{1,62}(/[A-Za-z0-9_][A-Za-z0-9._-]*)+\\.yobj$",
+            "description": "https://<chain domain>/<channel name><path>: a NAME, not a promise to serve. Must agree with chain, channel and path."
+          },
+          "chain": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "genesis"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+              },
+              "genesis": {
+                "type": "string",
+                "pattern": "^0x[0-9a-f]{64}$",
+                "description": "genesis block hash: the chain's identity"
+              }
+            }
+          },
+          "channel": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "id"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+              },
+              "id": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^(/[A-Za-z0-9_][A-Za-z0-9._-]*)+\\.yobj$",
+            "description": "lookup path in the channel's book, with the .yobj suffix"
+          }
+        }
+      },
+      "encounter": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "block_number",
+          "block_hash",
+          "observed_at"
+        ],
+        "description": "The latest FINALIZED block on primary_location.chain when this record was written: it was written no earlier than this. (A record cannot name the block that commits it.)",
+        "properties": {
+          "block_number": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "block_hash": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{64}$"
+          },
+          "observed_at": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$",
+            "description": "UTC date-time, YYYY-MM-DDThh:mm:ssZ"
+          }
+        }
+      }
+    }
+  }
+}

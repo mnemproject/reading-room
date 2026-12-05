@@ -1,0 +1,27 @@
+[project]
+name = "mnem-bootstrap"
+version = "0.0.1"
+description = "Clean-slate bootstrap (C6): local/cloud stack config + inventory-first preflight (Eval-1 entry)"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+# the Stack-assembly test exercises the real sibling components, so it needs their deps too
+test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "jsonschema>=4.0"]
+# `live` = the full real-chain runtime set: bootstrap is the canonical venv for running the live ops/
+# harnesses (inventory-eval.py, the deployment bootstrap) against a REAL node, so it needs the chain client
+# (substrate-interface) + the content runtime deps (cryptography/blake3/qrcode/jsonschema). `ops/setup.sh`
+# installs this. Without it a real-chain bootstrap hits ModuleNotFound mid-run (a lesson learned on a real deployment).
+live = ["substrate-interface>=1.7", "cryptography>=42", "blake3>=0.4", "jsonschema>=4.0", "qrcode[pil]>=7"]
+
+# Only `bootstrap` is the importable package. Pin it explicitly so setuptools' flat-layout auto-discovery
+# doesn't trip on the sibling `deploy/` dir — "Multiple top-level packages discovered: ['deploy',
+# 'bootstrap']" makes `pip install -e .` FAIL OUTRIGHT on a fresh machine. Long-lived dev venvs were
+# created before `deploy/` existed and so never re-ran the build, which is why this stayed hidden until CI
+# installed from scratch. Same fix, same reason, as services/index/pyproject.toml.
+[tool.setuptools]
+packages = ["bootstrap"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

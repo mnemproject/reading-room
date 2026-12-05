@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if info %}{{ info.deck.label or info.deck.name or 'Presentation' }}{% else %}Presentation{% endif %}{% if view == 'presenter' %} · presenter{% endif %} · mnem</title>
+  <link rel="stylesheet" href="{{ static('tokens.css') }}">
+  <link rel="stylesheet" href="{{ static('present.css') }}">
+</head>
+<body class="present-page{% if view == 'presenter' %} presenter{% endif %}">
+  <header class="pr-bar">
+    <a class="pr-back mono" href="/browse/{{ archive | urlencode }}/{{ book | urlencode }}?folder={{ folder | urlencode }}" title="back to the folder">← browse</a>
+    <span class="pr-title" id="pr-title">{% if info %}{{ info.deck.label or info.deck.name or folder }}{% else %}Presentation{% endif %}</span>
+    {% if info %}
+    <span class="pr-count mono" id="pr-count" title="slide">–</span>
+    <span class="pr-tools">
+      <button type="button" id="pr-prev" title="previous slide (←)">◀</button>
+      <button type="button" id="pr-next" title="next slide (→)">▶</button>
+      {% if view != 'presenter' %}
+      <button type="button" id="pr-rail-btn" title="slide list (G)">Slides</button>
+      <button type="button" id="pr-presenter" title="presenter view with notes, in a window of its own (P)">Presenter</button>
+      <button type="button" id="pr-full" class="pr-primary" title="full screen (F) · Esc leaves it">Present</button>
+      {% else %}
+      <button type="button" id="pr-reset" title="restart the clock">Reset clock</button>
+      {% endif %}
+    </span>
+    {% endif %}
+  </header>
+
+  {% if error %}
+  <main class="pr-error">
+    <p>This folder can't be played as a presentation.</p>
+    <p class="mono faint">{{ error }}</p>
+  </main>
+  {% elif view == 'presenter' %}
+  <main class="pp">
+    <section class="pp-now">
+      <div class="eyebrow">now</div>
+      <h1 id="pp-now-title">–</h1>
+      <div class="pp-notes" id="pp-notes"></div>
+      <div class="pp-links" id="pp-links"></div>
+    </section>
+    <aside class="pp-side">
+      <div class="pp-clock mono" id="pp-clock">--:--</div>
+      <div class="pp-elapsed mono" id="pp-elapsed" title="since this window opened">0:00</div>
+      <div class="eyebrow">next</div>
+      <div class="pp-next" id="pp-next">–</div>
+      <p class="faint pp-hint" id="pp-hint">This window follows the player. Keep the player open in its own window.</p>
+    </aside>
+  </main>
+  {% else %}
+  <main class="pr-main">
+    <aside class="pr-rail" id="pr-rail" hidden>
+      <div class="eyebrow">slides</div>
+      <ol id="pr-slides"></ol>
+    </aside>
+    <section class="pr-center">
+      <div class="pr-stage" id="pr-stage" data-aspect="{{ info.deck.aspect }}">
+        <iframe id="pr-frame" src="{{ info.deck_url }}" title="{{ info.deck.label or 'presentation' }}"
+                sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
+        <div class="pr-blank" id="pr-blank" hidden></div>
+        <!-- drawn by the ROOM over the deck, which cannot cover it: the stage is the deck's content, not the room -->
+        <div class="pr-mark mono" aria-hidden="true">deck · not the room</div>
+      </div>
+      <div class="pr-under">
+        <div class="pr-links" id="pr-links"></div>
+        <div class="pr-note mono faint" id="pr-note"></div>
+      </div>
+    </section>
+  </main>
+  {% endif %}
+
+  {% if info %}
+  <script>window.PRESENT = {{ {"info": info, "view": view} | tojson }};</script>
+  <script src="{{ static('present.js') }}"></script>
+  {% endif %}
+</body>
+</html>

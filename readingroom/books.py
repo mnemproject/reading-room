@@ -1,0 +1,1564 @@
+"""Archives → books: the home surface, plus request-access filing.
+
+Sources, in the local-custody order: the archive's join workspace (keyring + books.json +
+join-response endpoints, written by the wizard), the deployment's index for live heads
+(`GET /books/{b}/root_kuri` / `/head` — the same HTTP surface every mnem tool reads), and
+the request book for governance asks — filed through ops/file-request-kilai.py's own
+functions (`build_request_leaf` → `request_shard_path` → `file_via_kilai`), so the leaf is
+byte-identical to the CLI's and the custodian's loop reads the SAME request.
+
+Stacks come from an injectable provider; the default builds them with
+`bootstrap.kilai.build_stacks` inside the sanctioned `scoped_env` window (the CLI's own
+pattern), from the workspace's join-response endpoints + minted mnemonic — so the signer is
+the USER's key and nothing leaks into the ambient environment.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any, Callable, Optional
+
+from . import archivist
+from .session import JoinError, JoinService, _call, permalink_host
+
+
+def _endpoint(url: Optional[str]) -> Optional[str]:
+    """An endpoint for comparing, not dialling: no trailing slash, scheme and host lower-cased."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    from urllib.parse import urlsplit, urlunsplit
+    u = urlsplit(url.strip())
+    return urlunsplit((u.scheme.lower(), u.netloc.lower(), u.path.rstrip("/"), u.query, "")) or url.strip()
+
+
+def _private_rpc(rpc: Optional[str]) -> bool:
+    """True when an rpc URL names a host only reachable from inside its own network: a private,
+    loopback, link-local, shared (100.64/10) or other non-global IP, `localhost`, or a `.internal` /
+    `.local` name. A public
+    hostname is taken at its word (False); an unparseable URL is not private — the door then fails
+    loudly where it is dialed rather than being silently skipped here."""
+    if not rpc or not isinstance(rpc, str):
+        return False
+    import ipaddress
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(rpc).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".internal", ".local")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # `not is_global` also covers shared address space (100.64/10, e.g. Tailscale), which
+    # `is_private` leaves out; the named checks keep IPv4-mapped forms right on older Pythons.
+    return (not ip.is_global) or ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+def _door_choice(resp: dict, settings: dict) -> tuple:
+    """The operator's saved door choice and whether it is OUTDATED: its door has no endpoint any more, or
+    the CHOSEN door's endpoint moved since the choice was made (`chain_door_for`, arann's switch-over).
+    A relay redeployed elsewhere does not unseat a deliberate rpc choice; a choice saved before endpoints
+    were recorded is kept while its door still exists."""
+    chosen = settings.get("chain_door") if settings.get("chain_door") in ("rpc", "relay") else None
+    if chosen is None:
+        return None, False
+    key = "rpc" if chosen == "rpc" else "relay_url"
+    now = resp.get(key) or None
+    made_for = settings.get("chain_door_for")
+    moved = isinstance(made_for, dict) and _endpoint(made_for.get(key)) != _endpoint(now)
+    return chosen, (not now) or moved
+
+
+def door_of(resp: dict, settings: dict) -> str:
+    """The chain door an archive uses: the operator's choice in settings.json (unless it is outdated, see
+    `_door_choice`), else `rpc` when Packet 2 names an rpc they can plausibly reach and `relay` when it
+    names only a private one beside a relay. ONE rule, read by `BookService.chain_door` and by the status
+    bar (`IdentityService`), so the two never disagree."""
+    rpc, relay = resp.get("rpc") or None, resp.get("relay_url") or None
+    chosen, stale = _door_choice(resp, settings)
+    if chosen is not None and not stale:
+        return chosen
+    return "rpc" if rpc and not (_private_rpc(rpc) and relay) else "relay"
+
+log = logging.getLogger("readingroom.books")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# A request's uuid is SEEDED from kind+target+params, so an identical ask addresses the same leaf —
+# and `ops/file-request-kilai.py` refuses to re-file over one the custodian has already acted on
+# (that refusal is right: overwriting a decision with a fresh `pending` could hide a decline).
+# Its remedy, though, is a CLI flag (`--in-reply-to <uuid>`), and an operator at the room's request
+# form has no command line to type it on. The remedy is purely mechanical and is exactly what the
+# room would do by hand, so the room DOES it: the same question, filed anew IN REPLY TO the settled
+# one, continuing the thread. Only for a SETTLED exchange — an ask still in flight is still the
+# custodian's to answer, and re-filing it would erase work in progress, so that stays a refusal
+# (a readable one, with no flags in it).
+# `answered` is SETTLED for this purpose: the custodian wrote their answer, so a re-ask is a fresh
+# question about a thread that already has one — exactly the discover case (ask what you may join, read
+# the answer, ask again next week). Only `in_progress` / `routed` are genuinely still the custodian's.
+_SETTLED_REQUEST_STATUSES = frozenset({"closed", "done", "rejected", "failed", "answered"})
+_UUID_IN_TEXT = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                           r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_ALREADY_STATE = re.compile(r"\balready\s+['\"`]?([a-z_]+)['\"`]?")
+
+
+def _book_kind(label: Optional[str]) -> Optional[str]:
+    """`code book` / `data book` / `principal book` from the label the custodian gave it, else None.
+
+    The SAME rule `book_identity` applies for one book, hoisted so the holdings rows carry it too: a row
+    cannot offer a code book's controls without knowing it is one, and re-deriving it in the browser from
+    a label prefix would put the custodian's naming convention in two places."""
+    lab = (label or "").lower()
+    if lab.startswith("code book"):
+        return "code book"
+    if lab.startswith("data book"):
+        return "data book"
+    if "principal" in lab:
+        return "principal book"
+    return None
+
+
+def _params_digest(params: Optional[str]) -> str:
+    """A stable fingerprint of an ask's params, for recognising the SAME question asked twice.
+
+    Canonical JSON when it parses, the raw string when it does not — a digest is only ever compared with
+    another digest, so an unparseable params string still matches its own twin and never matches a
+    different one. Empty and `{}` deliberately agree: a form that omits params and one that sends an empty
+    object are the same ask."""
+    import hashlib
+    raw = (params or "").strip()
+    try:
+        obj = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def _created_kind(ask: dict) -> str:
+    """The `<purpose> book` a created book's label leads with; a book asked for with no purpose is `book`."""
+    purpose = ask.get("purpose")
+    return f"{purpose} book" if isinstance(purpose, str) and purpose else "book"
+
+
+def _params_facts(params: Optional[str]) -> dict:
+    """What a created book's ask named that its reply will not: `project_id` (or the older `project`),
+    `purpose`, and `drive: true` when it asked for the book on the drive. Empty when the params name none."""
+    try:
+        obj = json.loads(params) if params else {}
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    out = {"project_id": obj.get("project_id") or obj.get("project"), "purpose": obj.get("purpose")}
+    facts = {k: v for k, v in out.items() if isinstance(v, str) and v}
+    if obj.get("drive") is True:      # a create_book asked to put the new book on the drive as it is made
+        facts["drive"] = True
+    return facts
+
+
+def _twin_in_refusal(message: str) -> tuple[Optional[str], Optional[str]]:
+    """`(status, uuid)` of the request an "already <status>" refusal is about — else `(None, None)`.
+
+    Recognition, not parsing of a contract: the archivist's message is prose, so this asks for BOTH
+    halves of the fact it needs — a status word after "already" that the request vocabulary knows,
+    and a uuid somewhere in the text (the shard path and the suggested flag both carry it, and they
+    are the same deterministic uuid). Either half missing means this is some other refusal and it is
+    surfaced untouched."""
+    state = _ALREADY_STATE.search(message or "")
+    found = _UUID_IN_TEXT.search(message or "")
+    if not state or not found or state.group(1) not in _request_statuses():
+        return None, None
+    return state.group(1), found.group(0)
+
+
+def _request_statuses() -> tuple:
+    """The request vocabulary, read from the validator that owns it — never re-listed here, so a
+    status added later is recognised without anyone remembering to. An unavailable library is an
+    empty vocabulary: nothing is recognised and every refusal is surfaced verbatim."""
+    try:
+        from physical.requests import REQUEST_STATUSES
+    except Exception:  # noqa: BLE001 — no vocabulary is a reason to surface, not to guess
+        return ()
+    return tuple(REQUEST_STATUSES)
+
+
+import contextlib
+import threading
+
+#: ONE ENV WINDOW AT A TIME, process-wide. `os.environ` is the process's, and `build_stacks` reads the
+#: window's keys (`MNEM_RPC`, `MNEM_RELAY_URL`/`_TOKEN`, `MNEM_CLOUD_STORE_REF`, `MNEM_INDEX_URL`,
+#: `MNEM_KEYRING_PATH`, `MNEM_OPERATOR_MNEMONIC`, and the neutral keys below) DURING the call. Two
+#: unlocked windows open at once — two books opened together, or two identities — interleave their sets
+#: and restores, so one build can read the other's mnemonic or keyring and open a book as the wrong
+#: identity. Every read of those keys happens inside the `build_stacks` call body, so holding this lock
+#: for the whole window is enough. Re-entrant, so a window opened inside another on the same thread
+#: (nothing does today) cannot deadlock itself.
+_ENV_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _env_window(values: dict):
+    """Set the given keys (None = REMOVE) plus remove every other env key build_stacks
+    consults, restoring the ambient environment exactly afterwards. ops/file-request-kilai's
+    scoped_env cannot express "absent" (it skips None), which is why this exists. Serialized by
+    `_ENV_LOCK` — see there."""
+    neutral = ("MNEM_STORE_DIR", "MNEM_INDEX_DB", "MNEM_INDEX_BACKEND",
+               "MNEM_INDEX_DATASTORE_NAMESPACE", "MNEM_CONTENT_KEY_HEX")
+    window = dict(values)
+    for k in neutral:
+        window.setdefault(k, None)
+    with _ENV_LOCK:
+        yield from _env_window_locked(window)
+
+
+def _env_window_locked(window: dict):
+    previous = {k: os.environ.get(k) for k in window}
+    try:
+        for k, v in window.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        yield
+    finally:
+        for k, old in previous.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+
+
+def _entries(value) -> list:
+    """The list inside a cached share field, or nothing.
+
+    A LIST, checked as one. Every entry here was written by a custodian and passed through a JSON cache,
+    so `shared_books` can arrive as a bare string — and iterating a string yields CHARACTERS, each of
+    which passes an `isinstance(str)` guard. `"abc"` became three book uuids `a`, `b`, `c`, silently
+    inventing project membership for books that do not exist."""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def is_principal_label(label) -> bool:
+    """Whether a book's label marks it as the operator's PRINCIPAL book: "principal book …", or the older
+    "my principal book (chNN)" an earlier room wrote into `books.json` before the vault's purpose relabelled
+    it ("principal book · …"). One rule for every place that looks — `principal_book`, the mailbox, and the
+    vault merge that relabels — so a room cannot find its principal book in one place and miss it in another
+    (mnembyte, 2026-12-03: collect-keys and the mailbox both refused with "no principal book known")."""
+    return re.match(r"^(my )?principal book\b", str(label or "").strip().lower()) is not None
+
+
+def _is_request_book(info: dict) -> bool:
+    """Whether the custodian's own label marks this book as the archive's request book.
+
+    The label is written by the custodian when they seal the keyring entry, and it is the only signal a
+    freshly joined room has: `requests.json` exists only once the operator sets the request book in the
+    settings panel. `principal()` leans on the same convention from the same source, so a room that
+    trusts one and not the other would be inconsistent for no reason."""
+    return str(info.get("label") or "").strip().lower().startswith("request book")
+
+
+class BookService:
+    def __init__(self, data_dir: str, join: JoinService,
+                 stacks: Optional[Callable] = None,
+                 index_client: Optional[Callable[[str], Any]] = None):
+        self.root = os.path.expanduser(data_dir)
+        self.join = join
+        self._stacks_is_default = stacks is None
+        self._stacks = stacks or self._stacks_from_env
+        self._index_client = index_client or self._httpx_index
+        import threading
+        self._clients: dict = {}
+        self._worktrees: dict = {}
+        self._worktree_fps: dict = {}       # wkey -> the door fingerprint the worktree was built through
+        self._log_locks: dict = {}
+        self._locks_guard = threading.Lock()
+        self._build_locks: dict = {}
+        from .anchoring import Anchoring
+        # the room's write lane: filings ride an 18-second window and anchor ONCE, signed here with
+        # the user's own key (see readingroom/anchoring.py)
+        self.anchoring = Anchoring(self)
+
+    def _ident(self, archive: str):
+        """The identity acting on `archive` — part of every cache and lock key below, because two
+        identities on one archive have two workspaces, two keyrings and two signers."""
+        return self.join.active_identity(archive)
+
+    def _log_lock(self, archive: str):
+        import threading
+        with self._locks_guard:
+            return self._log_locks.setdefault((archive, self._ident(archive)), threading.Lock())
+
+    def _build_lock(self, key):
+        """A per-key lock. Every key is `(kind, archive, …)`, and it is scoped HERE to the identity
+        acting on that archive, so no caller can forget to: two identities building the same book's
+        worktree hold two locks over two folders."""
+        import threading
+        key = tuple(key) + (self._ident(key[1]),)
+        with self._locks_guard:
+            return self._build_locks.setdefault(key, threading.RLock())
+
+    # ------------------------------------------------------------- providers
+
+    def _response(self, archive: str) -> dict:
+        resp = self.join._read(archive, "join-response.json")
+        if not resp:
+            raise JoinError(f"{archive}: no join response — finish the join wizard first")
+        return resp
+
+    def _httpx_index(self, archive: str):
+        # ONE client per (archive, endpoint) — re-polling the join response (the 421 remedy)
+        # must take effect without a restart, so a changed base drops the stale client
+        base = self._response(archive).get("content_index")
+        if not base:
+            raise JoinError(f"{archive}: the join response names no content_index endpoint")
+        ckey = (archive, self._ident(archive))
+        with self._build_lock(("client", archive)):
+            cached = self._clients.get(ckey)
+            if cached is None or cached[0] != base:
+                import httpx
+                if cached is not None:
+                    try:
+                        cached[1].close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._clients[ckey] = (base, httpx.Client(base_url=base, timeout=10))
+            return self._clients[ckey][1]
+
+    def _stacks_from_env(self, archive: str, book: str, channel: int, dep_dir: str = None):
+        """(origin, local, key, signer) over the archive's endpoints — build_stacks inside
+        the CLI's own scoped_env window; the mnemonic is the workspace's minted identity.
+        The window sets the SEVEN keys build_stacks reads (store ref, index url, relay url,
+        relay token, rpc, keyring path, mnemonic) from the archive's OWN response, and POPS
+        every other MNEM_* it consults — an operator's ambient archivist env (including a
+        different deployment's relay bearer) can never leak into an archive's connection."""
+        from bootstrap.kilai import build_stacks
+        ws = self.join.workspace(archive)
+        resp = self._response(archive)
+        keys = self.join.keys(archive) or {}
+        missing = [k for k in ("content_index", "media") if not resp.get(k)]
+        if missing or not (resp.get("relay_url") or resp.get("rpc")):
+            raise JoinError(f"{archive}: the join response is missing "
+                            f"{missing or ['relay_url or rpc']} — ask the custodian to "
+                            "re-issue Packet 2 with the deployment endpoints")
+        if not (keys.get("sr25519_mnemonic") or keys.get("signer") == "extension"):
+            raise JoinError(f"{archive}: no minted identity in this workspace")
+        env = {
+            "MNEM_CLOUD_STORE_REF": resp.get("media"),
+            "MNEM_INDEX_URL": resp.get("content_index"),
+            "MNEM_RPC": resp.get("rpc"),
+            "MNEM_KEYRING_PATH": self.join.keyring_path(archive),
+            # the SIGNER IS PASSED, never put in the environment: `os.environ` is the process's, and a
+            # subprocess started while a window is open (media_meta's decoders copy os.environ) would
+            # inherit the mnemonic. The window still POPS any ambient one.
+            "MNEM_OPERATOR_MNEMONIC": None,
+        }
+        # CHAIN DOOR — the operator's per-archive SETTING (`chain_door`), defaulting to the public
+        # RPC when the deployment names one. `build_stacks` prefers the relay whenever MNEM_RELAY_URL
+        # is set (bootstrap/kilai.py: `use_relay = bool(relay_url)`), and the relay is bearer-gated:
+        # a Packet-2 that carries NO relay_token (a public-chain archive) then 401s on
+        # every read, which is exactly what stops a yObj rendering. Dialing the node directly, the
+        # operator — a seated actant — reads AND anchors straight on the chain, no bearer needed.
+        # The relay stays available as the other door (a VPC-internal node has only that one).
+        # The media gateway (MNEM_CLOUD_STORE_REF) serves content bytes through either door.
+        if self.chain_door(archive)["chain_door"] == "rpc":
+            env["MNEM_RELAY_URL"] = None
+            env["MNEM_RELAY_TOKEN"] = None
+        else:
+            env["MNEM_RELAY_URL"] = resp.get("relay_url")
+            env["MNEM_RELAY_TOKEN"] = resp.get("relay_token")   # the archive's OWN bearer, never ambient
+        if dep_dir is None:
+            dep_dir = os.path.join(ws, "worktrees", book)
+        os.makedirs(dep_dir, exist_ok=True)
+        # a Keypair, or for an identity held in a browser extension a BrowserSigner (readingroom/signing.py)
+        signer = self.join.chain_signer(archive, what=f"the Reading Room: a book on {archive}")
+        with _env_window(env):
+            # cache_writes=False: what the room SEALS goes to origin and is not copied again into the local
+            # cache — a 15 GB upload would otherwise cost 15 GB more of this machine's disk. Reads still cache.
+            return build_stacks(dep_dir, book, channel, shallow=True, signer=signer, cache_writes=False)
+
+    # ------------------------------------------------------------------ reads
+
+    def archives(self) -> list[dict]:
+        out = []
+        for name in self.join.deployments():
+            st = self.join.state(name)
+            # count what the room SHOWS, not what the keyring holds: the request book is held and never
+            # displayed, and a card reading "3 book(s)" over a list of 2 is a small lie the operator has
+            # to explain to themselves
+            row = {"name": name, "identity": st.get("identity"),
+                   "identities": st.get("identities") or [], "step": st.get("step"),
+                   "address": st.get("address"),
+                   "books": len(self.books(name)) if st.get("identity") else 0,
+                   **({"error": st["error"]} if st.get("error") else {})}
+            # ONE ARCHIVE'S BROKEN WORKSPACE IS THAT ARCHIVE'S ROW, never the whole list's 500: state()
+            # already reads it as `misconfigured` with the reason, and the endpoints are a bonus
+            try:
+                resp = self.join._read(name, "join-response.json") or {}
+            except (JoinError, ValueError, OSError):
+                resp = {}
+            row["endpoints"] = {k: resp.get(k) for k in
+                                ("content_index", "media", "relay_url", "genesis") if resp.get(k)}
+            # the archive's NAME is its permalink host (docs/archive-name-build-plan.md); a name joined before the
+            # rule that is not a slug has none, and says so rather than minting a link that cannot resolve
+            row["permalink_host"] = permalink_host(name)
+            out.append(row)
+        return out
+
+    def books(self, archive: str) -> list[dict]:
+        """The archive's books as the room OFFERS them — which deliberately excludes the request book.
+
+        The request book is the CUSTODIAN's shared inbox: every operator's governance asks are filed into
+        it, and this operator's seat can read all of them. The room holds it as a LANE (it files asks
+        there and reads its own statuses back), never as an archive to browse — listing it invites an
+        operator to open a book whose contents are other people's correspondence. So it is hidden here,
+        which is the one place the room decides what to show.
+
+        Two signals, because a room usually has only the second: the book CONFIGURED as the request book,
+        and a book the custodian LABELLED as one. `requests.json` is written when the operator sets the
+        request book in the room, and a joiner who has never opened that panel has no such file — yet the
+        keyring the custodian delivered already says "request book …" in the label. The same label
+        convention `principal()` falls back to, from the same source.
+
+        Nothing about the mechanism changes: `request_book()` still names it and the request routes still
+        use it. This is about what is put in front of a reader."""
+        coords = self.join._read(archive, "books.json") or {}
+        held = self._held(archive)
+        rb = (self.request_book(archive) or {}).get("book")
+        learned_labels = self._learned_book_labels(archive)
+        fresh = self._unseen_grants(archive)
+        rows = []
+        for uuid, info in sorted(coords.items()):
+            # hide the configured lane AND anything else labelled like one. Gating the label rule on
+            # "no lane configured" put a SECOND request book on the page the moment a lane was set —
+            # and a request book is every operator's correspondence, the one thing this list must not
+            # show. The uuids are not lost: `request_book_candidates` hands them to the lane settings,
+            # which is where a book labelled "Request book scans, 1890" gets reclaimed.
+            if uuid == rb or _is_request_book(info):
+                continue
+            label = info.get("label") or uuid
+            # a placeholder label (what a collected key or the grants leaf could say) yields to a name the
+            # custodian's reply gave the book
+            if uuid in learned_labels and (label.startswith("granted book") or label in ("content-key", uuid)):
+                label = learned_labels[uuid]
+            rows.append({"uuid": uuid, "channel": info.get("channel"),
+                         "label": label, "has_key": uuid in held, "kind": _book_kind(label),
+                         "new": uuid in fresh and uuid in held})
+        return rows
+
+    # ------------------------------------------------------------- granted, and not yet opened
+
+    def _granted(self, archive: str) -> dict:
+        """`granted.json` in the acting identity's folder: `{book: {collected_at, seen}}`. A corrupt file is
+        an empty record — the badge is news, and losing it costs a badge, never a book."""
+        try:
+            g = self.join._read(archive, "granted.json") or {}
+        except (ValueError, OSError):
+            return {}
+        return g if isinstance(g, dict) else {}
+
+    def _unseen_grants(self, archive: str) -> set:
+        return {b for b, rec in self._granted(archive).items() if isinstance(rec, dict) and not rec.get("seen")}
+
+    def record_granted(self, archive: str, books: list) -> None:
+        """Remember that these books' keys were just collected for the acting identity. A collection only
+        ever happens for a key NOT already held, so it is always news — a book whose key was lost and is
+        granted again is new again, rather than keeping an old `seen`."""
+        from content.keyring import atomic_write_text
+        with self._log_lock(archive):
+            g = self._granted(archive)
+            for b in books:
+                g[b] = {"collected_at": _now(), "seen": False}
+            atomic_write_text(os.path.join(self.join.workspace(archive), "granted.json"),
+                              json.dumps(g, indent=2), mode=0o600)
+
+    def mark_seen(self, archive: str, book: str) -> bool:
+        """The reader opened (or dismissed) a newly granted book: it stops being "new" — for the acting
+        identity only. True when a mark was cleared."""
+        from content.keyring import atomic_write_text
+        with self._log_lock(archive):
+            g = self._granted(archive)
+            rec = g.get(book)
+            if not isinstance(rec, dict) or rec.get("seen"):
+                return False
+            rec["seen"] = True
+            atomic_write_text(os.path.join(self.join.workspace(archive), "granted.json"),
+                              json.dumps(g, indent=2), mode=0o600)
+            return True
+
+    def _held(self, archive: str) -> set:
+        """The book uuids this workspace holds a key for. A corrupt ring means "no keys", never a 500:
+        `has_key` is a badge, and taking the whole books list down to render it is the worse answer."""
+        from content.keyring import KeyRing
+        ring_path = self.join.keyring_path(archive)
+        if not ring_path or not os.path.exists(ring_path):
+            return set()
+        try:
+            return set(KeyRing.load(ring_path).book_uuids())
+        except Exception:  # noqa: BLE001
+            return set()
+
+    def request_book_candidates(self, archive: str) -> list:
+        """Every book that READS like a request lane — the rows `books()` withholds. The lane settings
+        render these, so an ambiguous or unkeyed lane can still be configured by uuid; without them the
+        hiding rule would be a deadlock (invisible, and `set_request_book` needs the uuid)."""
+        coords = self.join._read(archive, "books.json") or {}
+        held = self._held(archive)
+        return [{"uuid": uuid, "channel": info.get("channel"), "label": info.get("label") or uuid,
+                 "has_key": uuid in held}
+                for uuid, info in sorted(coords.items()) if _is_request_book(info)]
+
+    def principal_book(self, archive: str) -> Optional[dict]:
+        """The operator's principal book — the join response names its channel; books.json (the keyring the
+        same response delivered) names the book on that channel; the label convention is the fallback.
+        None when neither says (the mailbox's `principal()` refuses in that case; here the caller falls back
+        to the vault)."""
+        resp = self.join._read(archive, "join-response.json") or {}
+        coords = self.join._read(archive, "books.json") or {}
+        pch = resp.get("principal_channel")
+        if pch is not None:
+            for uuid, info in coords.items():
+                if str(info.get("channel")) == str(pch):
+                    return {"book": uuid, "channel": info.get("channel"), "label": info.get("label")}
+        for uuid, info in coords.items():
+            if is_principal_label(info.get("label")):
+                return {"book": uuid, "channel": info.get("channel"), "label": info.get("label")}
+        return None
+
+    def live_whoami(self, archive: str) -> Optional[tuple]:
+        """The whoami AS THE CUSTODIAN LAST FILED IT — `/whoami.yobj` in the operator's principal book, read
+        live — or None when the book is unknown, unkeyed, or the leaf is not there.
+
+        THE VAULT IS A STAMPED CACHE, AND IT GOES STALE THE MOMENT A JOIN IS FULFILLED. `join_project`
+        fulfilment re-files the whoami into the principal book with the new project + role; the vault copy
+        keeps saying `projects: []` until the operator runs `refresh-vault`. The room read the vault, so an
+        operator who had just been seated on a project was shown "not joined" beside a `join` button — one
+        click from filing the same ask again. This room holds the principal book's key, so it reads the
+        truth directly and returns `(whoami, root_kuri)`; the caller refreshes the vault from it."""
+        pb = self.principal_book(archive)
+        if not pb:
+            return None
+        try:
+            kl, _ = self.worktree(archive, pb["book"])
+            raw = kl.read_shallow("/whoami.yobj")
+            whoami = json.loads(raw)
+        except Exception:  # noqa: BLE001 — no leaf / no key / no reach: the vault copy is the fallback
+            return None
+        if not isinstance(whoami, dict) or whoami.get("ytype") != "/ytypes/whoami/":
+            return None
+        root = None
+        try:
+            root = kl.root_kuri
+        except Exception:  # noqa: BLE001
+            root = None
+        return whoami, root
+
+    def _vault_identity(self, archive: str) -> tuple:
+        """`(vault_root, identity_dir_name)` for this archive's bound identity, or `(root, None)`.
+
+        The vault is the OPERATOR's own cache of what the custodian's whoami said — `ops/register-join.py`
+        populates it at registration. The room reads it rather than re-deriving, because the whoami is the
+        truth and the vault is its stamped projection; a second derivation is a second thing to disagree.
+        Matched on the ADDRESS this workspace minted, so a vault holding several identities for one
+        deployment can never hand back somebody else's holdings."""
+        from content import operator_vault as ov
+        root = ov.vault_root()
+        try:
+            addr = self.join.address(archive) or ""
+            if not addr:
+                return root, None
+            # `list_identities` includes retired ones by default, and identity dirs are
+            # `<label>--<addr8>`, so one address can wear two: a retired `curator--5abcdefg` sorts
+            # before an active `operator--5abcdefg` and would serve its stale whoami and books.
+            for name in ov.list_identities(root, archive, include_retired=False):
+                ident = ov.read_identity_safe(root, archive, name) or {}
+                if ident.get("ss58") == addr:
+                    return root, name
+        except Exception:  # noqa: BLE001 — no vault, or an unreadable one, is simply no extra detail
+            return root, None
+        return root, None
+
+    def book_identity(self, archive: str, book: str) -> dict:
+        """What a page header should SAY about a book: the project it belongs to (name + stable uuid), its
+        KIND (code book / data book) and the operator's roles — as the holdings know them. The book uuid is
+        an address, not a name; a header that leads with the project reads like the archive is organised,
+        which it is. Unknown facts are None, never guessed: a book the whoami did not place under a project
+        keeps the uuid as its title."""
+        try:
+            h = self.holdings(archive)
+        except Exception:  # noqa: BLE001 — the header is decoration; a holdings failure must not 500 the page
+            h = {}
+        out = {"project_id": None, "project_uuid": None, "kind": None, "roles": [], "label": None}
+        for g in h.get("projects") or []:
+            for b in g.get("books") or []:
+                if b.get("uuid") == book:
+                    out.update(project_id=g.get("project_id"), roles=list(g.get("roles") or []), label=b.get("label"))
+        if out["label"] is None:
+            for g in h.get("ungrouped") or []:
+                for b in g.get("books") or []:
+                    if b.get("uuid") == book:
+                        out["label"] = b.get("label")
+        out["kind"] = _book_kind(out["label"])
+        if out["project_id"]:
+            try:
+                from physical.app_registry import project_uuid
+                out["project_uuid"] = project_uuid(out["project_id"])
+            except Exception:  # noqa: BLE001 — the registry helper is a convenience, not a requirement
+                out["project_uuid"] = None
+        return out
+
+    def holdings(self, archive: str) -> dict:
+        """The archive's books GROUPED BY PROJECT, the way an operator thinks about them.
+
+        WHAT IS AND IS NOT KNOWABLE HERE, because the grouping must never be invented. A whoami project
+        entry is `{project_id, roles}` — it names the projects the operator is on and their role in each,
+        and it does NOT map a book to a project. The vault's `projects/<id>/coords.json` names ONE book per
+        project (the project's own), and its `books/<uuid>.json` carries `purpose` + `role` but no project.
+        So a book's project is genuinely unknown unless the operator learned it: the one authority is a
+        BOOKS-SCOPE discovery share, which the custodian curates and which arrives carrying its
+        `project_uuid` — the mailbox reads exactly that.
+
+        So: books whose project is known are grouped under it; the rest are grouped by their `purpose`
+        (`principal`, `request`, …), which is a fact the custodian wrote, under a heading that says the
+        project is not recorded rather than implying there is none. Absent is UNKNOWN, not zero — the same
+        rule the backlink view and the leaf counts follow.
+
+        `projects` lists what the whoami says even when it is EMPTY, because "you are on no projects yet"
+        is the finding an operator needs (and the thing the inbox's `join_project` action answers)."""
+        from content import operator_vault as ov
+        root, ident = self._vault_identity(archive)
+        rows = {b["uuid"]: dict(b) for b in self.books(archive)}
+        projects: list = []
+        detail: dict = {}
+        whoami_stamp = None
+        if ident:
+            # LIVE FIRST. The vault is refreshed from the live leaf when they differ, so the CLI and the
+            # room agree afterwards; the vault copy is only the answer when the book cannot be read.
+            whoami = None
+            live = self.live_whoami(archive)
+            if live is not None:
+                whoami, live_root = live
+                try:
+                    cached, _ = ov.read_whoami(root, archive, ident)
+                except Exception:  # noqa: BLE001
+                    cached = None
+                if cached != whoami:
+                    try:
+                        ov.write_whoami(root, archive, ident, whoami, principal_root=live_root)
+                    except Exception:  # noqa: BLE001 — the page still shows the truth it read
+                        pass
+            try:
+                if whoami is None:
+                    whoami, stamp = ov.read_whoami(root, archive, ident)
+                    whoami_stamp = stamp
+                else:
+                    whoami_stamp = {"principal_root": live_root, "fetched_at": _now(), "source": "live"}
+                for entry in (whoami or {}).get("projects") or []:
+                    projects.append({"project_id": entry.get("project_id"),
+                                     "roles": list(entry.get("roles") or []), "books": []})
+            except Exception:  # noqa: BLE001 — an absent/unreadable whoami leaves projects UNKNOWN, not empty
+                whoami_stamp = None
+            for uuid in ov.list_books(root, archive, ident):
+                rec = ov.read_book(root, archive, ident, uuid) or {}
+                if uuid in rows:
+                    for k in ("purpose", "role"):
+                        if rec.get(k):
+                            rows[uuid][k] = rec[k]
+                detail[uuid] = rec
+            for pid in ov.list_projects(root, archive, ident):
+                coords = ov.read_coords(root, archive, ident, pid) or {}
+                slot = next((p for p in projects if p["project_id"] == pid), None)
+                if slot is None:
+                    slot = {"project_id": pid, "roles": list(coords.get("roles") or []), "books": []}
+                    projects.append(slot)
+                b = coords.get("book_uuid")
+                if b and b in rows:
+                    slot["books"].append(dict(rows.pop(b), via="the project's own coords"))
+        # a PRE-APPROVED INVITE seated this identity on its projects in the join itself (the custodian's seat ran
+        # join_project with the invite's role): the operator IS on them, said by the custodian's own Packet 2,
+        # even before a refreshed whoami names them
+        invited = self._invited_projects(archive)
+        for pid, inv in invited.items():
+            slot = next((p for p in projects if p["project_id"] == pid), None)
+            if slot is None:
+                projects.append({"project_id": pid, "roles": [inv["role"]] if inv.get("role") else [],
+                                 "books": [], "via": "your invite"})
+            elif inv.get("role") and inv["role"] not in slot["roles"]:
+                slot["roles"].append(inv["role"])
+        # what a books-scope discovery share taught us: book -> project, learned from a human's curation
+        learned = self._learned_book_projects(archive) or {}
+        created = self._created_books(archive)
+        # resolve a share's project UUID to the project_id the whoami uses, so a learned book joins the
+        # group the operator already sees rather than opening a second one under a raw uuid
+        name_of: dict = {}
+        try:
+            from physical.app_registry import project_uuid_candidates
+            for slot in projects:
+                for cand in project_uuid_candidates(slot.get("project_id") or ""):
+                    name_of[cand] = slot.get("project_id")
+        except Exception:  # noqa: BLE001
+            name_of = {}
+        # a share or a fulfilment reply names the project it speaks of — that name is what a group shows
+        # for a project the whoami does not (yet) list, instead of a raw uuid
+        offered = self._offered(archive)
+        for op in offered.get("projects") or []:
+            if isinstance(op.get("project_uuid"), str) and isinstance(op.get("project_id"), str) and op["project_id"]:
+                name_of.setdefault(op["project_uuid"], op["project_id"])
+        for book, pid in learned.items():
+            if book not in rows:
+                continue
+            pid = name_of.get(pid, pid)
+            slot = next((p for p in projects if p["project_id"] == pid), None)
+            if slot is None:
+                slot = {"project_id": pid, "roles": [], "books": [], "from_share": True,
+                        "project_uuid": next((u for u, n in name_of.items() if n == pid), pid)}
+                projects.append(slot)
+            ask = created.get(book)
+            via = ("your create_book ask named its project" if ask and ask.get("project_id") == learned[book]
+                   else "your invite named its project"
+                   if book in (invited.get(learned[book]) or {}).get("books", ())
+                   else "a curated share named its project")
+            slot["books"].append(dict(rows.pop(book), via=via))
+        projects.sort(key=lambda p: str(p.get("project_id") or ""))
+        ungrouped: dict = {}
+        for row in rows.values():
+            ungrouped.setdefault(row.get("purpose") or "not recorded", []).append(row)
+        # what has been OFFERED but is not held: shown apart from what the operator is on, and with the
+        # books they do not yet hold marked as such, so the listing never implies possession.
+        # A share names a project by UUID and the whoami names it by ID — and the two are a pure
+        # derivation (`project_uuid_candidates`: the new seed and the legacy one), so the uuid can be
+        # resolved to the operator's own name for it without asking anybody. That is the difference
+        # between "project 3f2a…" and "project my-project" on the page.
+        by_uuid = {}
+        try:
+            from physical.app_registry import project_uuid_candidates
+            for slot in projects:
+                for cand in project_uuid_candidates(slot.get("project_id") or ""):
+                    by_uuid[cand] = slot.get("project_id")
+        except Exception:  # noqa: BLE001 — without the derivation the uuid simply stays a uuid
+            by_uuid = {}
+        # membership is what the WHOAMI says. A slot a share created (`from_share`) is the room
+        # knowing which project a book belongs to — not the operator being on it — and counting it
+        # would report a seat nobody granted.
+        member_ids = {x.get("project_id") for x in projects if not x.get("from_share")}
+        for p in offered["projects"]:
+            named = by_uuid.get(p["project_uuid"])
+            if named:
+                p["project_id"] = named
+            # the comparison is on the ID both sides now speak, never the uuid: `project_uuid_candidates`
+            # returns uuid5 seeds and never the input, so `project_id == project_uuid` is never true and
+            # every joined project rendered as "not joined" — one click from filing a join_project for a
+            # project the operator is already seated on
+            p["joined"] = (named or p.get("project_id")) in member_ids
+        held_or_grouped = ({b["uuid"] for p in projects for b in p["books"]}
+                           | {r["uuid"] for r in rows.values()})
+        offered["books"] = [dict(b, held=b["book_uuid"] in held_or_grouped) for b in offered["books"]]
+        # The project's canonical uuid, once, server-side. A deployment is filed at
+        # `/deployments/<project_uuid>/<code_book>/`, so the row cannot find its own service without it —
+        # and `project_id` is the only thing the whoami names. Derived, never invented: an id that does not
+        # resolve stays None and the row simply shows no service, which is honest.
+        for _p in projects:
+            try:
+                from physical.app_registry import project_uuid as _puuid
+                _p["project_uuid"] = _puuid(_p.get("project_id") or "") if _p.get("project_id") else None
+            except Exception:  # noqa: BLE001 — decoration; never cost the holdings
+                _p["project_uuid"] = None
+        return {"projects": projects, "offered": offered, "whoami_stamp": whoami_stamp,
+                "ungrouped": [{"purpose": k, "books": sorted(v, key=lambda r: str(r.get("label") or ""))}
+                              for k, v in sorted(ungrouped.items())],
+                "book_detail": detail,
+                "note": ("a book's project is only known when the operator learned it — the whoami names "
+                         "projects and roles, not which book belongs to which, so the rest are grouped by "
+                         "the purpose the custodian recorded")}
+
+    def _mailbox_summaries(self, archive: str) -> list:
+        """Every cached envelope summary the mailbox has written, whichever shape the state file is in.
+
+        `mailbox-state.json` is flat today (`cache` at the top level) and a per-book variant exists in the
+        design (the inbox and a sent box watch different books). Reading only one shape is how this silently
+        returned nothing: the readers below were written against the per-book form while the live file was
+        flat, so the grouping reported no shares on a workspace that had two."""
+        import json as _json
+        path = os.path.join(self.join.workspace(archive), "mailbox-state.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                store = _json.load(f)
+        except (FileNotFoundError, ValueError):
+            return []
+        if not isinstance(store, dict):
+            return []
+        caches = [store.get("cache") or {}]
+        for book_state in (store.get("books") or {}).values():
+            if isinstance(book_state, dict):
+                caches.append(book_state.get("cache") or {})
+        return [row for cache in caches if isinstance(cache, dict)
+                for row in cache.values() if isinstance(row, dict)]
+
+
+    def _offered(self, archive: str) -> dict:
+        """What curated shares have TOLD this operator about, which they do not hold yet.
+
+        `{projects: [{project_uuid, project_id, display}], books: [{book_uuid, channel_id, project_uuid}],
+        apexes: [fqdn]}`
+        — read from the mailbox's cached envelope summaries. Kept separate from `projects` (where the
+        whoami says the operator is a MEMBER) because the two are different facts and merging them would
+        tell an operator they are on a project they have only been shown. It is the honest answer to "and
+        what else is there": coordinates a human chose to share, with the ask that acts on them one click
+        away in the inbox."""
+        projects: dict = {}
+        books: dict = {}
+        apexes: set = set()
+        for row in self._mailbox_summaries(archive):
+            if row.get("kind") not in ("discovery", "response"):   # a fulfilment reply shares too
+                continue
+            pid = row.get("project_uuid")
+            pid = pid if isinstance(pid, str) and pid else None
+            if pid:
+                projects.setdefault(pid, {"project_uuid": pid})
+            # a share's lists are written by a custodian, so every entry is checked rather than trusted
+            # tolerate BOTH shapes: a bare uuid (an older cached summary) and the richer entry that keeps
+            # the custodian's own name for the project
+            for p in _entries(row.get("shared_projects")):
+                if isinstance(p, str) and p:
+                    projects.setdefault(p, {"project_uuid": p})
+                elif isinstance(p, dict) and isinstance(p.get("project_uuid"), str) and p["project_uuid"]:
+                    slot = projects.setdefault(p["project_uuid"], {"project_uuid": p["project_uuid"]})
+                    for k in ("project_id", "display"):
+                        if isinstance(p.get(k), str) and p[k]:
+                            slot.setdefault(k, p[k])
+            for b in _entries(row.get("shared_books")):
+                if isinstance(b, str) and b:
+                    books.setdefault(b, {"book_uuid": b, "project_uuid": pid})
+            for a in _entries(row.get("shared_apexes")):
+                if isinstance(a, str) and a.strip():
+                    apexes.add(a.strip().lower())
+        return {"projects": sorted(projects.values(), key=lambda p: p["project_uuid"]),
+                "books": sorted(books.values(), key=lambda b: b["book_uuid"]),
+                # THE ONLY SOURCE the room has for this. Holding an apex is the custodian's, and OFFERING
+                # it is a separate authored decision recorded in a book the operator has no key for — so
+                # the offered set reaches them exactly one way: a domains share a human curated. An apex
+                # absent here is not "not offered", it is "not shared with you", and the remedy is an ask.
+                "apexes": sorted(apexes)}
+
+    def _learned_book_labels(self, archive: str) -> dict:
+        """`{book_uuid: label}` learned from a fulfilment reply that named the books it made ("code book ·
+        proj-x"). A collected key knows its book only by uuid; this is where the name comes from."""
+        out: dict = {}
+        for row in self._mailbox_summaries(archive):
+            labels = row.get("book_labels")
+            if isinstance(labels, dict):
+                out.update({k: v for k, v in labels.items() if isinstance(k, str) and isinstance(v, str)})
+        for book, ask in self._created_books(archive).items():
+            out.setdefault(book, f"{_created_kind(ask)} · {ask['target']}")
+        return out
+
+    def _created_books(self, archive: str) -> dict:
+        """`{book_uuid: filed-log entry}` for each book a `create_book` reply says it made for one of this
+        operator's own asks. The reply names only the book; the ask (matched by `request_uuid`) names
+        what it was called and which project it was asked into."""
+        replies = {row["request_uuid"]: row["created_book"] for row in self._mailbox_summaries(archive)
+                   if row.get("kind") == "response" and isinstance(row.get("created_book"), str)
+                   and isinstance(row.get("request_uuid"), str)}
+        if not replies:
+            return {}
+        log_path = os.path.join(self.join.workspace(archive), "requests-filed.json")
+        # this feeds books(), so a hand-edited or damaged log reads as no asks — never a 500 on every page
+        try:
+            with open(log_path, encoding="utf-8") as f:
+                log = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(log, list):
+            return {}
+        return {replies[e["uuid"]]: e for e in log if isinstance(e, dict) and e.get("kind") == "create_book"
+                and isinstance(e.get("uuid"), str) and e["uuid"] in replies
+                and isinstance(e.get("target"), str) and e["target"]}
+
+    def _learned_book_projects(self, archive: str) -> dict:
+        """`{book_uuid: project_id}` learned from delivered BOOKS-SCOPE discovery shares.
+
+        The custodian's curated share is the one place an operator legitimately learns that a book belongs
+        to a project: it arrives with the `project_uuid` it was scoped to. This reads what the mailbox has
+        already cached, so it costs no walk and cannot disagree with what the inbox showed."""
+        out: dict = {}
+        for row in self._mailbox_summaries(archive):
+            if row.get("kind") not in ("discovery", "response"):   # a fulfilment reply shares too
+                continue
+            pid = row.get("project_uuid")
+            if not isinstance(pid, str) or not pid:
+                continue
+            for b in _entries(row.get("shared_books")):
+                if isinstance(b, str) and b:
+                    out[b] = pid
+        # a book made for the operator's own create_book ask belongs to the project that ask named; a
+        # curated share, when there is one, is the custodian's word and wins
+        for book, ask in self._created_books(archive).items():
+            if isinstance(ask.get("project_id"), str) and ask["project_id"]:
+                out.setdefault(book, ask["project_id"])
+        # a pre-approved invite's project grant named the books its seat came with — the same lesson a
+        # fulfilment reply's `project_learned` teaches, from Packet 2 instead of the mailbox
+        for pid, inv in self._invited_projects(archive).items():
+            for book in inv.get("books") or ():
+                out.setdefault(book, pid)
+        return out
+
+    def _invited_projects(self, archive: str) -> dict:
+        """`{project_id: {role, books}}` a pre-approved invite seated this identity on (`JoinService`)."""
+        try:
+            return self.join.invited_projects(archive) or {}
+        except Exception:  # noqa: BLE001 — this feeds books(); a damaged record reads as no invite
+            return {}
+
+
+    def index_listing(self, archive: str, book: str, route: str, params: dict):
+        """GET one of the index's LISTING routes (`list`, `recent`, `row`, `folders`) for `book`, signed by the
+        acting identity (`readingroom.index_auth`): an index that requires it, or a friend's archive door, answers
+        those only signed. Asked again unsigned when no signature could be made or the signed one is refused, so
+        an index that never asked for one answers exactly as before. Returns the transport's response."""
+        from .index_auth import listing_headers
+        client = self._index_client(archive)
+        path = f"/books/{book}/{route}"
+        headers = listing_headers(self._listing_signer(archive), book, route)
+        if headers:
+            r = client.get(path, params=params, headers=headers)
+            if r.status_code != 403:
+                return r
+        return client.get(path, params=params)
+
+    def _listing_signer(self, archive: str):
+        """The acting identity's signer for listings, or None (no identity yet, or its keys do not read)."""
+        try:
+            return self.join.chain_signer(archive, what=f"the Reading Room: list a book on {archive}")
+        except Exception:  # noqa: BLE001 — no signer means an unsigned listing, which the index judges
+            return None
+
+    def head(self, archive: str, book: str) -> dict:
+        """Live anchor info from the deployment's index — root kuri always; the richer /head
+        row (anchored block etc.) when the index maintains it. A 421 carries the deployment's
+        OWN who-serves-it hint; transport failures degrade to an error field, never a 500."""
+        import httpx
+        out: dict = {"book": book}
+        try:
+            client = self._index_client(archive)
+            r = client.get(f"/books/{book}/root_kuri")
+            if r.status_code == 421:
+                try:
+                    hint = r.json()
+                except ValueError:
+                    hint = {}
+                out["error"] = (f"{book} is served by a different index — the deployment "
+                                f"published {hint.get('index_endpoint')} for channel "
+                                f"{hint.get('channel_id')}; re-poll the join response")
+                return out
+            if r.status_code == 200:
+                out["root_kuri"] = r.json().get("root_kuri")
+            elif r.status_code == 404:
+                # the index knows no root for this book: a NEW book (a project's code/data book right after
+                # new_project) has none until its first push. Said as what it is, not as a server error.
+                out["empty"] = True
+                out["note"] = "empty — nothing anchored yet"
+            else:
+                out["error"] = f"index answered {r.status_code}"
+            h = client.get(f"/books/{book}/head")
+            if h.status_code == 200:
+                out["head"] = h.json()
+        except (httpx.HTTPError, OSError) as e:
+            out["error"] = f"index unreachable: {type(e).__name__}"
+        return out
+
+    # -------------------------------------------------------------- requests
+
+    def request_book(self, archive: str) -> Optional[dict]:
+        """The archive's request book: what the operator configured, else the one the custodian LABELLED.
+
+        The fallback is what makes the lane work at all now that the book is not displayed. Configuring
+        it by hand meant typing a uuid, and the only place that uuid was visible was the books table it
+        has just been removed from — so an operator who had never opened the settings panel could not
+        file an ask and could not find out why. The custodian already named the book when they sealed the
+        keyring entry; that is the same signal `principal()` uses, and it needs no panel."""
+        cfg = self.join._read(archive, "requests.json")
+        if cfg and cfg.get("book"):
+            return cfg
+        coords = self.join._read(archive, "books.json") or {}
+        # EXACTLY ONE match, and one this operator can actually write to. The label is the custodian's
+        # free text, so two books can plausibly match ("request book (governance asks)", "Request book
+        # scans, 1890") — and picking whichever sorted first would file every ask into a book the
+        # custodian's loop never reads, while `file_request` still answered "fast_forward". The configured
+        # path already refuses a book with no key (`set_request_book`); adopting one silently would be a
+        # weaker rule reached by accident.
+        held = self._held(archive)          # an unreadable ring adopts nothing
+        matches = [(uuid, info) for uuid, info in sorted(coords.items())
+                   if _is_request_book(info) and uuid in held
+                   and str(info.get("channel") or "").lstrip("-").isdigit()]
+        if len(matches) != 1:
+            return None      # none, or an ambiguity a human has to resolve by configuring it explicitly
+        uuid, info = matches[0]
+        return {"book": uuid, "channel": int(info["channel"]), "adopted": True,
+                "label": info.get("label")}
+
+    def set_request_book(self, archive: str, book: str, channel: int) -> dict:
+        from content.keyring import KeyRing, atomic_write_text
+        ring_path = self.join.keyring_path(archive)
+        if not (ring_path and os.path.exists(ring_path) and KeyRing.load(ring_path).has(book)):
+            raise JoinError(f"{archive}: you hold no key for {book} — a request book needs "
+                            "your seat's key (register or collect keys first)")
+        cfg = {"book": book, "channel": int(channel)}
+        atomic_write_text(os.path.join(self.join.workspace(archive), "requests.json"),
+                          json.dumps(cfg, indent=2), mode=0o600)
+        return cfg
+
+    REQUEST_POLL_DEFAULT = 30
+    REQUEST_POLL_MIN, REQUEST_POLL_MAX = 5, 3600
+
+    def request_poll(self, archive: str) -> dict:
+        """How often the home page re-reads a PENDING ask's status, in seconds; 0 is off. Every read is a
+        shallow clone of the request book, so the floor keeps a typo from cloning once a second."""
+        s = (self.join._read(archive, "settings.json") or {}).get("request_poll_seconds")
+        explicit = (type(s) is int and (s == 0 or self.REQUEST_POLL_MIN <= s <= self.REQUEST_POLL_MAX))
+        return {"seconds": s if explicit else self.REQUEST_POLL_DEFAULT, "explicit": explicit,
+                "min": self.REQUEST_POLL_MIN, "max": self.REQUEST_POLL_MAX}
+
+    def set_request_poll(self, archive: str, seconds: int) -> dict:
+        from content.keyring import atomic_write_text
+        if seconds != 0 and not self.REQUEST_POLL_MIN <= seconds <= self.REQUEST_POLL_MAX:
+            raise JoinError(f"the status check runs every {self.REQUEST_POLL_MIN}–{self.REQUEST_POLL_MAX} "
+                            "seconds, or 0 to turn it off")
+        ws = self.join.workspace(archive)
+        if not os.path.isdir(ws):
+            raise JoinError(f"{archive}: no such archive in this room")
+        settings = self.join._read(archive, "settings.json") or {}
+        settings["request_poll_seconds"] = int(seconds)
+        atomic_write_text(os.path.join(ws, "settings.json"), json.dumps(settings, indent=2), mode=0o600)
+        return self.request_poll(archive)
+
+    # ------------------------------------------------------------- chain door
+
+    DOORS = ("rpc", "relay")
+
+    def chain_door(self, archive: str) -> dict:
+        """Which door this archive's chain traffic uses — `rpc` (dial the deployment's node
+        directly; public chains) or `relay` (the bearer-gated anchor relay; VPC-internal nodes).
+        The operator's choice lives in the workspace's settings.json. Unset, it defaults to `rpc`
+        when Packet 2 names an rpc the operator can plausibly reach, else `relay`.
+
+        A PRIVATE rpc is not a default. An own-chain tenant's node lives inside its VPC and Packet 2
+        still names it (a `ws://10.x.x.x:9944` address): defaulting to it made every filing from a new
+        operator's room time out before it reached the chain, so a colleague's request never arrived
+        in the custodian's Inbox and nothing on either side said why. When the rpc's host is a
+        private, loopback or link-local address (or `localhost` / an `.internal` name) and the
+        deployment publishes a relay, the default is the relay. The rpc stays selectable — an
+        operator on that network may choose it — so this changes only the default, never a choice.
+
+        A CHOICE FOLLOWS THE ARCHIVE, NOT THE OLD ADDRESS. A choice is saved with the endpoints it was
+        made for (`chain_door_for`). When the archive has moved since (arann A8: the switch-over rewrites
+        Packet 2 with the new side's endpoints), a choice made for the old endpoints no longer applies and
+        the default decides again; so does a choice of a door this deployment no longer publishes (a relay
+        chosen on GCP, after a move down that has none). Without this, a person who had chosen `rpc` on a
+        hosted archive kept dialling its now-private node after a move, and one who had chosen the relay
+        had no chain door at all after a move home. A choice saved before endpoints were recorded is kept
+        while its door still exists.
+
+        Reports what each door has to work with so the UI can say why one is greyed out."""
+        resp = self._response(archive)
+        settings = self.join._read(archive, "settings.json") or {}
+        rpc, relay = resp.get("rpc") or None, resp.get("relay_url") or None
+        private = _private_rpc(rpc)
+        chosen, stale = _door_choice(resp, settings)
+        door = door_of(resp, settings)
+        return {"chain_door": door, "rpc": rpc, "rpc_private": private,
+                "relay_url": relay,
+                "relay_token": bool(resp.get("relay_token")),
+                "explicit": chosen is not None and not stale,
+                "choice_outdated": stale}
+
+    def door_fingerprint(self, archive: str) -> tuple:
+        """What a built worktree or filing lane was made through: the door and every endpoint. A cache
+        built under another fingerprint is rebuilt (arann's switch-over rewrites Packet 2; a door choice
+        changes or goes outdated) instead of carrying on against the old side until a restart."""
+        try:
+            door = self.chain_door(archive)
+            resp = self._response(archive)
+        except JoinError:
+            # no join response (yet): nothing to have moved from; whatever is built answers for itself
+            return ("no-join-response",)
+        return (door["chain_door"], _endpoint(door.get("rpc")), _endpoint(door.get("relay_url")),
+                _endpoint(resp.get("media")), _endpoint(resp.get("content_index")))
+
+    def channel_of(self, archive: str, book: str) -> Optional[int]:
+        """The book's channel from the CHAIN's own `BookUuidToChannel` map, through this archive's chain
+        door — or None when the door cannot answer. A collected grant names a book and no channel (the
+        grants leaf is keyed by book uuid), and `coords()` refuses a book whose channel is unknown, so the
+        room asks the chain once and records the answer. Never guessed, never taken from a hint."""
+        door = self.chain_door(archive)
+        try:
+            if door["chain_door"] == "rpc" and door.get("rpc"):
+                from mnembook.client import MnembookClient, dial_substrate
+                mb = MnembookClient(dial_substrate(door["rpc"]))
+            elif door.get("relay_url"):
+                from mnembook.relay_client import RelayMnembook
+                resp = self._response(archive)
+                mb = RelayMnembook(door["relay_url"], token=resp.get("relay_token") or None)
+            else:
+                return None
+            ch = mb.channel_for_book(book)
+            return int(ch) if ch else None
+        except Exception as exc:  # noqa: BLE001 — an unreachable door leaves the channel unknown, not wrong
+            # said, not swallowed: a relay deployed before /chain/book-channel answers 404 here, and the
+            # only visible effect is a book the room lists but cannot open
+            log.warning("%s: the %s door could not resolve book %s's channel: %s: %s", archive,
+                        door["chain_door"], book, type(exc).__name__, exc)
+            return None
+
+    def set_chain_door(self, archive: str, door: str) -> dict:
+        """Choose the door. Refuses a door the deployment cannot serve (no rpc / no relay), and
+        drops this archive's cached worktrees so the next read is built through the new door."""
+        from content.keyring import atomic_write_text
+        if door not in self.DOORS:
+            raise JoinError("chain door must be 'rpc' or 'relay'")
+        resp = self._response(archive)
+        if door == "rpc" and not resp.get("rpc"):
+            raise JoinError(f"{archive}: this deployment publishes no node RPC — only the relay "
+                            "door is available")
+        if door == "relay" and not resp.get("relay_url"):
+            raise JoinError(f"{archive}: this deployment publishes no relay — only the RPC door "
+                            "is available")
+        settings = self.join._read(archive, "settings.json") or {}
+        settings["chain_door"] = door
+        # the endpoints this choice was made for: once the archive moves, the choice stops applying
+        settings["chain_door_for"] = {"rpc": resp.get("rpc") or None, "relay_url": resp.get("relay_url") or None}
+        atomic_write_text(os.path.join(self.join.workspace(archive), "settings.json"),
+                          json.dumps(settings, indent=2), mode=0o600)
+        ident = self._ident(archive)
+        with self._locks_guard:
+            for key in [k for k in self._worktrees if k[:2] == (archive, ident)]:
+                del self._worktrees[key]
+        return self.chain_door(archive)
+
+    def forget_identity(self, archive: str, ident: str) -> None:
+        """Drop what is cached for an identity whose folder was just removed (a restore that was undone), so a
+        retry under the same name never reuses a worktree pointing at deleted folders."""
+        with self._locks_guard:
+            for key in [k for k in self._worktrees if k[:2] == (archive, ident)]:
+                del self._worktrees[key]
+
+    def _fresh_dep_dir(self, archive: str, prefix: str) -> str:
+        """The CLI's own shape: a throwaway dep_dir per call — one sqlite per invocation, so
+        concurrent filings never contend on a shared scratch projection."""
+        import tempfile
+        base = os.path.join(self.join.workspace(archive), "worktrees")
+        os.makedirs(base, exist_ok=True)
+        return tempfile.mkdtemp(prefix=prefix, dir=base)
+
+    def _stacks_for(self, archive: str, book: str, channel: int, dep_dir=None):
+        """The provider contract is 3-arg (injectable); only the default env provider
+        understands a per-call dep_dir (the CLI's throwaway-scratch shape)."""
+        if self._stacks_is_default and dep_dir is not None:
+            return self._stacks_from_env(archive, book, channel, dep_dir)
+        return self._stacks(archive, book, channel)
+
+    def _requester(self, archive: str, signer) -> str:
+        addr = getattr(signer, "ss58_address", None)
+        if addr:
+            return addr
+        addr = self.join.address(archive)
+        if addr:
+            return addr
+        raise JoinError(f"{archive}: no ss58 identity to file as — mint first")
+
+    def request_vocabulary(self) -> dict:
+        """The CLOSED vocabularies a request form offers as choices, read from the validators that will
+        refuse anything else — `content.whoami.WHOAMI_ROLES` (the role an operator may ask for on a
+        project) and `physical.requests.CODEBOOK_SOURCES` (how a new project's code book is provisioned).
+        The page renders what this says and never carries its own copy: a role typed from memory is
+        refused at `build_request` with a list the operator could have been shown up front."""
+        from content.service import SERVICE_KINDS
+        from content.whoami import WHOAMI_ROLES
+        from physical.requests import CODEBOOK_SOURCES
+        # `service_kind` is the third, and it is here for the reason the docstring gives rather than for
+        # symmetry: the deploy form shipped a hand-written `['web', 'worker', 'api']`, and TWO of those —
+        # including the default — are not in the vocabulary at all. `build_cloudrun_service` refuses them,
+        # but only AFTER `gcloud run deploy` has already run, so the ask would have left a live service
+        # with no record. The page renders what the validator says, or it invents a vocabulary.
+        return {"roles": list(WHOAMI_ROLES), "codebook_sources": list(CODEBOOK_SOURCES),
+                "service_kinds": list(SERVICE_KINDS)}
+
+    def file_request(self, archive: str, kind: str, target: str,
+                     params: Optional[str] = None, in_reply_to: Optional[str] = None,
+                     label: Optional[str] = None, description: Optional[str] = None) -> dict:
+        """File a governance ask, continuing the thread when its twin is already settled.
+
+        The filing itself is `_file_request_once` (the CLI lane, verbatim). What this adds is the
+        recovery the refusal recommends: when the identical ask already exists in a SETTLED state,
+        the same question is filed ONCE more as a NEW record `in_reply_to` that one — never with
+        overwrite semantics, and never more than once. A twin still in flight stays a refusal,
+        rewritten without the CLI flags an operator at a form cannot type.
+
+        `label` and `description` are the operator's OWN WORDS about what they are asking for, and
+        they are what the custodian reads beside the kind and target. A request
+        leaf is immutable, so a filing that drops them drops them permanently — they travel with the
+        continuation below for the same reason."""
+        self._refuse_what_the_room_must_not_file(kind, params)
+        try:
+            return self._file_request_once(archive, kind, target, params, in_reply_to,
+                                           label=label, description=description)
+        except JoinError as e:
+            status, twin = _twin_in_refusal(str(e))
+            if not twin or in_reply_to:
+                # nothing to infer — the caller already named the thread they are continuing, or
+                # this is some other refusal entirely
+                raise
+            if status not in _SETTLED_REQUEST_STATUSES:
+                raise JoinError(
+                    f"this exact question is already open as {twin} ({status}) — your custodian "
+                    f"has it and has not answered yet; their answer arrives in your mailbox. "
+                    f"Watch it under “My requests”, or ask something else.") from e
+            # exactly ONE automatic retry: a refusal of the continuation is surfaced as it comes
+            entry = self._file_request_once(archive, kind, target, params, in_reply_to=twin,
+                                            label=label, description=description)
+            entry["continued_from"] = twin
+            entry["continued_from_status"] = status
+            return entry
+
+    def _file_request_once(self, archive: str, kind: str, target: str,
+                           params: Optional[str] = None,
+                           in_reply_to: Optional[str] = None,
+                           label: Optional[str] = None,
+                           description: Optional[str] = None) -> dict:
+        """One filing attempt into the archive's request book, through the archive's ANCHORING LANE.
+
+        The leaf is built by the CLI's own functions (`build_request_leaf` → `request_shard_path`), so
+        it is byte-identical to what the CLI files and the custodian's loop reads the same record. What
+        differs is WHEN it anchors: the ask is sealed into the book's store and recorded into the open
+        18-second window, and one committer anchors the whole window with this user's key. The ack is
+        therefore "durable, and an anchor is scheduled" — the entry carries `anchor: pending` until the
+        window lands, and the bottom bar is where that is shown.
+
+        The filed log is written under a lock, atomically — it is the only record of the shard path."""
+        frk = archivist.ops_module("file-request-kilai")
+        from content.keyring import atomic_write_text
+        from content.tree import canonical_json
+        from physical.requests import REQUEST_YTYPE
+        rb = self.request_book(archive)
+        if not rb:
+            raise JoinError(f"{archive}: no request book configured yet — set it under "
+                            "Settings (the custodian's whoami carries the coordinates)")
+        # A `discover` ask has NO free target: `physical.requests.discover_target` pins it to the scope
+        # ("projects", "domains", or the project_uuid for scope="books") because the target is in the
+        # request's uuid seed — a free one would file the same question as several indistinguishable rows
+        # for the custodian to curate. So the room derives it and never asks; every other kind names its
+        # subject and a missing one is a refusal here rather than a ValueError deep in the builder.
+        if kind == "discover":
+            from physical.requests import discover_target
+            try:
+                parsed = json.loads(params) if params else {}
+            except ValueError as e:
+                raise JoinError(f"params must be JSON for a discover ask: {e}") from e
+            if not isinstance(parsed, dict) or not parsed.get("scope"):
+                raise JoinError("a discover ask names its scope in params — "
+                                "{\"scope\": \"projects\" | \"domains\" | \"books\", \"project_uuid\": …}")
+            if parsed.get("scope") == "books" and not parsed.get("project_uuid"):
+                raise JoinError("discover scope=books needs the project_uuid whose books are being asked about")
+            try:
+                derived = discover_target(parsed)    # the ONE target the validator accepts
+            except (KeyError, TypeError) as e:
+                raise JoinError(f"discover params are not well-formed: {e}") from e
+            # a caller who names a DIFFERENT target is refused, never silently corrected: a governance
+            # record whose field was quietly replaced is worse than a refusal the caller can act on
+            if (target or "").strip() and target.strip() != derived:
+                raise JoinError(f"discover target {target!r} must be {derived!r} for scope="
+                                f"{parsed.get('scope')!r} — the target is derived from the scope; leave it blank")
+            target = derived
+        elif not (target or "").strip():
+            raise JoinError(f"a {kind} request names its target (the book uuid, or the subject)")
+        now = _now()
+        lane = self.anchoring.lane(archive, rb["book"], rb["channel"])
+        kl = lane.window.kilai
+        requester = self._requester(archive, lane.window.signer)
+        ns = argparse.Namespace(kind=kind, target=target, amount=None,
+                                params=params or None, in_reply_to=in_reply_to or None,
+                                label=label or None, description=description or None)
+        request = _call(frk.build_request_leaf, ns, requester=requester, created_at=now)
+        path = _call(frk.request_shard_path, request)
+        # The REFUSAL `file_via_kilai` opens with, kept: re-filing over an ask the custodian has
+        # already settled would overwrite their decision with a fresh `pending`.
+        # It is a shallow read of the anchored leaf, so it costs one folder walk and no chain write.
+        prior = _call(frk._decided_prior, kl, path)
+        if prior:
+            raise JoinError(
+                f"the request at {path} is already {prior!r} — the custodian has acted on it, and "
+                f"re-filing this identical ask would overwrite their decision with a fresh pending.")
+        # THE SAME QUESTION, ASKED AGAIN AT A DIFFERENT PATH. The check above only sees a twin that
+        # lands on the SAME leaf, and since the archivist put `created_at` into the uuid seed, an ask
+        # re-filed a second later gets a different uuid and therefore a different path — so the
+        # duplicate protection fired only inside a one-second window and was, in practice, gone. Unique
+        # identities per filing is the point of that change and stays; recognising a repeat is a
+        # separate question, and it is answered here by WHAT WAS ASKED rather than by what it hashed to.
+        #
+        # The local filed log is the source: it is this operator's own record of what they have asked,
+        # costs no clone to read, and is exactly the double-file this guards. It does NOT see an ask
+        # filed from another machine or the CLI — the path collision used to, and that reach is not
+        # recovered here. Weigh that against a check that fires within one second of itself.
+        if not in_reply_to:
+            twin = self._logged_twin(archive, kind, target, _params_digest(params), path)
+            if twin:
+                status = _call(frk._decided_prior, kl, twin["path"]) or "pending"
+                # phrased for `_twin_in_refusal`, so the SETTLED case still continues the thread through
+                # the one recovery path that already exists rather than growing a second one
+                raise JoinError(
+                    f"the request at {twin['path']} is already {status!r} — you asked this before "
+                    f"({twin.get('uuid')}).")
+        # WINDOWED: the leaf is sealed into the book's store and recorded into the open window, and
+        # ONE committer anchors the window with this user's own key a few seconds later. The ack
+        # therefore means "durable, and an anchor is scheduled" — never "anchored"; the bottom bar is
+        # where that distinction is shown, and `anchor` below is what it reads per request.
+        ack = _call(lane.window.record_add, path,
+                    canonical_json(request).encode(), ytype=REQUEST_YTYPE,
+                    load=frk._request_type_resolver())
+        entry = {"uuid": request["uuid"], "kind": kind, "target": target, "path": path,
+                 "filed_at": now, "push": "windowed", "anchor": "pending",
+                 "params_digest": _params_digest(params),
+                 "window": ack["window"], "closes_at": ack["closes_at"]}
+        if in_reply_to:   # the thread this filing continues, kept in the log as well as the reply
+            entry["in_reply_to"] = in_reply_to
+        # a create_book's reply names its book but not the project it was asked into, nor its purpose
+        entry.update(_params_facts(params))
+        ws = self.join.workspace(archive)
+        log_path = os.path.join(ws, "requests-filed.json")
+        with self._log_lock(archive):
+            log = []
+            if os.path.exists(log_path):
+                with open(log_path, encoding="utf-8") as f:
+                    log = json.load(f)
+            log = [e for e in log if e.get("uuid") != entry["uuid"]] + [entry]
+            atomic_write_text(log_path, json.dumps(log, indent=2), mode=0o600)
+        return entry
+
+    def mark_window_anchored(self, archive: str, window: int, result: dict) -> int:
+        """Close the room's own record of the filings a landed window carried.
+
+        The log entry is written with `anchor: "pending"` at filing time and was never revised, so the
+        only thing that stopped “My requests” saying *filed · anchoring* was the leaf becoming readable
+        off the book. That makes a transient read failure look like an ask that never anchored — and it
+        leaves the room's durable record disagreeing with the chain. The anchor is the fact; record it,
+        with the root and commit it landed under."""
+        from content.keyring import atomic_write_text
+
+        ws = self.join.workspace(archive)
+        log_path = os.path.join(ws, "requests-filed.json")
+        with self._log_lock(archive):
+            if not os.path.exists(log_path):
+                return 0
+            with open(log_path, encoding="utf-8") as f:
+                log = json.load(f)
+            marked = 0
+            for e in log:
+                if e.get("window") == int(window) and e.get("anchor") == "pending":
+                    e["anchor"] = "landed"
+                    e["anchored_root"] = result.get("root")
+                    e["commit_kuri"] = result.get("commit_kuri")
+                    marked += 1
+            if marked:
+                atomic_write_text(log_path, json.dumps(log, indent=2), mode=0o600)
+        return marked
+
+    #: Deploy asks the room files run on Cloud Run, or on App Engine STANDARD into an app that already
+    #: exists. What stays refused is what cannot be undone or costs while idle: an ask naming
+    #: `ae_app_region` (it creates the App Engine application, whose region is permanent) and Flex (a VM
+    #: held continuously). The archivist makes every App Engine ask NON-DELEGABLE, so a human approves it.
+    _ROOM_DEPLOY_KINDS = ("deploy_service", "expose_service")
+    #: …and the binding kinds, whose irreversible knob is `tier`. A wall that exists once per KIND is a
+    #: wall that is missing on the next kind — the archivist says exactly that about its own owner-wall,
+    #: and this is the next kind.
+    _ROOM_BINDING_KINDS = ("link_domain", "expose_service")
+
+    @staticmethod
+    def _refuse_what_the_room_must_not_file(kind: str, params: Optional[str]) -> None:
+        """The room's OWN wall, in front of the archivist's. The archivist refuses an app_engine ask no
+        standing rule may auto-fulfil; this refuses the App Engine asks that cannot be undone or cost while
+        idle — creating the application (`ae_app_region`) and Flex — from being FILED here at all, because
+        the room has no control that could have meant them and an ask nobody meant is worth stopping at the
+        door. A Standard deploy into an existing app is filed, and a human approves it.
+
+        Defence in depth, deliberately: the UI offers no platform, so reaching this means the local API was
+        driven directly — which is allowed, and is exactly when a wall earns its keep."""
+        if kind not in (BookService._ROOM_DEPLOY_KINDS + BookService._ROOM_BINDING_KINDS) or not params:
+            return
+        try:
+            obj = json.loads(params)
+        except (ValueError, TypeError):
+            return            # unparseable params are the archivist's to refuse, with its own message
+        if not isinstance(obj, dict):
+            return
+        # A MAINNET BINDING IS PERMANENT — frozen on (host → resource_id), never re-mapped, never retired,
+        # never demoted, and `custodian_override` does not skip the freeze. There is no undo anywhere in
+        # the system, which makes it a strictly worse blast radius than the app_engine region this wall was
+        # built for: a region is chosen forever for one service, a mainnet host is spent forever out of the
+        # custodian's own supply of names.
+        #
+        # The page offers no tier control, so an ask carrying `mainnet` was posted at the local API —
+        # which is allowed, and is exactly when a wall earns its keep. `NON_DELEGABLE_PARAMS` already
+        # stops a standing rule from auto-fulfilling it, but that makes a HUMAN the last wall rather than
+        # the room, and an ask one word different from the room's own sits in their queue looking
+        # identical to it.
+        if kind in BookService._ROOM_BINDING_KINDS and obj.get("tier") not in (None, "testnet"):
+            raise JoinError(
+                f"the room files {kind} at tier='testnet' only — tier={obj.get('tier')!r} is PERMANENT "
+                f"(a mainnet binding is never re-mapped, retired or demoted, and no override lifts it), "
+                f"so it is a custodian act rather than a room control. Ask your custodian directly.")
+        if kind not in BookService._ROOM_DEPLOY_KINDS:
+            return
+        platform = obj.get("platform")
+        if platform not in (None, "cloud_run", "app_engine"):
+            raise JoinError(f"the room files {kind} on Cloud Run or App Engine — platform={platform!r} is "
+                            f"neither. Ask your custodian directly for that one.")
+        if platform == "app_engine":
+            # NARROWED 2026-11-29 (Portkey portkey.sg). The irreversible act was always CREATING the App
+            # Engine application: `gcloud app create --region` fixes the project's region forever, and only
+            # an ask naming `ae_app_region` does that. A Standard deploy into an app that already exists is a
+            # new service beside the others, removable like any Cloud Run service, and the archivist still
+            # makes every App Engine ask NON-DELEGABLE (a human approves it). Flex stays refused: it holds a
+            # VM continuously, a standing cost no room control could have meant.
+            if obj.get("ae_app_region"):
+                raise JoinError(
+                    f"the room does not file {kind} with ae_app_region — that creates the project's App "
+                    f"Engine application, and its region can never be changed. Creating it is a custodian "
+                    f"act, not a room control: ask your custodian directly. A deploy into an App Engine app "
+                    f"that already exists needs no ae_app_region.")
+            if kind == "deploy_service" and obj.get("ae_env") != "standard":
+                raise JoinError(
+                    f"the room files App Engine deploys as ae_env='standard' only — ae_env="
+                    f"{obj.get('ae_env')!r} is not one: Flex holds a VM running continuously, a standing "
+                    f"cost that is a custodian act, not a room control. Ask your custodian directly.")
+        # …AND THE KIND, for a sharper reason than the platform. An out-of-vocabulary `service_kind` is
+        # accepted by this room and by the archivist, and is refused by `build_cloudrun_service` — which
+        # runs AFTER `provision()` has already shelled `gcloud run deploy`. So the failure is not a
+        # refused ask, it is a LIVE service with no record: the orphan state the commission path exists to
+        # prevent. The form cannot produce one (it renders this vocabulary), so an ask carrying one came
+        # through the local API — which is exactly the case this wall is for.
+        kind_asked = obj.get("service_kind")
+        if kind_asked is not None:
+            from content.service import SERVICE_KINDS
+            if kind_asked not in SERVICE_KINDS:
+                raise JoinError(
+                    f"service_kind={kind_asked!r} is not one of {', '.join(SERVICE_KINDS)}. It is refused "
+                    f"HERE because the next refusal is after the deploy has already run — an unknown kind "
+                    f"leaves a live service with no record of it.")
+
+    def _logged_twin(self, archive: str, kind: str, target: str, digest: str,
+                     exclude_path: str) -> Optional[dict]:
+        """The newest earlier filing of THIS question, from the local log — or None.
+
+        Matches on (kind, target, params digest), never on the uuid: the uuid is per-FILING now, which is
+        what made the old check stop working. An entry with no `params_digest` predates this and is
+        skipped rather than matched on (kind, target) alone — refusing an ask because of a record we
+        cannot fully compare would block a legitimate question on a guess."""
+        ws = self.join.workspace(archive)
+        log_path = os.path.join(ws, "requests-filed.json")
+        if not os.path.exists(log_path):
+            return None
+        try:
+            with self._log_lock(archive):
+                with open(log_path, encoding="utf-8") as f:
+                    log = json.load(f)
+        except (OSError, ValueError):
+            return None
+        hits = [e for e in log
+                if e.get("kind") == kind and (e.get("target") or "") == (target or "")
+                and e.get("params_digest") == digest and e.get("path") != exclude_path]
+        return max(hits, key=lambda e: str(e.get("filed_at") or "")) if hits else None
+
+    def my_requests(self, archive: str) -> list[dict]:
+        """The filed log, each refreshed with the live status read back from the request
+        book. A status is either read LIVE off the book or marked unknown — never invented
+        (absent means UNKNOWN, the leaf_count lesson)."""
+        import shutil
+        ws = self.join.workspace(archive)
+        log_path = os.path.join(ws, "requests-filed.json")
+        if not os.path.exists(log_path):
+            return []
+        with self._log_lock(archive):
+            with open(log_path, encoding="utf-8") as f:
+                log = json.load(f)
+        rb = self.request_book(archive)
+        if rb:
+            dep_dir = self._fresh_dep_dir(archive, "reqread-")
+            try:
+                from content.kilai import KilaiLocal
+                origin, local, key, signer = _call(self._stacks_for, archive, rb["book"],
+                                                   rb["channel"], dep_dir)
+                kl = _call(KilaiLocal.clone, origin_book_uuid=rb["book"],
+                           origin_channel_id=rb["channel"],
+                           origin_stack=origin, local_stack=local, key=key,
+                           project_path=os.path.join(dep_dir, "clone-project.json"),
+                           signer=signer, shallow=True)
+                for e in log:
+                    try:
+                        leaf = json.loads(kl.read_shallow(e["path"]))
+                        e["status"] = leaf.get("status")
+                        e["response"] = leaf.get("response")
+                        # THE `result` WINDOW — the schema calls it "the requester's window", and this is
+                        # the requester. `fulfil_link_domain` writes `{host, root_domain, resource_id,
+                        # dns_record_id}` there, so it is the ONLY place the operator learns the name
+                        # their service answers on: the delivered deployment record carries no host, and
+                        # without this the room shows a bare `done` and the run.app endpoint forever.
+                        if isinstance(leaf.get("result"), dict):
+                            e["result"] = leaf["result"]
+                        e["status_source"] = "live"
+                    except Exception:  # noqa: BLE001 — unreadable ≠ pending
+                        # …but an ask still in its window is not UNREADABLE, it is un-anchored, and the
+                        # room is the one that recorded it. Saying "unknown" about a filing the operator
+                        # made four seconds ago reads as a fault; the honest word is that it has not
+                        # anchored yet, which the foot bar is already counting down.
+                        # only an ask whose window has NOT landed is "anchoring"; one whose window
+                        # landed and is momentarily unreadable is unknown, which is the honest word
+                        e["status_source"] = ("pending-anchor" if e.get("anchor") == "pending"
+                                              else "unknown")
+            except JoinError:
+                for e in log:
+                    e.setdefault("status_source", "unknown")
+            finally:
+                shutil.rmtree(dep_dir, ignore_errors=True)
+        for e in log:
+            e["settled"] = (e.get("status_source") == "live"
+                            and e.get("status") in _SETTLED_REQUEST_STATUSES)
+        return sorted(log, key=lambda e: e.get("filed_at", ""), reverse=True)
+
+    # -------------------------------------------------------------- worktrees
+
+    def coords(self, archive: str, book: str) -> dict:
+        info = (self.join._read(archive, "books.json") or {}).get(book)
+        if not info or info.get("channel") is None:
+            raise JoinError(f"{archive}: no coordinates for book {book} — register keys first")
+        return info
+
+    def worktree(self, archive: str, book: str):
+        """A cached SHALLOW worktree per (archive, identity, book): O(1) clone, reads at origin's
+        live anchored root, the staging surface for later builds. Delete-and-reclone is always
+        safe — nothing local is authoritative."""
+        wkey = (archive, self._ident(archive), book)
+        fp = self.door_fingerprint(archive)
+        with self._build_lock(("wt", archive, book)):
+            if wkey in self._worktrees and self._worktree_fps.get(wkey) == fp:
+                return self._worktrees[wkey]
+            from content.kilai import KilaiLocal
+            channel = int(self.coords(archive, book)["channel"])
+            origin, local, key, signer = _call(self._stacks, archive, book, channel)
+            dep_dir = os.path.join(self.join.workspace(archive), "worktrees", book)
+            os.makedirs(dep_dir, exist_ok=True)
+            kl = _call(KilaiLocal.clone, origin_book_uuid=book, origin_channel_id=channel,
+                       origin_stack=origin, local_stack=local, key=key,
+                       project_path=os.path.join(dep_dir, "clone-project.json"),
+                       signer=signer, shallow=True)
+            self._worktrees[wkey] = (kl, signer)
+            self._worktree_fps[wkey] = fp
+            return self._worktrees[wkey]

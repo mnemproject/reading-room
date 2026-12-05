@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{# A permalink host's own page (docs/archive-name-build-plan.md N3): https://<name>.local/ for an archive this room
+   holds lists its channels; https://<name>.local/<channel>/ says a permalink needs a path and links the book;
+   any other <name>.local says which names this room answers. #}
+{% block title %}{{ archive or "permalink" }}.local{% endblock %}
+{% block content %}
+{% if unknown %}
+<h1>{{ archive or "that name" }}.local is not an archive this room holds</h1>
+<p>This Reading Room answers permalinks for the archives it holds:</p>
+{% if held %}
+<ul class="mono">
+  {% for n in held|sort %}<li><a href="http://{{ n }}.local:8377/">http://{{ n }}.local:8377/</a></li>{% endfor %}
+</ul>
+{% else %}
+<p class="mono">none yet — join an archive in the room first.</p>
+{% endif %}
+{% else %}
+<p class="sub mono">permalinks · chain {{ held[archive].genesis[:10] }}…</p>
+<h1>{% if channel %}<a href="/">{{ archive }}</a> · channel {{ channel }}{% else %}{{ archive }}{% endif %}</h1>
+{% if channel and not channel_ok %}
+<p><span class="mono">{{ channel }}</span> is not a channel number.</p>
+{% elif channel and browse %}
+<p>A permalink names one record in this book:
+   <span class="mono">http://{{ archive }}.local:8377/{{ channel }}/&lt;path in the book&gt;</span>.</p>
+<p><a href="{{ room }}{{ browse }}">open channel {{ channel }} in the Reading Room</a> to find a record.</p>
+{% elif channel %}
+<p>This room holds no book on channel <span class="mono">{{ channel }}</span> of {{ archive }} that this identity
+   has a key for.</p>
+{% endif %}
+<p>A permalink here is <span class="mono">http://{{ archive }}.local:8377/&lt;channel&gt;/&lt;path in the book&gt;</span>.
+   Channels this room holds keys for:</p>
+{% if channels %}
+<p class="mono">{% for c in channels %}<a href="/{{ c }}/">{{ c }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
+{% else %}
+<p class="mono">none yet.</p>
+{% endif %}
+{% endif %}
+<p><a href="{{ room }}/">open the Reading Room</a></p>
+{% endblock %}

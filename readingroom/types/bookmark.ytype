@@ -1,0 +1,642 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$role": "type-definition",
+  "$version": "1.0.0",
+  "name": "bookmark",
+  "label": "Bookmark",
+  "description": "A bookmark of one thing found on the internet (a video, a post, a page, a paper, an image, an NFT, a dataset, a repository) told as a full record: WHAT it is, WHY it is kept, WHO made it and who kept it, HOW it was obtained and what was done to it, WHEN it was made, found and kept, and WHERE it came from. The record is the covering letter. It is filed as <…>/<platform>/<id>/bookmark.yobj, and every file kept for it lives under <id>/content/ with its own record (video, image, audio, document …), which `content[]` links by relative path and CID.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/located/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "name",
+      "label",
+      "what",
+      "why",
+      "who",
+      "how",
+      "when",
+      "where",
+      "licence",
+      "content",
+      "cid_profile",
+      "primary_location",
+      "encounter"
+    ],
+    "properties": {
+      "what": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "title",
+          "summary"
+        ],
+        "description": "What the thing is.",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "x:enum": [
+              "video",
+              "audio",
+              "image",
+              "post",
+              "web_page",
+              "article",
+              "document",
+              "paper",
+              "book",
+              "nft",
+              "dataset",
+              "repository",
+              "podcast",
+              "talk",
+              "other"
+            ],
+            "description": "the kind of thing bookmarked"
+          },
+          "title": {
+            "type": "string",
+            "description": "its title as published, unchanged (emoji and all)"
+          },
+          "summary": {
+            "type": "string",
+            "description": "what it is and what is in it, in plain words, a paragraph or a few. Describes; does not judge."
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+              "description": "BCP-47 language tag"
+            },
+            "uniqueItems": true,
+            "description": "languages it is in (spoken or written), CONFIRMED from the thing itself; omit rather than guess"
+          },
+          "duration_s": {
+            "type": "number",
+            "minimum": 0
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "short topic tags"
+          }
+        }
+      },
+      "why": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason"
+        ],
+        "description": "Why it is kept.",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "the keeper's reason, in their words or faithfully put; if not given, say so"
+          },
+          "cited_by": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "what"
+              ],
+              "properties": {
+                "what": {
+                  "type": "string",
+                  "description": "the work that cites or uses it"
+                },
+                "where": {
+                  "type": "string",
+                  "description": "a lookup path or URL of that work"
+                },
+                "at": {
+                  "type": "string",
+                  "description": "the point cited: a timestamp (51:43), page, or section"
+                }
+              }
+            }
+          }
+        }
+      },
+      "who": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bookmarked_by"
+        ],
+        "description": "Who made it, who is in it, who kept it.",
+        "properties": {
+          "bookmarked_by": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "identity",
+              "address"
+            ],
+            "properties": {
+              "identity": {
+                "type": "string"
+              },
+              "address": {
+                "type": "string",
+                "description": "ss58 address that signs the filing"
+              },
+              "display_name": {
+                "type": "string"
+              }
+            }
+          },
+          "prepared_with": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "a tool or a model by its exact name (claude-opus-5-5, yt-dlp 2026.10.x)"
+                },
+                "did": {
+                  "type": "string",
+                  "description": "what it did here"
+                }
+              }
+            }
+          },
+          "creators": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string",
+                  "description": "what they are to the item: author, uploader, speaker, composer, performer, host, artist, publisher, minter, …",
+                  "x:enum": [
+                    "author",
+                    "uploader",
+                    "speaker",
+                    "interviewer",
+                    "host",
+                    "composer",
+                    "lyricist",
+                    "performer",
+                    "artist",
+                    "creator",
+                    "publisher",
+                    "minter",
+                    "subject",
+                    "other"
+                  ]
+                },
+                "url": {
+                  "type": "string",
+                  "format": "uri"
+                },
+                "as_named_by": {
+                  "type": "string",
+                  "description": "where the name comes from (the title, an on-screen credit, the page byline, the NFT metadata). People are named from sources, never recognised from faces or voices.",
+                  "x:enum": [
+                    "title",
+                    "credit",
+                    "byline",
+                    "description",
+                    "metadata",
+                    "contributor",
+                    "other"
+                  ]
+                }
+              }
+            },
+            "description": "who made or published it"
+          },
+          "featured": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string",
+                  "description": "what they are to the item: author, uploader, speaker, composer, performer, host, artist, publisher, minter, …",
+                  "x:enum": [
+                    "author",
+                    "uploader",
+                    "speaker",
+                    "interviewer",
+                    "host",
+                    "composer",
+                    "lyricist",
+                    "performer",
+                    "artist",
+                    "creator",
+                    "publisher",
+                    "minter",
+                    "subject",
+                    "other"
+                  ]
+                },
+                "url": {
+                  "type": "string",
+                  "format": "uri"
+                },
+                "as_named_by": {
+                  "type": "string",
+                  "description": "where the name comes from (the title, an on-screen credit, the page byline, the NFT metadata). People are named from sources, never recognised from faces or voices.",
+                  "x:enum": [
+                    "title",
+                    "credit",
+                    "byline",
+                    "description",
+                    "metadata",
+                    "contributor",
+                    "other"
+                  ]
+                }
+              }
+            },
+            "description": "who appears in it"
+          }
+        }
+      },
+      "how": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "obtained"
+        ],
+        "description": "How it was obtained and what was done to it.",
+        "properties": {
+          "obtained": {
+            "type": "string",
+            "description": "how the files were fetched (tool, options that matter, from where)"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "each thing done to what was fetched: captions de-rolled, translated, renamed …"
+          },
+          "caveats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "what a reader must know: unreviewed captions, a wrong platform field, an upscale …"
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "x:enum": [
+                "transcription",
+                "translation",
+                "review",
+                "better_copy",
+                "rights_check"
+              ]
+            },
+            "uniqueItems": true,
+            "description": "work still owed, for a person or a later model to find"
+          }
+        }
+      },
+      "when": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bookmarked_at"
+        ],
+        "description": "When it was made, published, found and kept.",
+        "properties": {
+          "created": {
+            "type": "string",
+            "pattern": "^\\d{4}(-\\d{2}(-\\d{2}(T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z)?)?)?$",
+            "description": "a year, a month, a date or a UTC date-time: as precise as is known, never more"
+          },
+          "published": {
+            "type": "string",
+            "pattern": "^\\d{4}(-\\d{2}(-\\d{2}(T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z)?)?)?$",
+            "description": "a year, a month, a date or a UTC date-time: as precise as is known, never more"
+          },
+          "bookmarked_at": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$",
+            "description": "UTC date-time, YYYY-MM-DDThh:mm:ssZ"
+          },
+          "notes": {
+            "type": "string"
+          }
+        }
+      },
+      "where": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "url",
+          "platform"
+        ],
+        "description": "Where it came from.",
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "its public URL: provenance, not a storage location"
+          },
+          "platform": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "x:enum": [
+              "youtube",
+              "x",
+              "instagram",
+              "facebook",
+              "reddit",
+              "vimeo",
+              "soundcloud",
+              "spotify",
+              "github",
+              "arxiv",
+              "web",
+              "ipfs",
+              "ethereum",
+              "polygon",
+              "base",
+              "solana",
+              "tezos",
+              "metarium",
+              "yettagam",
+              "other"
+            ],
+            "description": "same token as the <platform> folder"
+          },
+          "platform_content_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "description": "the platform's id for it (case kept); also the bookmark's folder name"
+          },
+          "author_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "platform_metadata": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "open bag of platform facts; the full dump is a source_metadata file in content/"
+          },
+          "nft": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "chain",
+              "token_id"
+            ],
+            "description": "When the thing is (or carries) an NFT.",
+            "properties": {
+              "chain": {
+                "type": "string",
+                "description": "chain name: ethereum, polygon, base, tezos, solana, mummai …"
+              },
+              "chain_id": {
+                "type": "string",
+                "description": "EVM chain id (\"1\") or a Substrate genesis hash"
+              },
+              "standard": {
+                "type": "string",
+                "x:enum": [
+                  "erc721",
+                  "erc1155",
+                  "pallet-nfts",
+                  "fa2",
+                  "metaplex",
+                  "other"
+                ]
+              },
+              "contract": {
+                "type": "string",
+                "description": "contract address (EVM, tezos, solana mint) or collection id (pallet-nfts)"
+              },
+              "token_id": {
+                "type": "string",
+                "description": "token / item id, as a decimal string"
+              },
+              "metadata_uri": {
+                "type": "string",
+                "description": "the token's metadata URI as the chain states it (ipfs://, https://, data:)"
+              },
+              "metadata_path": {
+                "type": "string",
+                "pattern": "^content(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$",
+                "description": "path relative to the bookmark's folder; always under content/"
+              },
+              "media": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "uri"
+                  ],
+                  "properties": {
+                    "uri": {
+                      "type": "string",
+                      "description": "a URI referenced inside the metadata (image, animation_url, …)"
+                    },
+                    "field": {
+                      "type": "string",
+                      "description": "the metadata field it came from"
+                    },
+                    "path": {
+                      "type": "string",
+                      "pattern": "^content(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$",
+                      "description": "path relative to the bookmark's folder; always under content/"
+                    },
+                    "cid": {
+                      "type": "string",
+                      "pattern": "^b[a-z2-7]{20,}$",
+                      "description": "IPFS CIDv1 (base32) of the file's bytes, under cid_profile"
+                    },
+                    "verified": {
+                      "type": "boolean",
+                      "description": "true when an ipfs:// URI's CID was re-derived from the kept bytes and matched"
+                    }
+                  }
+                }
+              },
+              "observed_at_block": {
+                "type": "string",
+                "description": "the chain block (number or hash) the token was read at"
+              }
+            }
+          },
+          "archived_copies": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uri"
+            },
+            "description": "other public copies (web archive, mirrors)"
+          }
+        }
+      },
+      "licence": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_licence",
+          "tier",
+          "non_distributable"
+        ],
+        "properties": {
+          "source_licence": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "x:enum": [
+              "personal-reference",
+              "research",
+              "redistributable",
+              "public-domain"
+            ]
+          },
+          "non_distributable": {
+            "type": "boolean"
+          },
+          "policy_source": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "string",
+            "description": "what the licence allows and forbids here"
+          }
+        }
+      },
+      "content": {
+        "type": "array",
+        "minItems": 1,
+        "description": "Every file kept for it, all under content/. Each media file has its own record (video, image, audio, document) beside it, linked here.",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "path",
+            "media_type",
+            "size",
+            "cid"
+          ],
+          "properties": {
+            "role": {
+              "type": "string",
+              "x:enum": [
+                "primary",
+                "video",
+                "audio",
+                "image",
+                "thumbnail",
+                "subtitles",
+                "transcript",
+                "source_metadata",
+                "nft_metadata",
+                "nft_media",
+                "page_snapshot",
+                "document",
+                "attachment",
+                "other"
+              ]
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^content(/[A-Za-z0-9_][A-Za-z0-9._-]*)+$",
+              "description": "path relative to the bookmark's folder; always under content/"
+            },
+            "record": {
+              "type": "string",
+              "pattern": "^content(/[A-Za-z0-9_][A-Za-z0-9._-]*)+\\.yobj$",
+              "description": "its record, relative to the bookmark's folder"
+            },
+            "media_type": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cid": {
+              "type": "string",
+              "pattern": "^b[a-z2-7]{20,}$",
+              "description": "IPFS CIDv1 (base32) of the file's bytes, under cid_profile"
+            },
+            "lang": {
+              "type": "string",
+              "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+              "description": "BCP-47 language tag"
+            },
+            "label": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "cid_profile": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "cid_version",
+          "hash",
+          "chunker",
+          "raw_leaves"
+        ],
+        "properties": {
+          "cid_version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "hash": {
+            "type": "string"
+          },
+          "chunker": {
+            "type": "string"
+          },
+          "raw_leaves": {
+            "type": "boolean"
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

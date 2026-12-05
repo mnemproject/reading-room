@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ r.label or r.path }}{% endblock %}
+{% block content %}
+<p class="sub mono">metarium · chain {{ r.genesis[:10] }}… · channel {{ r.channel }}{% if r.archive %} · {{ r.archive }}{% endif %}</p>
+<h1>{{ r.label or r.path }}</h1>
+{% if r.found %}
+  {% set rec = r.record %}
+  <p class="mono">{{ rec.ytype_label or rec.ytype }}{% if rec.ytype_version %} {{ rec.ytype_version }}{% endif %} · {{ r.path }}{% if r.kuri %} · pinned {{ r.kuri[:18] }}…{% endif %}</p>
+  {% if rec.description %}<p>{{ rec.description }}</p>{% endif %}
+  {% if r.edges %}
+  <h3>Relationships</h3>
+  <table><tbody>
+  {% for e in r.edges %}
+    <tr><td class="mono">{{ e.predicate }}</td>
+        <td>{% if e.href %}<a href="{{ e.href }}">{{ e.yobj_label or e.yobj }}</a>{% else %}{{ e.yobj_label or e.yobj }} <span class="mono">(a reference this room cannot follow)</span>{% endif %}</td>
+        <td class="mono">{{ e.ytype_label }}</td></tr>
+  {% endfor %}
+  </tbody></table>
+  {% endif %}
+  <p><a href="{{ room or '' }}{{ r.browse }}">open the book</a> ·
+     <a href="?{% if r.kuri %}kuri={{ r.kuri|urlencode }}&amp;{% endif %}format=json">the yObj (JSON)</a></p>
+{% else %}
+  <p>{{ r.why }}</p>
+  {% if r.label %}<p class="mono">The link names it “{{ r.label }}”. It is a reference this room cannot follow.</p>{% endif %}
+{% endif %}
+<h3>Link</h3>
+{% set qr = r.permalink or r.uri %}
+{% if r.permalink %}
+<p class="mono" style="word-break:break-all">permalink <span id="permalink">{{ r.permalink }}</span>
+  <button class="secondary" type="button" onclick="navigator.clipboard && navigator.clipboard.writeText(document.getElementById('permalink').textContent)">copy</button></p>
+{% endif %}
+<p class="mono" style="word-break:break-all">{% if r.permalink %}on the chain {% endif %}<span id="uri">{{ r.uri }}</span>
+  <button class="secondary" type="button" onclick="navigator.clipboard && navigator.clipboard.writeText(document.getElementById('uri').textContent)">copy</button></p>
+<p><img alt="QR code for this link" width="220" height="220" style="background:#fff;padding:8px"
+        src="/metarium/qr?uri={{ qr|urlencode }}"></p>
+<p class="mono"><a href="/metarium/qr?uri={{ qr|urlencode }}" download="{{ 'permalink' if r.permalink else 'metarium' }}-qr.svg">download the QR (SVG) to print</a></p>
+{% endblock %}

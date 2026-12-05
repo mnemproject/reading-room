@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Drafts{% endblock %}
+{% block content %}
+<h1>Drafts</h1>
+<p class="sub">A draft is a local arrangement of things that already live somewhere else: a folder, a book, the
+  Photos library. It holds pointers, not copies, and nothing in it is signed until you push.
+  <a href="/">← home</a></p>
+
+<section class="dr-new" aria-labelledby="dr-new-h">
+  <h2 id="dr-new-h">New draft</h2>
+  <form id="dr-new" class="dr-form">
+    <label>Name <input name="name" required maxlength="120"></label>
+    <label>Source
+      <select name="kind" id="dr-kind">
+        <option value="folder">a folder</option>
+        <option value="channel">a channel (a book, or a sub-path of one)</option>
+        <option value="apple-photos">Apple Photos on this Mac</option>
+        <option value="">none: an empty folder structure</option>
+      </select>
+    </label>
+    <label data-kind="folder">Folder path
+      <input name="path" class="mono" placeholder="/Volumes/HDD/Pictures">
+      <span class="note">any folder, an external disk too, e.g. /Volumes/…</span>
+    </label>
+    <label data-kind="channel" hidden>Channel URI
+      <input name="uri" class="mono" placeholder="metarium://<genesis>/<channel>/<sub-path>">
+    </label>
+    <label data-kind="folder channel apple-photos">Mount folder (optional)
+      <input name="mount" class="mono" placeholder="the folder name it appears under">
+    </label>
+    <div><button class="primary" type="submit">Create draft</button></div>
+  </form>
+  <p id="dr-new-note" class="mono dr-note" role="status"></p>
+</section>
+
+<section aria-labelledby="dr-jobs-h">
+  <h2 id="dr-jobs-h">Pulls</h2>
+  <div id="dr-jobs" role="status" aria-live="polite"><p class="note">Nothing running.</p></div>
+</section>
+
+<section aria-labelledby="dr-list-h">
+  <h2 id="dr-list-h">Your drafts</h2>
+  <div id="dr-list"><p class="note">Loading…</p></div>
+</section>
+<link rel="stylesheet" href="{{ static('drafts.css') }}">
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('draftkit.js') }}"></script>
+<script src="{{ static('drafts.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,111 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "release",
+  "label": "Release",
+  "description": "A kuri-pinned, publisher-signed snapshot of a project at a version \u2014 the unit the distribution layer trades in: what one archive publishes and another installs / acquires / forks / deploys. `version` + `kuri` are the pinned, verifiable identity (re-hash the content, confirm it matches); `outcome` is mode (a closed x:enum) \u00d7 genre (open); `terms` carry license/price for acquire-mode media. Immutable once cut \u2014 a new version supersedes the prior release. Graduated from mnem's book-local release (content/release.py). Cross-book lineage rides base.graph edges (temporal:versionOf the project, identity:supersedes the prior release) rather than scalar link fields.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {
+    "predicateGroups": {
+      "lineage": [
+        "temporal:versionOf",
+        "temporal:hasVersion",
+        "identity:supersedes"
+      ],
+      "provenance": [
+        "rel:issuedBy",
+        "custody:sealedOn"
+      ]
+    }
+  },
+  "schema": {
+    "type": "object",
+    "properties": {
+      "version": {
+        "type": "string",
+        "description": "The release version tag (semver or a project-chosen label); part of the deterministic identity."
+      },
+      "kuri": {
+        "type": "string",
+        "description": "Content-addressed root (blake3 kuri) of the pinned snapshot \u2014 THE verification anchor. Anyone can re-hash the referenced content and confirm it matches."
+      },
+      "outcome": {
+        "type": "object",
+        "description": "How the release reaches its consumer (mode) and what kind of work it is (genre) \u2014 naming \u00a72's mode \u00d7 genre.",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "Closed: how the outcome reaches a consumer.",
+            "x:enum": [
+              "install",
+              "deploy",
+              "acquire",
+              "fork"
+            ]
+          },
+          "genre": {
+            "type": "string",
+            "description": "Open metadata \u2014 the kind of work (film, album, dataset, template, skill \u2026)."
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "signature": {
+        "type": "string",
+        "description": "Publisher's signature (hex) over the snapshot \u2014 binds the kuri to the publisher key; verifiable against the publisher principal."
+      },
+      "publisher": {
+        "type": "string",
+        "description": "ss58 address (or principal anchor) that signed the release. May also be expressed as a rel:issuedBy edge."
+      },
+      "notes": {
+        "type": "string",
+        "description": "Human release notes \u2014 what changed in this version."
+      },
+      "terms": {
+        "type": "object",
+        "description": "Distribution terms. license: an SPDX id or a /ytypes/license/ reference; price: an offer {amount, currency}; delivery: whether acquisition grants access to the publisher's copy or replicates an owned copy into the acquirer's archive (naming \u00a73 / syndication \u00a74). Open \u2014 additionalProperties allowed so future terms widen without a break.",
+        "properties": {
+          "license": {
+            "type": "string",
+            "description": "SPDX id or a license-type reference."
+          },
+          "price": {
+            "type": "object",
+            "description": "An offer amount (money as a string to avoid float drift).",
+            "properties": {
+              "amount": {
+                "type": "string",
+                "description": "Decimal amount, as a string."
+              },
+              "currency": {
+                "type": "string",
+                "description": "ISO currency or a credit/token unit."
+              }
+            }
+          },
+          "delivery": {
+            "type": "string",
+            "description": "How acquisition delivers the work: 'grant' = a durable access grant (the bytes stay in the publisher's book); 'replica' = an owned copy pinned into the acquirer's own archive.",
+            "x:enum": [
+              "grant",
+              "replica"
+            ]
+          }
+        }
+      }
+    },
+    "required": [
+      "version",
+      "kuri"
+    ]
+  }
+}

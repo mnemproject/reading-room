@@ -1,0 +1,824 @@
+{# Studio: the Reading Room in X, Y, Z + T. Self-contained; reads this room's own routes, read only. #}
+{% raw %}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reading Room Studio</title>
+<style>
+:root{
+  --night:#0f1a22; --night-2:#16252f; --line:#2a3d49; --parch:#ece3d0; --dim:#9fb0b7;
+  --brass:#d1a648; --laterite:#c0603f; --teak:#7a4a2a; --fog:#9fb0b7;
+  --display:"SF Pro Display","Avenir Next",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --rx:60deg; --rz:-36deg; --zoom:1; --float:0; --lab:1;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--night);color:var(--parch);font-family:var(--sans);overflow:hidden}
+body{background:
+  radial-gradient(1100px 700px at 38% 55%, #1a2e3a 0%, rgba(15,26,34,0) 70%),
+  radial-gradient(800px 420px at 80% 8%, rgba(209,166,72,.06), rgba(0,0,0,0) 60%),
+  var(--night)}
+button,input{font:inherit;color:inherit}
+.stage{position:fixed;inset:0;perspective:2800px;cursor:grab;touch-action:none;user-select:none}
+.stage.dragging{cursor:grabbing}
+.pivot{position:absolute;left:40%;top:50%;width:0;height:0;transform-style:preserve-3d;transform:scale(var(--zoom))}
+.studio{position:absolute;transform-style:preserve-3d;transform:rotateX(var(--rx)) rotateZ(var(--rz));transition:transform .5s cubic-bezier(.2,.7,.2,1)}
+.stage.dragging .studio,.stage.dragging .box,.stage.dragging .bb{transition:none}
+.ground{position:absolute;transform:translateZ(-1px);
+  background-image:linear-gradient(rgba(159,176,183,.08) 1px,transparent 1px),linear-gradient(90deg,rgba(159,176,183,.08) 1px,transparent 1px);
+  background-size:50px 50px;
+  -webkit-mask-image:radial-gradient(closest-side,#000 50%,transparent 100%);mask-image:radial-gradient(closest-side,#000 50%,transparent 100%)}
+.axes{position:absolute;transform-style:preserve-3d}
+.axis{position:absolute;left:0;top:0;height:2px;transform-origin:0 50%}
+.axis span{position:absolute;right:-30px;top:-8px;font:500 12px/1 var(--mono);color:var(--brass)}
+/* boxes */
+.box{position:absolute;transform-style:preserve-3d;
+  transform:translateZ(calc(var(--z,0px) + var(--float) * var(--fz,0) * 1px));
+  transition:transform .9s cubic-bezier(.3,1.25,.4,1)}
+.box>i{position:absolute;display:block;background:var(--f);transition:opacity .45s}
+.box>.t{inset:0;transform:translateZ(var(--h));background:var(--t)}
+.box>.fy{left:0;top:100%;width:100%;height:var(--h);transform-origin:top;transform:rotateX(90deg);background:var(--f)}
+.box>.by{left:0;bottom:100%;width:100%;height:var(--h);transform-origin:bottom;transform:rotateX(-90deg);background:var(--s)}
+.box>.lx{right:100%;top:0;width:var(--h);height:100%;transform-origin:right;transform:rotateY(90deg);background:var(--s)}
+.box>.rx{left:100%;top:0;width:var(--h);height:100%;transform-origin:left;transform:rotateY(-90deg);background:var(--f)}
+.future{visibility:hidden}
+.future>i,.future>span{opacity:0}
+/* a space: a floating glass slab */
+.space{position:absolute;transform-style:preserve-3d;cursor:pointer}
+.slab{--t:rgba(24,48,60,.82);--f:rgba(36,62,76,.85);--s:rgba(18,34,44,.85)}
+.slab>.t{background:
+   url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='44' height='22'%3E%3Cg fill='none' stroke='%23d1a648' stroke-width='2.2' opacity='.3'%3E%3Crect x='2' y='5' width='22' height='12' rx='6'/%3E%3Crect x='24' y='5' width='22' height='12' rx='6' opacity='.6'/%3E%3C/g%3E%3C/svg%3E"),
+   linear-gradient(160deg,rgba(32,58,72,.9),rgba(18,38,48,.9));
+  box-shadow:inset 0 0 0 2px rgba(209,166,72,.6), inset 0 0 0 8px rgba(15,26,34,.5), inset 0 0 0 9px rgba(209,166,72,.22)}
+.space.sel .slab>.t,.space:hover .slab>.t{box-shadow:inset 0 0 0 3px var(--brass), inset 0 0 50px rgba(209,166,72,.22), inset 0 0 0 9px rgba(209,166,72,.3)}
+.space.empty .slab>.t{opacity:.35}
+.pillar{--t:rgba(209,166,72,.5);--f:rgba(209,166,72,.28);--s:rgba(209,166,72,.18)}
+.gshadow{position:absolute;background:radial-gradient(closest-side,rgba(0,0,0,.5),rgba(0,0,0,0));transform:translateZ(0)}
+.lot{position:absolute;border:1px solid rgba(209,166,72,.16);transform:translateZ(13px)}
+.lot.yard{border:1px dashed rgba(159,176,183,.35)}
+/* fog */
+.fogl{position:absolute;pointer-events:none;border-radius:50%;
+  background:radial-gradient(closest-side,rgba(159,176,183,.30),rgba(159,176,183,.13) 55%,rgba(159,176,183,0));transition:opacity .6s}
+.fogged .obj>i{opacity:.3;outline:1px dashed rgba(236,227,208,.5);outline-offset:-1px}
+.fogged .slab>.t{background:repeating-linear-gradient(45deg,rgba(209,166,72,.06) 0 10px,transparent 10px 20px);box-shadow:none;outline:2px dashed rgba(209,166,72,.65);outline-offset:-6px}
+.fogged .slab>i:not(.t){background:rgba(32,56,69,.2)}
+.undated>i{outline:1px dashed rgba(236,227,208,.7);outline-offset:-1px}
+/* materials (as the estate map) */
+.wall{--t:#e6dcc6;--f:#d7cbb2;--s:#a99b80}
+.wall>.fy{background:linear-gradient(#ddd1b8,#c9bb9e)}
+.wall>.fy::after{content:"";position:absolute;left:38%;width:24%;top:40%;bottom:0;background:#3b2a1f;border-radius:6px 6px 0 0}
+.roof{--t:#d06a46;--f:#b0563a;--s:#7f3a26}
+.roof>.t{background:linear-gradient(135deg,#d77450,#b9583a)}
+.roof2{--t:#c0603f;--f:#9d4b31;--s:#6d331f}
+.cap{--t:#d1a648;--f:#a8832f;--s:#7a5f22}
+.chest{--t:#8a5634;--f:#7a4a2a;--s:#552f19}
+.chest>.t,.chest>.fy,.chest>.rx,.chest>.lx{background-image:linear-gradient(90deg,transparent 18%,#d1a648 18% 26%,transparent 26% 74%,#d1a648 74% 82%,transparent 82%)}
+.chest>.t{background-color:#8f5a37}.chest>.fy{background-color:#7a4a2a}.chest>.rx,.chest>.lx{background-color:#5c341c}
+.chest>.fy::after{content:"";position:absolute;left:44%;top:22%;width:12%;height:30%;background:#e2bd62;border-radius:1px}
+.sealed{--t:#4b3a2e;--f:#3d2f25;--s:#2a2019}
+.sealed>.t,.sealed>.fy{background-image:linear-gradient(90deg,transparent 45%,#9fb0b7 45% 55%,transparent 55%)}
+.ledger{--t:#ece3d0;--f:#cfc3a8;--s:#b4a787}
+.ledger>.t{background:repeating-linear-gradient(0deg,#ece3d0 0 4px,#d8ccb2 4px 5px);box-shadow:inset 4px 0 0 #7a4a2a}
+.ledger>.fy{background:repeating-linear-gradient(90deg,#e2d7bf 0 2px,#c3b597 2px 3px)}
+.deed{--t:#d1a648;--f:#b18a35;--s:#86672a}
+.deed>.t{background:linear-gradient(135deg,#e6c46c,#b88f34);box-shadow:inset 0 0 0 2px rgba(15,26,34,.35)}
+.reqbk{--t:#c0603f;--f:#9d4b31;--s:#6d331f}
+/* bridges / threads */
+.thread{position:absolute;left:0;top:0;height:0;transform-origin:0 0;transform-style:preserve-3d;transition:opacity .5s}
+.thread i{position:absolute;left:0;top:-2px;height:4px;width:100%;background:linear-gradient(90deg,var(--brass),rgba(209,166,72,.4),var(--brass))}
+.thread i+i{transform:rotateX(90deg)}
+.thread.kin i{height:2px;top:-1px;background:repeating-linear-gradient(90deg,rgba(159,176,183,.8) 0 6px,transparent 6px 12px)}
+.thread.notyet i{background:repeating-linear-gradient(90deg,rgba(159,176,183,.35) 0 3px,transparent 3px 9px)}
+.kin-off .thread.kin{display:none}
+/* billboards */
+.bb{position:absolute;width:0;height:0;transform-style:preserve-3d;
+  transform:translateZ(calc(var(--z,0px) + var(--float) * var(--fz,0) * 1px)) rotateZ(calc(-1 * var(--rz))) rotateX(calc(-1 * var(--rx)));
+  transition:transform .9s cubic-bezier(.3,1.25,.4,1)}
+.bb>span{position:absolute;left:0;bottom:0;transform:translateX(-50%) scale(var(--lab));transform-origin:50% 100%;white-space:nowrap;pointer-events:none;transition:opacity .45s}
+.pname{font:500 11px/1 var(--mono);color:var(--parch);background:rgba(15,26,34,.82);border:1px solid rgba(209,166,72,.35);padding:4px 7px;border-radius:3px}
+.pname b{color:var(--brass);font-weight:500}
+.ch{font:500 10px/1 var(--mono);color:var(--brass);text-shadow:0 1px 2px #000}
+.host{font:600 22px/1 var(--display);color:var(--parch);text-shadow:0 2px 12px rgba(0,0,0,.85)}
+.host small{display:block;font:500 11px/1.4 var(--mono);color:var(--brass);letter-spacing:.08em;text-transform:uppercase;margin-top:6px;text-align:center}
+.fogged .host{color:rgba(236,227,208,.7)}
+.fogged .pname{border-style:dashed;color:var(--dim)}
+.labels-off .pname,.labels-off .ch{display:none}
+/* chrome */
+header{position:fixed;left:36px;top:26px;pointer-events:none;max-width:600px}
+.kick{font:500 11px/1 var(--mono);letter-spacing:.22em;text-transform:uppercase;color:var(--brass)}
+h1{font:800 38px/1 var(--display);margin:10px 0 8px;letter-spacing:-.02em}
+h1 em{font-style:normal;color:var(--laterite)}
+.lede{color:var(--dim);font-size:14px;line-height:1.45;margin:0}
+.lede b{color:var(--parch);font-weight:600}
+.dock{position:fixed;left:36px;bottom:22px;display:flex;flex-direction:column;gap:10px}
+.controls{display:flex;gap:8px;flex-wrap:wrap}
+.controls button{background:rgba(22,37,47,.88);border:1px solid var(--line);border-radius:999px;padding:7px 13px;font:500 12px/1 var(--mono);cursor:pointer;transition:border-color .2s,background .2s}
+.controls button:hover{border-color:var(--brass)}
+.controls button[aria-pressed="true"]{background:var(--brass);color:var(--night);border-color:var(--brass)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--brass);outline-offset:3px}
+.tline{display:flex;align-items:center;gap:14px;background:rgba(15,26,34,.86);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+.tline .tl{font:500 11px/1 var(--mono);letter-spacing:.16em;color:var(--brass)}
+.tdate{font:600 17px/1 var(--display);min-width:150px}
+.tdate small{display:block;font:11px/1.4 var(--mono);color:var(--dim);margin-top:4px;letter-spacing:0}
+.track{position:relative;width:min(560px,40vw)}
+.track input{width:100%;accent-color:var(--brass)}
+.ticks{position:absolute;left:8px;right:8px;top:-7px;height:6px;pointer-events:none}
+.ticks i{position:absolute;top:0;width:2px;height:6px;background:rgba(209,166,72,.55);transform:translateX(-1px)}
+.tline button{background:transparent;border:1px solid var(--line);border-radius:6px;padding:6px 9px;cursor:pointer;font:500 12px/1 var(--mono)}
+aside{position:fixed;right:24px;top:24px;bottom:24px;width:370px;background:rgba(15,26,34,.9);border:1px solid var(--line);border-radius:14px;
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.45)}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;padding:14px 16px 10px;border-bottom:1px solid var(--line)}
+.tabs button{background:transparent;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:500 11px/1 var(--mono);color:var(--dim);cursor:pointer}
+.tabs button[aria-selected="true"]{color:var(--night);background:var(--parch);border-color:var(--parch)}
+.tabs button.g{border-style:dashed}
+.pbody{padding:16px 18px 18px;overflow:auto;flex:1}
+.pbody h2{font:600 20px/1.1 var(--display);margin:0 0 6px;word-break:break-word}
+.meta{font:12px/1.6 var(--mono);color:var(--dim);margin-bottom:10px}
+.meta b{color:var(--parch);font-weight:500}
+.stat{display:flex;gap:8px;margin:6px 0 14px}
+.stat div{flex:1;border:1px solid var(--line);border-radius:8px;padding:9px 9px 7px}
+.stat strong{display:block;font:600 20px/1 var(--display);color:var(--brass)}
+.stat span{font:11px/1.35 var(--mono);color:var(--dim)}
+.note{font-size:12.5px;line-height:1.5;background:rgba(159,176,183,.1);border-left:3px solid var(--fog);padding:8px 11px;border-radius:0 6px 6px 0;margin-bottom:12px}
+.note.warm{background:rgba(192,96,63,.12);border-color:var(--laterite)}
+ul.pl{list-style:none;margin:0;padding:0}
+ul.pl li{padding:8px 0;border-top:1px solid rgba(42,61,73,.8)}
+ul.pl li.later{opacity:.38}
+ul.pl .pn{font:500 13px/1.3 var(--sans);display:flex;justify-content:space-between;gap:8px}
+ul.pl .pn em{font:11px var(--mono);color:var(--dim);font-style:normal;white-space:nowrap}
+.bks{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+.bk{font:11px/1 var(--mono);padding:4px 6px;border-radius:4px;border:1px solid var(--line);display:inline-flex;gap:6px;align-items:center}
+.bk.later{opacity:.38}
+.bk.nodate{border-style:dashed}
+.bk i{width:9px;height:9px;border-radius:2px;display:inline-block}
+.bk u{text-decoration:none;color:var(--dim)}
+.k-data i{background:#7a4a2a;box-shadow:inset 0 0 0 1px #d1a648}
+.k-code i{background:#ece3d0}
+.k-principal i{background:#d1a648}
+.k-request i{background:#c0603f}
+.k-granted i{background:#4b3a2e;box-shadow:inset 0 0 0 1px #9fb0b7}
+.legend{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;font:500 10.5px/1.2 var(--mono);color:var(--dim);padding:10px 16px;border-top:1px solid var(--line)}
+.legend span{display:flex;align-items:center;gap:7px}
+.sw{width:14px;height:10px;border-radius:2px;display:inline-block;flex:none}
+.foot{max-height:132px;overflow:auto;padding:9px 16px 11px;border-top:1px solid var(--line);font:10.5px/1.5 var(--mono);color:var(--dim)}
+.foot b{color:var(--parch);font-weight:500}
+@media (max-width:900px){aside{left:10px;right:10px;top:auto;height:40%;width:auto}.legend{display:none}header{left:14px;top:14px}h1{font-size:26px}.dock{left:10px;right:10px;bottom:auto;top:130px}.track{width:50vw}}
+.pivot.fly{transition:transform var(--fly,.9s) cubic-bezier(.3,.8,.2,1),left var(--fly,.9s) cubic-bezier(.3,.8,.2,1),top var(--fly,.9s) cubic-bezier(.3,.8,.2,1)}
+.door{cursor:pointer}
+.door:hover>i,.door.on>i{filter:brightness(1.35)}
+.door.on>.t{box-shadow:0 0 0 2px #ece3d0,0 0 18px 4px rgba(209,166,72,.9)}
+.studio.crossing .space:not(.crossed) .obj>i{opacity:.1}
+.studio.crossing .space:not(.crossed) .slab>i{opacity:.25}
+.studio.crossing .space:not(.crossed) .bb>span{opacity:.15}
+.studio.crossing .space:not(.crossed) .fogl{opacity:1}
+.studio.crossing .thread{opacity:.15}
+.sheet{position:absolute;inset:0;background:var(--night);display:flex;flex-direction:column;transform:translateX(104%);transition:transform .55s cubic-bezier(.3,.8,.2,1);z-index:2}
+.sheet.open{transform:none}
+.sheet .sh{padding:16px 18px 12px;border-bottom:1px solid var(--line)}
+.sheet .kk{font:500 11px/1 var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--brass);display:flex;justify-content:space-between;align-items:center}
+.sheet .kk button{background:transparent;border:1px solid var(--line);border-radius:999px;padding:6px 11px;font:500 11px/1 var(--mono);letter-spacing:0;text-transform:none;cursor:pointer;color:var(--parch)}
+.sheet h2{font:600 20px/1.1 var(--display);margin:10px 0 4px}
+.sheet .uri{font:11px/1.5 var(--mono);color:var(--dim);word-break:break-all}
+.sheet .sb{padding:14px 18px;overflow:auto;flex:1}
+.head{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:12px;font:12px/1.5 var(--mono);color:var(--dim)}
+.head b{color:var(--parch);font-weight:500}
+.ent{list-style:none;margin:0;padding:0}
+.ent li{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid rgba(42,61,73,.8);font:13px/1.3 var(--mono)}
+.ent li .ic{width:16px;height:12px;border-radius:2px;background:#7a4a2a;box-shadow:inset 0 3px 0 #d1a648;flex:none}
+.ent li .ic.file{background:#ece3d0;box-shadow:none}
+.ent li span{flex:1;word-break:break-all}
+.ent a{color:var(--brass);text-decoration:none;font-size:11px;white-space:nowrap;border:1px solid rgba(209,166,72,.4);border-radius:4px;padding:4px 7px}
+.ent a:hover{background:rgba(209,166,72,.15)}
+button.bk{background:transparent;color:inherit;cursor:pointer}
+button.bk:hover{border-color:var(--brass)}
+@media (max-height:800px) and (min-width:901px){.legend{grid-template-columns:1fr 1fr 1fr;font-size:9.5px;gap:4px 8px;padding:8px 14px}.foot{max-height:78px}.stat strong{font-size:17px}.pbody h2{font-size:18px}}
+@media (prefers-reduced-motion:reduce){.studio,.box,.bb,.box>i,.bb>span,.thread,.fogl{transition:none!important}}
+
+/* one chain at a time: the open chain sits in a holder that folds away when you travel */
+.holder{position:absolute;transform-style:preserve-3d;transform-origin:50% 100%;transition:transform .8s cubic-bezier(.5,0,.7,.4)}
+.holder.folding{transform:rotateX(-88deg) scale3d(.35,.35,.35)}
+.holder .space{position:absolute}
+/* a door: another chain in fog, with its name */
+.doorway{position:absolute;width:0;height:0;transform-style:preserve-3d;cursor:pointer}
+.jamb{--t:#d1a648;--f:#a8832f;--s:#7a5f22}
+.pane{--t:rgba(236,227,208,.5);--f:rgba(236,227,208,.32);--s:rgba(236,227,208,.22)}
+.doorway:hover .pane>i{background:rgba(236,227,208,.6)}
+.doorway.shut .pane>i{background:rgba(159,176,183,.18)}
+.doorname{font-size:16px!important}
+.doorname small{font-size:10px!important}
+.doors-off .doorway .fogl{display:none}
+.studio.crossing .doorway{opacity:.25}
+#fogscreen{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .7s ease;display:flex;align-items:center;justify-content:center;z-index:5;
+  background:radial-gradient(60% 55% at 40% 50%,rgba(159,176,183,.55),rgba(30,46,56,.92) 70%,rgba(15,26,34,.98));font:500 13px/1.4 var(--mono);color:var(--parch);letter-spacing:.06em}
+#fogscreen.on{opacity:1}
+#fogscreen b{color:var(--brass);font-weight:500}
+/* archived to parann: deposit chests fly from their origin house and rest in the parann house */
+.box.dep{transform:translate3d(calc(var(--ox,0)*1px),calc(var(--oy,0)*1px),calc(var(--oz,0)*1px)) translateZ(var(--z));transition:transform 1.2s cubic-bezier(.3,.9,.3,1)}
+.box.dep.landed{transform:translate3d(0px,0px,0px) translateZ(var(--z))}
+.box.dep.loose>.t{box-shadow:inset 0 0 0 2px rgba(159,176,183,.8)}
+.thread.arc i{height:2px;top:-1px;background:repeating-linear-gradient(90deg,rgba(209,166,72,.85) 0 5px,transparent 5px 10px)}
+.lot.parann{border:1px solid rgba(209,166,72,.55);box-shadow:inset 0 0 24px rgba(209,166,72,.12)}
+.dlab{font-size:10px!important;padding:3px 6px!important}
+.pb{font:500 10px/1 var(--mono);color:var(--night);background:var(--brass);border-radius:3px;padding:2px 5px;margin-left:6px}
+.deps{margin-top:7px;display:flex;flex-direction:column;gap:4px;font:11px/1.4 var(--mono);color:var(--dim)}
+.deps b{color:var(--parch);font-weight:500}
+.deps .later{opacity:.38}
+.tabs button.away{border-style:dashed}
+@media (prefers-reduced-motion:reduce){.holder,.box.dep,#fogscreen{transition:none!important}}
+
+/* inside a project or a book: the root-folder graph map */
+.bookmap{position:absolute;width:0;height:0;transform-style:preserve-3d}
+.mnode{cursor:pointer;transition:left .5s cubic-bezier(.3,.8,.2,1),top .5s cubic-bezier(.3,.8,.2,1)}
+.mproj{--t:#d06a46;--f:#b0563a;--s:#7f3a26}
+.mbook{--t:#8f5a37;--f:#7a4a2a;--s:#552f19}
+.mbook>.t{background-image:linear-gradient(90deg,transparent 18%,#d1a648 18% 26%,transparent 26% 74%,#d1a648 74% 82%,transparent 82%)}
+.mfold{--t:#d1a648;--f:#a8832f;--s:#7a5f22}
+.mfold.open{--t:#ecc76a}
+.mfile{--t:#ece3d0;--f:#cfc3a8;--s:#b4a787}
+.mmore{--t:rgba(159,176,183,.5);--f:rgba(159,176,183,.35);--s:rgba(159,176,183,.25)}
+.mnode.sel>.t{box-shadow:0 0 0 2px #ece3d0,0 0 18px 4px rgba(209,166,72,.8)}
+.mnode.busy>.t{animation:mpulse 1s ease-in-out infinite}
+@keyframes mpulse{50%{filter:brightness(1.5)}}
+.mlab{font-size:10px!important;padding:3px 6px!important}
+.mlab .hash{font:400 10px/1 var(--mono);color:var(--dim)}
+u.hash,code.hash{font:400 10px/1.3 var(--mono);color:var(--dim);text-decoration:none}
+.thread.medge i{height:2px;top:-1px;background:rgba(209,166,72,.55)}
+.thread.medge i+i{display:none}
+.studio.crossing .holder{pointer-events:none;visibility:hidden;transition:transform .8s cubic-bezier(.5,0,.7,.4),visibility 0s .8s}
+.studio.crossing .doorway{pointer-events:none}
+.crumbs{margin-top:6px;font:11px/1.6 var(--mono);color:var(--dim)}
+.crumbs button{background:none;border:0;padding:0;color:var(--brass);cursor:pointer;font:inherit}
+.hashes{display:flex;flex-direction:column;gap:5px;margin-bottom:12px}
+.hrow{display:grid;grid-template-columns:92px 1fr;gap:8px;font:11px/1.4 var(--mono)}
+.hrow span{color:var(--dim)}
+.hrow code{color:var(--parch);word-break:break-all;user-select:all}
+.links{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.links a{color:var(--brass);text-decoration:none;font:11px/1 var(--mono);border:1px solid rgba(209,166,72,.4);border-radius:4px;padding:5px 8px}
+.ent code{font:10px var(--mono);color:var(--dim)}
+.pgo{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer}
+.pgo:hover{color:var(--brass)}
+.bk u.hash{margin-left:2px}
+@media (prefers-reduced-motion:reduce){.mnode{transition:none}.mnode.busy>.t{animation:none}}
+
+.controls a.hslink{background:rgba(22,37,47,.88);border:1px dashed var(--line);border-radius:999px;padding:7px 13px;font:500 12px/1 var(--mono);color:var(--parch);text-decoration:none}
+.controls a.hslink:hover{border-color:var(--brass)}
+.home{pointer-events:auto;color:var(--dim);text-decoration:none;font:500 11px/1 var(--mono);margin-right:12px}
+.home:hover{color:var(--brass)}
+.tline input:disabled{opacity:.4}
+</style>
+</head>
+<body>
+<div id="fogscreen" aria-live="polite"></div>
+<div class="stage" id="stage" aria-label="Studio: the Reading Room in three dimensions, one space per chain. Use the buttons and the time slider, or pick a space in the panel."><div class="pivot" id="pivot"><div class="studio" id="studio"></div></div></div>
+<header>
+  <div class="kick"><a class="home" href="/">← Reading Room</a>Studio · a Reading Room interface · X, Y, Z + T</div>
+  <h1>Every chain is a <em>space</em>.</h1>
+  <p class="lede" id="lede"></p>
+</header>
+<div class="dock">
+  <div class="controls" role="toolbar" aria-label="Studio controls">
+    <button id="b-left" aria-label="Turn left">⟲ turn</button>
+    <button id="b-right" aria-label="Turn right">turn ⟳</button>
+    <button id="b-tilt">tilt</button>
+    <button id="b-grav" aria-pressed="true" title="Gravity is a mode, not a law">gravity on</button>
+    <button id="b-kin" aria-pressed="true" title="The fog around the other chains">fog</button>
+    <button id="b-labels" aria-pressed="true">labels</button>
+    <button id="b-reset">reset view</button>
+  </div>
+  <div class="tline" role="group" aria-label="Time">
+    <span class="tl">T</span>
+    <button id="b-play" aria-label="Play the timeline">▶</button>
+    <div class="track"><div class="ticks" id="ticks"></div><input type="range" id="t" min="0" max="1000" value="1000" aria-label="Go to a time"></div>
+    <div class="tdate" id="tdate"></div>
+  </div>
+</div>
+<aside aria-live="polite">
+  <div class="sheet" id="sheet" role="dialog" aria-label="Snapshot of a data book" aria-hidden="true"></div>
+  <div class="tabs" role="tablist" id="tabs"></div>
+  <div class="pbody" id="pbody"></div>
+  <div class="legend" aria-hidden="true">
+    <span><i class="sw" style="background:#18303c;box-shadow:inset 0 0 0 2px #d1a648"></i>space = a chain</span>
+    <span><i class="sw" style="background:#c0603f"></i>house = project</span>
+    <span><i class="sw" style="background:#7a4a2a;box-shadow:inset 3px 0 0 #d1a648,inset -3px 0 0 #d1a648"></i>pettagam = data book</span>
+    <span><i class="sw" style="background:#ece3d0"></i>ledger = code book</span>
+    <span><i class="sw" style="background:#d1a648"></i>deed = principal book</span>
+    <span><i class="sw" style="background:rgba(159,176,183,.35)"></i>fog = not readable here</span>
+    <span><i class="sw" style="background:linear-gradient(90deg,#d1a648,#8a6d2e)"></i>bridge = cross-chain link</span>
+    <span><i class="sw" style="outline:1px dashed #ece3d0;outline-offset:-1px"></i>dashed = undated</span>
+  </div>
+  <div class="foot" id="foot"></div>
+</aside>
+<script>
+// Studio: the Reading Room in X, Y, Z + T. ONE chain is open at a time; every other chain is fog with a door.
+// Live in the room it reads the room's own routes, and only for the chain you travel to. Offline (the deck's
+// copy) it reads an embedded studio-export/1. Read only.
+const EXPORT = window.STUDIO_EXPORT || null;
+const ROOM = EXPORT ? String(EXPORT.room || '') : '';          // links resolve in the room either way
+const $=s=>document.querySelector(s);
+const studio=$('#studio'), stage=$('#stage'), root=document.documentElement;
+const CELL=150, PAD=30, SLAB=12, DEPOSIT_MIN=20, MAX_LOOSE=8;
+const el=(tag,cls,parent)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(parent)parent.appendChild(e);return e;};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const enc=encodeURIComponent;
+const ms=s=>s?Date.parse(s):null;
+const hash=s=>{let h=2166136261;for(const c of s)h=Math.imul(h^c.charCodeAt(0),16777619);return (h>>>0)/4294967295;};
+const bookCls={data:'chest',code:'ledger',principal:'deed',request:'reqbk',granted:'sealed'};
+const sleep=t=>new Promise(r=>setTimeout(r,t));
+const reduce=()=>matchMedia('(prefers-reduced-motion: reduce)').matches;
+async function getJSON(u){const r=await fetch(u,{headers:{accept:'application/json'}});let j=null;try{j=await r.json()}catch(e){}
+  if(!r.ok)throw new Error((j&&j.error)||('HTTP '+r.status));return j;}
+const fmt=t=>new Date(t).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
+const short=t=>t?new Date(t).toISOString().slice(0,10):'';
+const fsize=n=>n==null?'':n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';
+const chNum=v=>{const n=Number(v);return Number.isInteger(n)&&n>=0?n:0;};
+const okG=g=>/^0x[0-9a-f]{64}$/.test(g)?g:'';
+const safePath=p=>{p=String(p||'');return p.startsWith('/')&&p!=='/'&&!p.split('/').slice(1).some(x=>x===''||x==='.'||x==='..');};
+
+// ---------- the model: studio-export/1 shapes, built lazily per chain
+function kindOf(b,purpose){const k=String(b.kind||'');
+  if(k.startsWith('data'))return 'data';if(k.startsWith('code'))return 'code';if(k.startsWith('principal'))return 'principal';
+  return (b.purpose==='request'||purpose==='request')?'request':'granted';}
+function labelOf(b){return String(b.label||'').replace(/^(code book · )+/,'').replace(/^data book · /,'').replace(/for 5\w+/,'').trim();}
+function mkBook(b){return {uuid:String(b.uuid||''),ch:chNum(b.ch??b.channel),k:b.kind&&['data','code','principal','request','granted'].includes(b.kind)?b.kind:kindOf(b,b._purpose),
+  l:b.label&&!b.channel?String(b.label):labelOf(b),intro:b.intro||null,snapshot:b.snapshot||null,nodes:[],state:'pending'};}
+function settle(b){const i=b.intro;
+  if(!i){b.state=EXPORT?'none':'pending';return;}
+  if(i.anchored){b.t=i.first_at;b.exact=!!i.exact;b.refs=i.refs||[];b.deposits=i.deposits||[];b.head={seq:i.head_seq,at:i.head_at,kuri:i.head_kuri||''};b.state='dated';}
+  else{b.state=String(i.note||'').startsWith('unreadable')?'error':'none';b.why=i.note||'not anchored';}}
+let SPACES=[];        // every chain: {name, host, g, identity, seated, why, loaded, projects, yard}
+async function listSpaces(){
+  if(EXPORT)return (EXPORT.spaces||[]).map(s=>{const sp={name:String(s.name),host:String(s.host||s.name+'.local'),g:okG(String(s.genesis||'').toLowerCase()),
+    identity:String(s.identity||''),seated:!!s.seated,why:String(s.why||''),loaded:true,
+    projects:(s.projects||[]).map(p=>({id:String(p.id),uuid:String(p.uuid||''),roles:p.roles||[],shared:!!p.shared,parann:!!p.parann||String(p.id).includes('parann'),books:(p.books||[]).map(mkBook)})),
+    yard:(s.yard||[]).map(mkBook)};sp.projects.forEach(p=>p.books.forEach(settle));sp.yard.forEach(settle);return sp;});
+  let list=await getJSON('/api/archives');if(!Array.isArray(list))list=list.archives||[];
+  return list.map(a=>({name:String(a.name),host:String(a.permalink_host||a.name+'.local'),g:okG(String((a.endpoints||{}).genesis||'').toLowerCase()),
+    identity:String(a.identity||'').split('--')[0],seated:a.step==='done',why:a.step==='done'?'':'joining: '+(a.step||'not seated'),loaded:false,projects:[],yard:[]}));
+}
+async function loadSpace(sp){                                   // nothing about a chain loads until you go there
+  if(sp.loaded||!sp.seated){sp.loaded=true;return;}
+  try{const h=await getJSON(`/api/archives/${enc(sp.name)}/holdings`);
+    sp.projects=(h.projects||[]).map(p=>({id:String(p.project_id),uuid:String(p.project_uuid||''),roles:p.roles||[],shared:!!p.from_share,parann:String(p.project_id).includes('parann'),books:(p.books||[]).map(mkBook)}));
+    sp.yard=(h.ungrouped||[]).flatMap(gr=>(gr.books||[]).map(b=>mkBook({...b,_purpose:gr.purpose}))).sort((x,y)=>x.ch-y.ch);
+  }catch(e){sp.seated=false;sp.why='holdings unreadable: '+e.message;}
+  sp.loaded=true;
+}
+async function dateSpace(sp,token){
+  if(EXPORT||!sp.seated)return;
+  const q=booksOf(sp).filter(b=>b.state==='pending');
+  const work=async()=>{while(q.length&&token===travelToken){const b=q.shift();
+    try{b.intro=await getJSON(`/api/archives/${enc(sp.name)}/books/${enc(b.uuid)}/studio/introduced`);settle(b);}
+    catch(e){b.state='error';b.why=e.message;}
+    if(token!==travelToken)return;
+    b.nodes.forEach(n=>n.classList.toggle('undated',b.state!=='dated'));soon();}};
+  await Promise.all([work(),work(),work()]);
+  if(token===travelToken){drawDeposits();soon();}
+}
+const booksOf=sp=>sp.projects.flatMap(p=>p.books).concat(sp.yard);
+
+// ---------- drawing primitives
+let timed=[];   // {n, tf, dep?}
+function box(parent,x,y,w,d,h,cls,z=0,fz=0,tf){
+  const b=el('div','box obj '+cls,parent);
+  b.style.cssText=`left:${x}px;top:${y}px;width:${w}px;height:${d}px;--h:${h}px;--z:${z}px;--fz:${fz}`;
+  ['t','fy','by','lx','rx'].forEach(f=>el('i',f,b));
+  if(tf)timed.push({n:b,tf});return b;
+}
+function bb(parent,x,y,z,fz,html,cls,tf){
+  const b=el('div','bb',parent);b.style.cssText=`left:${x}px;top:${y}px;--z:${z}px;--fz:${fz}`;
+  const s=el('span',cls,b);s.innerHTML=html;if(tf)timed.push({n:b,tf});return b;
+}
+function thread(parent,A,B,cls){
+  const dx=B[0]-A[0],dy=B[1]-A[1],dz=B[2]-A[2],L=Math.hypot(dx,dy,dz)||1;
+  const az=Math.atan2(dy,dx)*180/Math.PI,elv=Math.asin(dz/L)*180/Math.PI;
+  const th=el('div','thread '+cls,parent);
+  th.style.cssText=`width:${L}px;transform:translate3d(${A[0]}px,${A[1]}px,${A[2]}px) rotateZ(${az}deg) rotateY(${-elv}deg)`;
+  el('i','',th);el('i','',th);return th;
+}
+const bookT=b=>ms(b.t);
+function projT(p){const ts=p.books.map(bookT).filter(x=>x!=null);return ts.length?Math.min(...ts):null;}
+function drawBooks(g,books,x0,y0,w,key,houseTf){
+  let x=x0,y=y0;
+  books.forEach(b=>{
+    const fz=50+Math.round(hash(key+b.ch)*170), tf=()=>bookT(b)??(houseTf?houseTf():null);
+    let n;b.nodes=[];
+    if(b.k==='code'){n=box(g,x,y,24,17,5,'ledger',SLAB,fz,tf);b.nodes.push(n,box(g,x+1,y+1,22,15,4,'ledger',SLAB+5,fz,tf));}
+    else if(b.k==='principal')n=box(g,x,y,24,18,6,'deed',SLAB,fz,tf);
+    else if(b.k==='request')n=box(g,x,y,22,16,12,'reqbk',SLAB,fz,tf);
+    else n=box(g,x,y,22,16,15,bookCls[b.k]||'sealed',SLAB,fz,tf);
+    b.nodes.push(n);b.nodes.forEach(m=>m.classList.toggle('undated',b.state!=='dated'&&b.state!=='pending'));
+    b.nodes.forEach(m=>{m.classList.add('door');m.dataset.uuid=b.uuid;m.title=`Go into ch${b.ch} · ${b.uuid.slice(0,8)}`;});
+    if(b.k==='granted'){const f=el('div','fogl',g);f.style.cssText=`left:${x-16}px;top:${y-16}px;width:56px;height:50px;transform:translateZ(${SLAB+10}px)`;}
+    bb(g,x+12,y+8,SLAB+(b.k==='code'?12:18),fz,'ch'+b.ch,'ch',tf);
+    x+=30;if(x>x0+w-26){x=x0;y+=26;}
+  });
+}
+function drawHouse(g,cx,cy,big,fz,tf,pid){
+  const W=big?52:44,H=big?32:28,Z=SLAB;
+  const wall=box(g,cx-W/2,cy-W/2,W,W,H,'wall',Z,fz,tf);if(pid){wall.classList.add('house');wall.dataset.pid=pid;wall.title='Go into '+pid;}
+  box(g,cx-W/2-7,cy-W/2-7,W+14,W+14,7,'roof',Z+H,fz,tf);
+  box(g,cx-W/2+3,cy-W/2+3,W-6,W-6,8,'roof2',Z+H+7,fz,tf);
+  box(g,cx-W/2+12,cy-W/2+12,W-24,W-24,7,'roof',Z+H+15,fz,tf);
+  box(g,cx-4,cy-4,8,8,6,'cap',Z+H+22,fz,tf);
+  return Z+H+28;
+}
+
+// ---------- the open chain and its doors
+let OPEN=null, S=null, doors=[], bridgeEls=[], travelToken=0;
+const ZS=[0,260,150,70,420,200,330,110,380,40];
+function build(sp){
+  studio.innerHTML='';timed=[];bridgeEls=[];doors=[];
+  const lots=sp.projects.length+(sp.yard.length?1:0);
+  const cols=Math.max(2,Math.ceil(Math.sqrt(Math.max(lots,1)))),rows=Math.max(1,Math.ceil(Math.max(lots,1)/cols));
+  const w=cols*CELL+PAD*2,d=rows*CELL+PAD*2;
+  // the open chain at the centre; the others stand around it in fog, each at its own height
+  const others=SPACES.filter(x=>x!==sp), R=Math.max(w,d)/2+330;
+  const span=R*2+400;
+  studio.style.cssText=`width:${span}px;height:${span}px;left:${-span/2}px;top:${-span/2}px`;
+  const cx=span/2,cy=span/2;
+  const ground=el('div','ground',studio);ground.style.cssText=`left:-300px;top:-300px;width:${span+600}px;height:${span+600}px`;
+  const holder=el('div','holder',studio);holder.style.cssText=`left:${cx-w/2}px;top:${cy-d/2}px;width:${w}px;height:${d}px`;
+  const g=el('div','space'+(sp.seated?'':' fogged'),holder);g.style.cssText=`left:0;top:0;width:${w}px;height:${d}px`;
+  S={sp,g,holder,w,d,x:cx-w/2,y:cy-d/2,z:0,cols,lots:{}};
+  box(g,0,0,w,d,SLAB,'slab').classList.remove('obj');
+  const L=[...sp.projects.map(pr=>({pr})),...(sp.yard.length?[{yard:sp.yard}]:[])];
+  L.forEach((Lt,i)=>{
+    const c=i%cols,r=Math.floor(i/cols),lx=PAD+c*CELL,ly=PAD+r*CELL;
+    const lot=el('div','lot'+(Lt.yard?' yard':'')+(Lt.pr&&Lt.pr.parann?' parann':''),g);lot.style.cssText=`left:${lx+6}px;top:${ly+6}px;width:${CELL-12}px;height:${CELL-12}px`;
+    if(Lt.pr){const p=Lt.pr,tf=()=>projT(p),fz=90+Math.round(hash(sp.name+p.id)*200);
+      S.lots[p.id]={lx,ly,hx:lx+CELL/2-12,hy:ly+CELL/2-22};
+      const roofZ=drawHouse(g,lx+CELL/2-12,ly+CELL/2-22,p.roles.includes('owner'),fz,tf,p.id);
+      drawBooks(g,p.books,lx+16,ly+CELL-44,CELL-30,sp.name+p.id,tf);
+      bb(g,lx+CELL/2-12,ly+CELL/2-22,roofZ+6,fz,esc(p.id)+(p.roles.length?` <b>${esc(p.roles[0])}</b>`:'')+(p.parann?' <b>· parann</b>':''),'pname',tf);
+    }else{drawBooks(g,Lt.yard,lx+18,ly+30,CELL-34,sp.name+'yard',null);
+      bb(g,lx+CELL/2,ly+24,46,40,'the yard <b>· unhoused</b>','pname');}
+  });
+  if(!sp.seated)for(let k=0;k<5;k++){const f=el('div','fogl',g);f.style.cssText=`left:-60px;top:-60px;width:${w+120}px;height:${d+120}px;transform:translateZ(${20+k*34}px)`;}
+  bb(g,w/2,d+66,0,0,esc(sp.host)+`<small>${sp.seated?esc(sp.name)+' · '+sp.projects.length+' projects':'in fog · '+esc(sp.why)}</small>`,'host');
+  // doors: every other chain, fog with its name; nothing about it is read until you go there
+  others.forEach((o,i)=>{
+    const ang=-Math.PI/2+(i+.5)*2*Math.PI/Math.max(others.length,1), z=60+ZS[(i+1)%ZS.length]*0.6;
+    const x=cx+Math.cos(ang)*R, y=cy+Math.sin(ang)*R*0.8;
+    const dw=el('div','doorway'+(o.seated?'':' shut'),studio);dw.style.cssText=`left:${x}px;top:${y}px`;dw.dataset.name=o.name;
+    for(let k=0;k<4;k++){const f=el('div','fogl',dw);f.style.cssText=`left:-150px;top:-110px;width:300px;height:220px;transform:translateZ(${z-40+k*34}px)`;}
+    box(dw,-26,-4,6,8,70,'jamb',z-30);box(dw,20,-4,6,8,70,'jamb',z-30);box(dw,-26,-4,52,8,6,'jamb',z+40);
+    const pane=box(dw,-20,-2,40,4,70,'pane',z-30);pane.dataset.door=o.name;
+    bb(dw,0,0,z+60,0,`${esc(o.host)}<small>${o.seated?'door · go there':'in fog · '+esc(o.why)}</small>`,'host doorname');
+    doors.push({sp:o,el:dw,pos:[x,y,z+10]});
+  });
+  [[0.3,0.25],[0.75,0.3],[0.2,0.8],[0.8,0.78]].forEach(([fx,fy],k)=>{const f=el('div','fogl',studio);f.style.cssText=`left:${fx*span-300}px;top:${fy*span-220}px;width:600px;height:440px;transform:translateZ(${80+k*30}px);opacity:.5`;});
+  findBridges();drawDeposits();
+}
+const centre=()=>[S.x+S.w/2,S.y+S.d/2,SLAB+2];
+
+// ---------- bridges: a ref in the open chain whose genesis is another chain this room holds
+let foreign=0;
+function findBridges(){
+  bridgeEls.forEach(b=>b.n.remove());bridgeEls=[];
+  const byG={};doors.forEach(dr=>{if(dr.sp.g)byG[dr.sp.g]=dr;});
+  const seen=new Map(),fr=new Set();
+  booksOf(S.sp).forEach(b=>(b.refs||[]).forEach(r=>{
+    const g=String(r.genesis||'').toLowerCase();if(g===S.sp.g)return;
+    const dr=byG[g];if(!dr){fr.add(r.uri);return;}
+    const at=ms(r.at),cur=seen.get(dr);
+    if(!cur)seen.set(dr,{t:at,via:`ch${b.ch} → ${String(r.uri).split('/').slice(3).join('/')||'/'}`});else if(at!=null&&(cur.t==null||at<cur.t))cur.t=at;
+  }));
+  seen.forEach((v,dr)=>bridgeEls.push({dr,...v,n:thread(studio,centre(),dr.pos,'bridge')}));
+  foreign=fr.size;
+}
+
+// ---------- archived to parann: deposits in a parann project's data book come to rest in its house
+let depEls=[];
+function originOf(dep,sp,parann){
+  const top=(dep.tops||[])[0];
+  if(!top||top.files*2<=dep.files)return null;
+  const p=sp.projects.find(x=>x.id===top.name&&x!==parann);return p||null;
+}
+function drawDeposits(){
+  depEls.forEach(x=>{x.n.remove();x.lab&&x.lab.remove();x.arc&&x.arc.remove();});depEls=[];
+  timed=timed.filter(o=>!o.dep);
+  const sp=S.sp,g=S.g;
+  sp.projects.filter(p=>p.parann).forEach(par=>{
+    const home=S.lots[par.id];if(!home)return;
+    const all=par.books.filter(b=>b.k==='data').flatMap(b=>(b.deposits||[]).map(dep=>({b,dep,from:originOf(dep,sp,par)})));
+    const linked=all.filter(x=>x.from),loose=all.filter(x=>!x.from).sort((a,c)=>c.dep.files-a.dep.files).slice(0,MAX_LOOSE);
+    const pile=linked.concat(loose).sort((a,c)=>(ms(a.dep.at)||0)-(ms(c.dep.at)||0));
+    pile.forEach((x,i)=>{
+      // a tower beside the parann house, oldest at the bottom
+      const fx=home.lx+CELL-34,fy=home.ly+34,fz=SLAB+i*11;
+      const src=x.from?S.lots[x.from.id]:null;
+      const ox=src?src.hx-fx:0,oy=src?src.hy-fy:0,oz=src?40:220;
+      const t=ms(x.dep.at);
+      const n=box(g,fx,fy,22,16,10,'chest dep'+(x.from?'':' loose'),fz,0);
+      n.style.setProperty('--ox',ox);n.style.setProperty('--oy',oy);n.style.setProperty('--oz',oz);
+      n.title=`${(x.dep.folder||'/').split('/').filter(Boolean).pop()||'/'} · ${short(t)} · ${x.dep.files} files · ch${x.b.ch} seq ${x.dep.seq}`;
+      const item={n,t,x};
+      if(src){item.arc=thread(g,[src.hx,src.hy,SLAB+30],[fx+11,fy+8,fz+10],'arc');}
+      if(i===pile.length-1||x.from)item.lab=bb(g,fx+11,fy+8,fz+22,0,`${esc((x.dep.folder||'/').split('/').filter(Boolean).pop()||'/')} <b>${x.from?'← '+esc(x.from.id):'· origin not recorded'}</b>`,'pname dlab');
+      depEls.push(item);
+      timed.push({n,tf:()=>t,dep:true});if(item.lab)timed.push({n:item.lab,tf:()=>t,dep:true});if(item.arc)timed.push({n:item.arc,tf:()=>t,dep:true});
+    });
+  });
+}
+
+// ---------- time (within the open chain)
+let T=Date.now(),T0=null,T1=Date.now(),events=[];
+const day=864e5;
+function retime(){
+  events=booksOf(S.sp).map(bookT).filter(x=>x!=null).concat(depEls.map(x=>x.t).filter(x=>x!=null));
+  const r=$('#t'),atEnd=+r.value>=1000;
+  T1=EXPORT?Math.max(ms(EXPORT.taken)||Date.now(),...events):Date.now();
+  T0=events.length?Math.floor(Math.min(...events)/day)*day-day:T1-day;
+  const ticks=$('#ticks');ticks.innerHTML='';
+  [...new Set(events.map(e=>Math.floor(e/day)*day))].forEach(d=>{const i=el('i','',ticks);i.style.left=(toV(d)/10)+'%';});
+  r.disabled=!events.length;if(atEnd)r.value=1000;
+  setT(atEnd?1000:toV(T));
+}
+const toT=v=>T0+(T1-T0)*v/1000, toV=t=>Math.max(0,Math.min(1000,Math.round((t-T0)/(T1-T0)*1000)));
+function setT(v){
+  T=toT(+v);
+  timed.forEach(o=>{const t=o.tf(),fut=t!=null&&t>T;o.n.classList.toggle('future',fut);});
+  // a deposit chest that just came into being leaves its origin and flies to the parann house
+  depEls.forEach(x=>{const fut=x.t!=null&&x.t>T,was=x.n.dataset.landed!=='1';
+    if(fut){x.n.classList.remove('landed');x.n.dataset.landed='0';return;}
+    if(was){x.n.dataset.landed='1';if(reduce()){x.n.classList.add('landed');return;}
+      x.n.classList.remove('landed');void x.n.offsetWidth;requestAnimationFrame(()=>requestAnimationFrame(()=>x.n.classList.add('landed')));}});
+  bridgeEls.forEach(b=>b.n.classList.toggle('notyet',b.t!=null&&b.t>T));
+  const total=booksOf(S.sp).length,done=booksOf(S.sp).filter(b=>b.state!=='pending').length,nb=booksOf(S.sp).map(bookT).filter(x=>x!=null);
+  const shown=nb.filter(e=>e<=T).length;
+  $('#tdate').innerHTML=nb.length?`${fmt(T)}<small>${shown} of ${nb.length} dated books here${done<total?` · dating ${done}/${total}…`:''}</small>`
+    :`<span style="font-size:13px">${done<total?'reading dates…':'no dates here'}</span><small>${done} of ${total} books read</small>`;
+  if(!crossed&&panelMode==='space')show();
+}
+$('#t').addEventListener('input',e=>setT(e.target.value));
+let playing=null;
+$('#b-play').onclick=()=>{
+  if(playing){clearInterval(playing);playing=null;$('#b-play').textContent='▶';return;}
+  const r=$('#t');if(r.disabled)return;if(+r.value>=1000)r.value=0;$('#b-play').textContent='❚❚';
+  playing=setInterval(()=>{r.value=Math.min(1000,+r.value+(reduce()?100:6));setT(r.value);if(+r.value>=1000){clearInterval(playing);playing=null;$('#b-play').textContent='▶';}},reduce()?600:60);
+};
+let pend=false;const soon=()=>{if(pend)return;pend=true;requestAnimationFrame(()=>{pend=false;findBridges();retime();});};
+
+// ---------- travel: fly into the door's fog, fold the old chain away, open the new one
+const fogscreen=$('#fogscreen');
+async function travel(name,first){
+  const sp=SPACES.find(x=>x.name===name);if(!sp||(S&&S.sp===sp&&!first))return;
+  const token=++travelToken;if(crossed)uncross(true);
+  if(playing)$('#b-play').click();
+  if(!first){
+    const dr=doors.find(x=>x.sp===sp);
+    if(dr&&!reduce())flyTo(()=>fit(`.doorway[data-name="${CSS.escape(name)}"] .pane>.t`,0.08),900);
+    fogscreen.textContent='';fogscreen.classList.add('on');
+    S.holder.classList.add('folding');
+    await sleep(reduce()?0:900);if(token!==travelToken)return;
+  }
+  fogscreen.innerHTML=`<span>travelling to <b>${esc(sp.host)}</b>…</span>`;
+  await loadSpace(sp);if(token!==travelToken)return;
+  OPEN=sp;try{localStorage.setItem('studio.chain',sp.name);}catch(e){}
+  if(!EXPORT)try{history.replaceState(null,'','?chain='+enc(sp.name));}catch(e){}
+  build(sp);setTabs();
+  const r=$('#t');r.value=1000;retime();panelMode='space';show();
+  fit();if(!first&&!reduce()){const fin={z:zoom};zoom*=3.2;root.style.setProperty('--zoom',zoom.toFixed(4));flyTo(()=>{zoom=fin.z;fit();},900);}
+  fogscreen.classList.remove('on');
+  window.dispatchEvent(new CustomEvent('studio:open',{detail:{name:sp.name}}));
+  dateSpace(sp,token).then(()=>{if(token===travelToken)window.dispatchEvent(new CustomEvent('studio:dated',{detail:{name:sp.name}}));});
+}
+
+// ---------- panel
+const tabs=$('#tabs'),pbody=$('#pbody');let panelMode='space';
+function setTabs(){tabs.innerHTML='';
+  SPACES.forEach(o=>{const b=el('button',(o.seated?'':'g')+(o===OPEN?'':' away'),tabs);b.setAttribute('role','tab');b.setAttribute('aria-selected',o===OPEN);
+    b.textContent=o.host.replace(/\.local$/,'');b.title=o===OPEN?'the open chain':'travel to '+o.host;b.onclick=()=>{if(o===OPEN){panelMode='space';show();}else travel(o.name);};});
+  const bt=el('button','',tabs);bt.setAttribute('role','tab');bt.textContent='bridges';bt.onclick=()=>{panelMode='bridges';showBridges();};}
+function bkChip(b){const t=bookT(b),later=t&&t>T;
+  const when=b.state==='dated'?(b.exact?'':'≤')+short(t):b.state==='pending'?'reading…':b.state==='none'?'not anchored':'unreadable';
+  const cls=`bk k-${b.k}${later?' later':''}${b.state==='dated'?'':' nodate'}`;
+  if(OPEN.seated)return `<button class="${cls}" data-uuid="${esc(b.uuid)}" aria-label="Go into ch${b.ch} ${b.k} book, ${esc(when)}" title="Go into ch${b.ch} · ${esc(b.uuid)}"><i></i>ch${b.ch} ${b.k} ↗<u>${esc(when)}</u><u class="hash">${esc(b.uuid.slice(0,8))}</u></button>`;
+  return `<span class="${cls}"><i></i>ch${b.ch} ${b.k}<u>${esc(when)}</u></span>`;}
+function show(){
+  const sp=OPEN,books=booksOf(sp),nd=books.filter(b=>b.state!=='dated').length;
+  const ts=books.map(bookT).filter(x=>x!=null),t0=ts.length?Math.min(...ts):null;
+  let h=`<h2>${esc(sp.host)}</h2><div class="meta">archive <b>${esc(sp.name)}</b><br>genesis <code class="hash" title="${esc(sp.g)}" style="word-break:break-all">${esc(sp.g||'—')}</code><br>first body <b>${t0?fmt(t0):'—'}</b> · ${SPACES.length-1} other chain${SPACES.length===2?'':'s'} in fog</div>`;
+  if(!sp.seated)h+=`<div class="note">In fog: ${esc(sp.why)}. Nothing here can be read from this machine yet.</div>`;
+  if(sp.yard.some(b=>b.k==='granted'))h+=`<div class="note">Fog in the yard: books granted to you that the room cannot place in a project.</div>`;
+  h+=`<div class="stat"><div><strong>${sp.projects.length}</strong><span>houses</span></div><div><strong>${books.length}</strong><span>books</span></div><div><strong>${nd}</strong><span>undated</span></div></div><ul class="pl">`;
+  sp.projects.forEach(p=>{const t=projT(p);h+=`<li class="${t&&t>T?'later':''}"><div class="pn"><span><button class="pgo" data-pid="${esc(p.id)}" title="Go into ${esc(p.id)}">${esc(p.id)} ↗</button>${p.parann?' <b class="pb">parann</b>':''}${p.uuid?` <u class="hash">${esc(p.uuid.slice(0,8))}</u>`:''}</span><em>${t?fmt(t):'—'}</em></div><div class="bks">${p.books.length?p.books.map(bkChip).join(''):'<span class="bk nodate">no books here yet</span>'}</div>`;
+    if(p.parann){const mine=depEls.filter(x=>x.x.b&&p.books.includes(x.x.b));
+      if(mine.length)h+=`<div class="deps">${mine.map(x=>`<div class="${x.t&&x.t>T?'later':''}"><b>${esc((x.x.dep.folder||'/').split('/').filter(Boolean).pop()||'/')}</b> · ${short(x.t)} · ${x.x.dep.files} files · ch${x.x.b.ch} seq ${esc(x.x.dep.seq)} · ${x.x.from?`from <b>${esc(x.x.from.id)}</b> (by folder name)`:'origin not recorded'}</div>`).join('')}</div>`;
+      else if(books.some(b=>b.state==='pending'))h+=`<div class="deps"><div>reading deposits…</div></div>`;}
+    h+=`</li>`;});
+  if(sp.yard.length)h+=`<li><div class="pn">the yard<em>books with no house</em></div><div class="bks">${sp.yard.map(bkChip).join('')}</div></li>`;
+  pbody.innerHTML=h+'</ul>';
+  pbody.querySelectorAll('button.bk').forEach(x=>x.onclick=()=>cross(x.dataset.uuid));
+  pbody.querySelectorAll('button.pgo').forEach(x=>x.onclick=()=>enterProject(x.dataset.pid));
+}
+function showBridges(){
+  tabs.querySelectorAll('button').forEach(b=>b.setAttribute('aria-selected',b.textContent==='bridges'));
+  const left=booksOf(OPEN).filter(b=>b.state==='pending').length;
+  let h=`<h2>Bridges from ${esc(OPEN.host)}</h2>`;
+  if(!bridgeEls.length)h+=`<div class="note warm"><b>No bridges${left?' yet':''}.</b> A bridge is a commit in this chain whose text names a metarium:// address in another chain this room holds. ${left?`${left} books are still being read.`:'No commit here does.'} Crossings in the room move records between books of one archive, so they never join two chains.</div>`;
+  else h+='<ul class="pl">'+bridgeEls.map(b=>`<li><div class="pn">${esc(OPEN.host)} → ${esc(b.dr.sp.host)}<em>${b.t?fmt(b.t):'—'}</em></div><div class="meta">${esc(b.via)}</div></li>`).join('')+'</ul>';
+  if(foreign)h+=`<div class="note">${foreign} metarium:// reference${foreign>1?'s':''} point${foreign>1?'':'s'} into chains this room does not hold.</div>`;
+  h+=`<div class="note"><b>One chain at a time.</b> The other chains are fog with a door: click a door, or a chain's tab, to travel there. Nothing about a chain is read until you go.</div>`;
+  h+=`<div class="note"><b>Archived to parann.</b> A commit that adds ${DEPOSIT_MIN}+ files to a parann data book is a deposit; it rests in the parann house from that commit's time. It comes from a project only when most of its files sit under a top-level folder with that project's name: a match by name, because no record says "archived from".</div>`;
+  pbody.innerHTML=h;
+}
+
+// ---------- inside: a project or a book (channel) as a root-folder graph map. Click a folder to expand it.
+// Every node carries the hash the room gives it (blake3 kuri for folders and files, the book's root kuri and head
+// commit, the project's uuid). Live it reads …/list as you expand; offline only the root the export kept.
+const sheet=$('#sheet');let crossed=null, MAP=null;
+const roomHref=p=>(ROOM||'')+p;
+const h8=k=>{k=String(k||'');const m=k.match(/^(?:blake3:\/\/)?([0-9a-f]{8})[0-9a-f]*([0-9a-f]{4})$/i);return m?m[1]+'…'+m[2]:k.slice(0,8);};
+const RING=190, FILES_SHOWN=24;
+let mid=0;
+function mnode(o){return Object.assign({id:'m'+(++mid),children:null,open:false,busy:false},o);}
+async function cross(uuid){const b=booksOf(OPEN).find(x=>x.uuid===uuid);if(b)return enter({kind:'book',book:b});}
+async function enterProject(pid){const p=OPEN.projects.find(x=>x.id===pid);if(p)return enter({kind:'project',project:p});}
+async function enter(what){
+  const sp=OPEN;if(crossed)leaveMap(true);
+  crossed={what};studio.classList.add('crossing');S.holder.classList.add('folding');
+  const map=el('div','bookmap',studio);map.style.cssText=`left:${S.x+S.w/2}px;top:${S.y+S.d/2}px`;
+  let root;
+  if(what.kind==='project'){const p=what.project;
+    root=mnode({kind:'project',label:p.id,hash:p.uuid||'',project:p,open:true});
+    root.children=p.books.map(b=>mnode({kind:'book',label:`ch${b.ch} ${b.k}`,book:b,path:'/',parent:root}));}
+  else root=mnode({kind:'book',label:`ch${what.book.ch} ${what.book.k}`,book:what.book,path:'/'});
+  MAP={sp,map,root,sel:root,edges:[]};
+  layout();await sleep(reduce()?0:60);
+  flyTo(()=>fit('.bookmap .mnode>.t, .bookmap .mlab',0.9),700);
+  select(root);
+  if(root.kind==='book')await expand(root);
+}
+function bookOf(n){while(n&&!n.book)n=n.parent;return n&&n.book;}
+async function expand(n){
+  if(!MAP||n.busy||!(n.kind==='book'||n.kind==='folder'))return;
+  if(n.open&&n.children){n.open=false;layout();select(n);return;}
+  const b=bookOf(n),sp=MAP.sp;n.busy=true;n.err=null;layout();
+  try{
+    let ents,more=false;
+    if(EXPORT){if(n.path!=='/'||!b.snapshot)throw new Error('this offline copy holds only the book root; open the live room to go deeper');
+      ents=(b.snapshot.entries||[]).map(e=>({path:e.path,kuri:e.kuri||'',is_folder:e.folder,size:e.size}));if(b.snapshot.root_kuri)n.hash=b.snapshot.root_kuri;}
+    else{const L=await getJSON(`/api/archives/${enc(sp.name)}/books/${enc(b.uuid)}/list?folder=${enc(n.path)}`);
+      ents=L.entries||[];more=!!L.next_cursor;
+      const self=ents.find(e=>e.path===n.path);if(self&&self.kuri)n.hash=self.kuri;}
+    if(!MAP)return;
+    const kids=ents.filter(e=>e.path&&e.path!==n.path&&safePath(e.path));
+    const folders=kids.filter(e=>e.is_folder),files=kids.filter(e=>!e.is_folder);
+    n.children=folders.concat(files.slice(0,FILES_SHOWN)).map(e=>mnode({kind:e.is_folder?'folder':'file',label:String(e.path).split('/').pop(),path:String(e.path),
+      hash:e.kuri||'',size:e.size,ytype:e.ytype||'',parent:n}));
+    const rest=files.length-Math.min(files.length,FILES_SHOWN);
+    if(rest>0||more)n.children.push(mnode({kind:'more',label:`${rest>0?'+'+rest+' files':''}${more?' · more in the room':''}`.replace(/^ · /,''),parent:n,path:n.path}));
+    n.open=true;
+  }catch(e){n.err=e.message;}
+  n.busy=false;if(!MAP)return;layout();select(n);
+  if(n!==MAP.root)flyTo(()=>fit('.bookmap .mnode>.t, .bookmap .mlab',0.9),600);
+}
+function visible(n,out=[]){out.push(n);if(n.open&&n.children)n.children.forEach(c=>visible(c,out));return out;}
+function weight(n){return n.open&&n.children&&n.children.length?n.children.reduce((s,c)=>s+weight(c),0):1;}
+function place(n,a0,a1,depth){n.depth=depth;const a=(a0+a1)/2,r=depth*RING;n.x=Math.cos(a)*r;n.y=Math.sin(a)*r*0.82;
+  if(n.open&&n.children){const W=weight(n);let a=a0;n.children.forEach(c=>{const span=(a1-a0)*weight(c)/W;place(c,a,a+span,depth+1);a+=span;});}}
+const KINDS={project:['mproj',46,46,26],book:['mbook',38,28,18],folder:['mfold',30,24,14],file:['mfile',20,14,5],more:['mmore',22,16,4]};
+function layout(){
+  const {map,root}=MAP;place(root,-Math.PI/2,Math.PI*1.5,0);
+  MAP.edges.forEach(e=>e.remove());MAP.edges=[];
+  const live=new Set();
+  visible(root).forEach(n=>{
+    live.add(n.id);
+    const [cls,w,d,h]=KINDS[n.kind];
+    if(!n.el){n.el=box(map,0,0,w,d,h,'mnode '+cls,SLAB,0);n.el.dataset.mid=n.id;
+      n.lab=bb(map,0,0,SLAB+h+10,0,'','pname mlab');}
+    n.el.style.left=(n.x-w/2)+'px';n.el.style.top=(n.y-d/2)+'px';
+    n.lab.style.left=n.x+'px';n.lab.style.top=n.y+'px';
+    n.el.classList.toggle('open',!!n.open);n.el.classList.toggle('busy',!!n.busy);n.el.classList.toggle('sel',MAP.sel===n);
+    const hash=n.kind==='book'?(n.hash||n.book.uuid):n.hash;
+    n.lab.querySelector('span').innerHTML=`${esc(n.label)}${n.kind==='folder'||n.kind==='book'?(n.open?' ▾':' ▸'):''}${hash?` <b class="hash">${esc(h8(hash))}</b>`:''}${n.busy?' <b>reading…</b>':''}${n.err?' <b>!</b>':''}`;
+    if(n.parent)MAP.edges.push(thread(map,[n.parent.x,n.parent.y,SLAB+2],[n.x,n.y,SLAB+2],'medge'));
+  });
+  // a collapsed branch: its nodes leave the map
+  map.querySelectorAll('.mnode').forEach(e=>{if(!live.has(e.dataset.mid)){const n=findNode(e.dataset.mid);if(n){n.el=null;n.lab.remove();n.lab=null;}e.remove();}});
+}
+function findNode(id,n){n=n||(MAP&&MAP.root);if(!n)return null;if(n.id===id)return n;for(const c of n.children||[]){const f=findNode(id,c);if(f)return f;}return null;}
+function select(n){
+  if(!MAP)return;MAP.sel=n;MAP.map.querySelectorAll('.mnode.sel').forEach(e=>e.classList.remove('sel'));if(n.el)n.el.classList.add('sel');
+  const sp=MAP.sp,b=bookOf(n),root=MAP.root;
+  const crumbs=[];for(let x=n;x;x=x.parent)crumbs.unshift(x);
+  const title=root.kind==='project'?`project · ${esc(root.label)}`:`ch${b.ch} ${b.k} book`;
+  let h=`<div class="sh"><div class="kk">Inside ${esc(sp.host)}<button id="b-back">← ${esc(sp.host.replace(/\.local$/,''))} · esc</button></div><h2>${esc(n.kind==='book'?`ch${b.ch} ${b.l||b.k}`:n.label)}</h2>
+    <div class="meta">${title}</div><div class="crumbs">${crumbs.map(x=>`<button data-mid="${x.id}">${esc(x.kind==='book'?'ch'+x.book.ch:x.label)}</button>`).join(' / ')}</div></div><div class="sb">`;
+  const row=(k,v,full)=>v?`<div class="hrow"><span>${k}</span><code title="${esc(v)}">${esc(full?v:h8(v))}</code></div>`:'';
+  h+=`<div class="hashes">`;
+  h+=row('genesis',sp.g,true);
+  if(n.kind==='project')h+=row('project uuid',n.project.uuid||'',true);
+  if(b){h+=row('book uuid',b.uuid,true);
+    const hk=(b.head&&b.head.kuri)||(b.snapshot&&b.snapshot.head&&b.snapshot.head.kuri)||'';
+    if(n.kind==='book'){h+=row('root kuri',n.hash||'',true);h+=row('head commit',hk,true);}}
+  if(n.kind==='folder'||n.kind==='file')h+=row('kuri',n.hash,true);
+  if(b&&sp.g&&n.path&&n.path!=='/')h+=row('metarium',`metarium://${sp.g}/${b.ch}${n.path}`,true);
+  h+=`</div>`;
+  if(b&&n.kind==='book')h+=`<div class="head">ch${b.ch} · ${esc(b.k)} book${b.t?` · introduced <b>${fmt(ms(b.t))}</b>${b.exact?' (seq 0)':''}`:''}${b.head&&b.head.seq!=null?` · head seq <b>${esc(b.head.seq)}</b>`:''}</div>`;
+  if(n.size)h+=`<div class="meta">size <b>${fsize(n.size)}</b>${n.ytype?` · ${esc(n.ytype)}`:''}</div>`;
+  else if(n.ytype)h+=`<div class="meta">${esc(n.ytype)}</div>`;
+  if(n.err)h+=`<div class="note warm">${esc(n.err)}</div>`;
+  if(n.kind==='folder'||n.kind==='book')h+=`<div class="note">${n.open?'Click it again to fold it.':'Click it in the map to open it.'} ${EXPORT?'':'Each folder is read from the room as you open it.'}</div>`;
+  if(n.kind==='project')h+=`<div class="note">Its books stand around it. Click one to open its root folder.</div>`;
+  const links=[];
+  if(b&&sp.g&&n.path&&n.path!=='/'&&n.kind!=='more')links.push(`<a href="${esc(roomHref(`/metarium/${sp.g}/${b.ch}${n.path.split('/').map(enc).join('/')}`))}">open this ${n.kind} in the room ↗</a>`);
+  if(b)links.push(`<a href="${esc(roomHref(`/browse/${enc(sp.name)}/${enc(b.uuid)}`))}">open the whole book ↗</a>`);
+  if(links.length)h+=`<div class="links">${links.join('')}</div>`;
+  if(n.open&&n.children&&n.children.length)h+=`<ul class="ent">${n.children.map(c=>`<li><i class="ic${c.kind==='folder'?'':' file'}"></i><span>${esc(c.label)}${c.kind==='folder'?'/':''}</span><code>${esc(h8(c.hash))}</code></li>`).join('')}</ul>`;
+  sheet.innerHTML=h+'</div>';sheet.classList.add('open');sheet.setAttribute('aria-hidden','false');
+  $('#b-back').onclick=()=>uncross();
+  sheet.querySelectorAll('.crumbs button').forEach(x=>x.onclick=()=>{const t=findNode(x.dataset.mid);if(t)select(t);});
+}
+function onNode(id){const n=findNode(id);if(!n)return;if(n.kind==='book'||n.kind==='folder')expand(n);else select(n);}
+function leaveMap(quiet){
+  if(MAP){MAP.map.remove();MAP=null;}
+  studio.classList.remove('crossing');if(S)S.holder.classList.remove('folding');
+  sheet.classList.remove('open');sheet.setAttribute('aria-hidden','true');crossed=null;
+  if(!quiet)flyTo(()=>fit());
+}
+function uncross(quiet){if(!crossed)return;leaveMap(quiet);}
+function flyTo(compute,dur){
+  const pv=$('#pivot'),old={l:pv.style.left,t:pv.style.top,z:parseFloat(getComputedStyle(root).getPropertyValue('--zoom'))||zoom};compute();
+  const fin={l:pv.style.left,t:pv.style.top,z:zoom};
+  if(reduce())return;
+  pv.style.setProperty('--fly',(dur||900)+'ms');
+  pv.style.left=old.l;pv.style.top=old.t;root.style.setProperty('--zoom',old.z.toFixed(4));void pv.offsetWidth;
+  pv.classList.add('fly');pv.style.left=fin.l;pv.style.top=fin.t;root.style.setProperty('--zoom',fin.z.toFixed(4));
+  clearTimeout(flyTo._t);flyTo._t=setTimeout(()=>pv.classList.remove('fly'),(dur||900)+50);
+}
+
+// ---------- view
+let rz=-36,rx=60,zoom=1;
+function apply(){root.style.setProperty('--rz',rz+'deg');root.style.setProperty('--rx',rx+'deg');}
+function measure(sel){let L=1e9,Tp=1e9,R=-1e9,B=-1e9;document.querySelectorAll(sel).forEach(n=>{const r=n.getBoundingClientRect();if(!r.width)return;L=Math.min(L,r.left);Tp=Math.min(Tp,r.top);R=Math.max(R,r.right);B=Math.max(B,r.bottom);});return {w:R-L,h:B-Tp,cx:(L+R)/2,cy:(Tp+B)/2,ok:R>L};}
+function fit(sel,fill=1){
+  sel=sel||'.holder .slab>.t, .holder .host, .doorway .pane>.t, .doorway .doorname';
+  const wide=innerWidth>900,ab=$('aside').getBoundingClientRect(),hb=$('header').getBoundingClientRect(),db=$('.dock').getBoundingClientRect();
+  const fl=16,fr=wide?ab.left-16:innerWidth-16,ft=hb.bottom+44,fb=wide?db.top-12:ab.top-10;
+  const fw=fr-fl,fh=fb-ft,fx=(fl+fr)/2,fy=(ft+fb)/2,pv=$('#pivot');
+  stage.classList.add('dragging');pv.classList.remove('fly');let px=fx,py=fy;
+  for(let i=0;i<4;i++){pv.style.left=px+'px';pv.style.top=py+'px';stage.style.perspectiveOrigin=`${px}px ${py}px`;
+    root.style.setProperty('--zoom',zoom.toFixed(4));let m=measure(sel);if(!m.ok)break;
+    zoom*=Math.min(fw/m.w,fh/m.h)*(i===3?fill:1);if(fill===1)zoom=Math.min(zoom,1.3);
+    root.style.setProperty('--zoom',zoom.toFixed(4));m=measure(sel);px+=fx-m.cx;py+=fy-m.cy;}
+  pv.style.left=px+'px';pv.style.top=py+'px';stage.style.perspectiveOrigin=`${px}px ${py}px`;
+  root.style.setProperty('--lab',Math.max(1,0.85/zoom).toFixed(3));void stage.offsetWidth;stage.classList.remove('dragging');
+}
+let drag=null,moved=false;
+stage.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,rz,rx};moved=false;stage.setPointerCapture(e.pointerId);stage.classList.add('dragging')});
+stage.addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(Math.abs(dx)+Math.abs(dy)>4)moved=true;
+  rz=Math.max(-110,Math.min(30,drag.rz+dx*.25));rx=Math.max(20,Math.min(78,drag.rx-dy*.2));apply();});
+const end=e=>{if(!drag)return;drag=null;stage.classList.remove('dragging');
+  if(!moved){const hit=document.elementsFromPoint(e.clientX,e.clientY);
+    const dw=hit.map(n=>n.closest&&n.closest('.doorway')).find(Boolean);if(dw){travel(dw.dataset.name);return;}
+    const m=hit.map(n=>n.closest&&n.closest('.mnode')).find(Boolean);if(m){onNode(m.dataset.mid);return;}
+    if(MAP)return;
+    const hs=hit.map(n=>n.closest&&n.closest('.house')).find(Boolean);if(hs){enterProject(hs.dataset.pid);return;}
+    const d=hit.map(n=>n.closest&&n.closest('.door')).find(Boolean);if(d){cross(d.dataset.uuid);return;}}};
+stage.addEventListener('pointerup',end);stage.addEventListener('pointercancel',end);
+stage.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.15,Math.min(3,zoom*(e.deltaY<0?1.08:1/1.08)));root.style.setProperty('--zoom',zoom.toFixed(4));},{passive:false});
+$('#b-left').onclick=()=>{rz=Math.max(-110,rz-20);apply()};
+$('#b-right').onclick=()=>{rz=Math.min(30,rz+20);apply()};
+const tilts=[60,35,75];let ti=0;$('#b-tilt').onclick=()=>{ti=(ti+1)%3;rx=tilts[ti];apply()};
+$('#b-reset').onclick=()=>{if(crossed){uncross();return;}rz=-36;rx=60;ti=0;stage.classList.add('dragging');apply();fit()};
+const tog=(id,fn)=>$(id).onclick=e=>{const on=e.currentTarget.getAttribute('aria-pressed')!=='true';e.currentTarget.setAttribute('aria-pressed',on);fn(on)};
+tog('#b-grav',on=>{root.style.setProperty('--float',on?0:1);$('#b-grav').textContent=on?'gravity on':'gravity off';});
+tog('#b-kin',on=>document.body.classList.toggle('doors-off',!on));
+tog('#b-labels',on=>document.body.classList.toggle('labels-off',!on));
+addEventListener('keydown',e=>{if(e.key==='Escape'){uncross();return;}if(e.target&&e.target.closest&&e.target.closest('button,input,a'))return;if(e.key==='ArrowLeft'){rz-=10;apply()}if(e.key==='ArrowRight'){rz+=10;apply()}if(e.key==='g')$('#b-grav').click()});
+addEventListener('resize',()=>{if(MAP)fit('.bookmap .mnode>.t, .bookmap .mlab',0.9);else if(S)fit();});
+
+// ---------- the read-only interface the WebGL / WebXR view (static/studio-xr.js) reads
+window.STUDIO={
+  get open(){return OPEN;}, get spaces(){return SPACES;}, get exportMode(){return !!EXPORT;},
+  booksOf, travel, getJSON, enc, esc, h8, safePath, fmt, short, ms, fsize, roomHref,
+  projectOf:b=>OPEN?(OPEN.projects.find(p=>p.books.includes(b))||null):null,
+  originOf:(dep,par)=>originOf(dep,OPEN,par),
+};
+
+// ---------- go
+(async()=>{
+  apply();
+  $('#foot').innerHTML=(EXPORT?[`<b>Offline copy</b>: a studio-export/1 read from the room at ${esc(String(EXPORT.taken||'').replace('T',' ').replace('Z',' UTC'))}. Folder links open the live room (${esc(ROOM)}).`]
+    :['<b>Live</b> from this room, one chain at a time: …/holdings when you travel to a chain; each book\'s first anchored commit, references and deposits from …/studio/introduced (walked once, cached); a crossing reads …/list and …/history at that moment.'])
+    .concat(['Read only: nothing here stages, signs or writes to a chain.']).map(x=>`<div>${x}</div>`).join('');
+  try{SPACES=await listSpaces();}catch(e){$('#pbody').innerHTML=`<div class="note warm">The room could not list its archives: ${esc(e.message)}</div>`;return;}
+  if(!SPACES.length){$('#pbody').innerHTML=`<h2>No chains yet</h2><div class="note">This room holds no archive. <a href="/join" style="color:var(--brass)">Join one →</a></div>`;return;}
+  const want=new URLSearchParams(location.search).get('chain');let last=null;try{last=localStorage.getItem('studio.chain');}catch(e){}
+  const seated=SPACES.filter(x=>x.seated).map(x=>x.name);
+  const pick=[want,EXPORT&&EXPORT.open,last,seated[0],SPACES[0].name].find(n=>n&&SPACES.some(x=>x.name===n));
+  $('#lede').innerHTML=`<b>${seated.length} chain${seated.length===1?'':'s'}</b> readable from this machine${SPACES.length>seated.length?`, ${SPACES.length-seated.length} in fog`:''}. One is open; the others wait in fog behind their doors.`;
+  await travel(pick,true);
+  if(!EXPORT)import('__STUDIO_XR_URL__').catch(e=>console.warn('Studio 3D view not loaded:',e&&e.message));
+  // on the room (not on the headset listener, where /api/headset is not served): a way to set up a headset
+  if(!EXPORT)fetch('/api/headset').then(r=>{if(!r.ok)return;const b=el('a','hslink',$('.controls'));b.href='/headset';b.textContent='set up a headset';}).catch(()=>{});
+  if(document.fonts)document.fonts.ready.then(()=>{if(!crossed)fit()});
+})();
+</script>
+</body>
+</html>
+{% endraw %}

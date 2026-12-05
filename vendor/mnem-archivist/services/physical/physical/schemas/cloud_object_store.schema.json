@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "cloud_object_store",
+  "description": "A cloud object store: gcs/s3/azure_blob as ONE type with a provider tag (cloud-agnostic). A concrete storage_location.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["store_id", "provider", "provider_ref", "status"],
+  "properties": {
+    "store_id": { "type": "string" },
+    "provider": { "enum": ["gcp", "aws", "azure", "local"] },
+    "provider_ref": { "type": "string", "description": "bucket name / URI (gs://… , s3://… , https://….blob… , local path)" },
+    "status": { "enum": ["online", "offline", "archived", "lost", "decommissioned"] },
+    "within": { "type": "string", "description": "spatial:within place/region ref" },
+    "encryption": { "enum": ["none", "provider-managed", "customer-managed", "client-side"] }
+  }
+}

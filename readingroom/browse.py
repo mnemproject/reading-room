@@ -1,0 +1,423 @@
+"""Browse: the dropbox surface — folder listings from the index, record/media reads
+through the shallow worktree (the ONE place bytes are unsealed for the browser).
+
+Listings come from the index's own listing API (`GET /books/{b}/list` — keyset-paginated,
+the projection every mnem read surface queries). NOTE: this rides the index's accept-both
+UNSIGNED legacy listing lane; a deployment that sets require_list_auth will 403 it — the
+signed listing lane is a later build. Leaf bytes come from
+`KilaiLocal.read_shallow` (O(depth) at origin's live anchored root, unsealed with the book
+key the operator holds). The media route adds what the gateway deliberately does not carry:
+a per-file content type, HTTP Range (video seeking needs 206s), and a download disposition —
+presentation concerns, on one localhost origin.
+"""
+from __future__ import annotations
+
+import json
+import os
+import mimetypes
+from typing import Iterator, Optional, Tuple, Union
+
+from .books import BookService
+from .session import JoinError, _call
+
+
+class ChunkedMedia:
+    """A CHUNKED blob a record points at (`content.chunked`; staged by `KilaiLocal.put_stream`), opened
+    by its manifest and never assembled into one buffer. The media route streams it: `iter_all` for a
+    full response, `iter_span` for a Range — each holds ONE chunk's plaintext in memory at a time."""
+
+    def __init__(self, archiver, manifest, channel_id: int, key: bytes):
+        self.archiver, self.manifest, self.channel_id, self.key = archiver, manifest, channel_id, key
+
+    @property
+    def size(self) -> int:
+        return int(self.manifest.size)
+
+    def read_range(self, start: int, end: int) -> bytes:
+        """Plaintext `[start, end)` — the archiver's `read_range`, fetching only the chunks it spans."""
+        return self.archiver.read_range(self.manifest, start, end, self.channel_id, key=self.key)
+
+    def iter_span(self, start: int, end: int) -> Iterator[bytes]:
+        """Plaintext `[start, end)`, one chunk's slice at a time (a browser's `bytes=0-` asks for all of
+        it, so the span is read chunk by chunk rather than as one `read_range` buffer)."""
+        from content import chunked
+        size_each = self.manifest.chunk_size
+        for index, lo, hi in chunked.plan_range(self.manifest, start, end):
+            base = index * size_each
+            yield self.read_range(base + lo, base + hi)
+
+    def iter_all(self) -> Iterator[bytes]:
+        """Every chunk in order, the plaintext's blake3 checked at the end (`iter_plaintext`)."""
+        return self.archiver.iter_plaintext(self.manifest, self.channel_id, key=self.key)
+
+
+def _media_by_kuri(kl, kuri: str) -> Union[bytes, ChunkedMedia]:
+    """The bytes at `kuri` — or, when `kuri` names a chunked blob's MANIFEST, a `ChunkedMedia` over it.
+    `read_kuri` names a manifest (`ChunkedBlobError`) rather than reassembling it; that is the signal."""
+    from content import chunked
+    try:
+        return kl.read_kuri(kuri)
+    except chunked.ChunkedBlobError as e:
+        return ChunkedMedia(kl._archiver(), e.manifest, kl.origin.channel_id, kl.key)
+
+
+class BrowseService:
+    def __init__(self, books: BookService):
+        self.books = books
+
+    def list_folder(self, archive: str, book: str, folder: str = "/",
+                    cursor: Optional[str] = None, limit: int = 200) -> dict:
+        import httpx
+        params = {"folder": folder or "/", "limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            r = self.books.index_listing(archive, book, "list", params)
+        except (httpx.HTTPError, OSError) as e:
+            raise JoinError(f"index unreachable: {type(e).__name__}") from e
+        if r.status_code == 421:
+            hint = (r.json() or {}).get("detail") or r.json()
+            raise JoinError(f"this index does not serve {book} — it answered 421: {hint}")
+        if r.status_code != 200:
+            raise JoinError(f"the index refused the listing ({r.status_code}): {r.text[:200]}")
+        return r.json()
+
+    def read_record(self, archive: str, book: str, path: str, kuri: Optional[str] = None) -> dict:
+        """The record at `path`. With `kuri` — the leaf's address the INDEX listing already handed the
+        caller — the read is store-only: no chain-root read, no tree walk. The index IS the path→kuri
+        lookup (O(1) from its projection); re-deriving the same kuri by walking from the live root put the
+        chain websocket on every record open, and a half-open socket then wedged the whole browser
+        (2026-09-10). The walk stays as the fallback for a caller that holds a bare path."""
+        kl, _ = self.books.worktree(archive, book)
+        raw = _call(self._bytes_at_kuri, kl, kuri) if kuri else _call(self._leaf_bytes, kl, path)
+        try:
+            return json.loads(raw)
+        except ValueError as e:
+            raise JoinError(f"{path} is not a JSON record ({e}) — use the media route") from e
+
+    @staticmethod
+    def _leaf_bytes(kl, path: str) -> bytes:
+        """The bytes behind a tree path, whether the leaf is SEALED or PUBLIC.
+
+        NOT EVERY LEAF IN A KEYED BOOK IS SEALED WITH ITS KEY. Delivered envelopes — a curated discovery
+        share, a custodian's reply in `/correspondence` — are PUBLIC leaves: cleartext JSON whose payload
+        is sealed to the OPERATOR's X25519 key, precisely so the custodian can write into a book whose
+        content key it does not hold. `read_shallow` unseals with the book key unconditionally, so on such
+        a leaf it raised "cannot unseal … on channel N: content sealed under a different channel or read
+        with the wrong per-book key" — a sentence that sent the reader to check a keyring that was right.
+        The mailbox learned this first (`MailboxService._raw`); the browse read now applies the same rule.
+
+        DISCRIMINATE BY PARSE, never by a leading byte: a sealed blob is `nonce || ciphertext` with a random
+        12-byte nonce, so ~0.8% of sealed leaves begin with `{`. A parse either yields JSON or it does not;
+        what does not parse is unsealed. And the CONTENT kuri is read in both branches — a source-bearing
+        leaf is a cleartext wrapper naming the sealed bytes elsewhere."""
+        from content import navigate
+        root = kl._origin_root()
+        if not root:
+            from content.tree import NotInTree
+            raise NotInTree("origin book is empty (nothing anchored yet)")
+        store = kl._proxy_store()
+        return BrowseService._bytes_at_kuri(kl, navigate.resolve(store, root, path))
+
+    @staticmethod
+    def _bytes_at_kuri(kl, leaf_kuri: str, raw: Optional[bytes] = None) -> bytes:
+        """The bytes behind a LEAF kuri (from the index listing or a resolved path), in ONE store read:
+        the leaf's bytes (or `raw`, when a batch already fetched them) decide whether it is a cleartext
+        source-bearing wrapper — then its content is read once — and the bytes in hand are parsed or
+        unsealed in place. The earlier shape read the same kuri three times (to find the content kuri,
+        to read it, and again inside `retrieve`); cache hits made it free, not tidy."""
+        from content.archiver import _context
+        from content.crypto import DecryptionError, unseal
+        store = kl._proxy_store()
+        raw = bytes(store.get(leaf_kuri)) if raw is None else bytes(raw)
+        content_kuri = kl._content_kuri(store, leaf_kuri, raw=raw)
+        if content_kuri != leaf_kuri:
+            raw = bytes(store.get(content_kuri))
+        try:
+            json.loads(raw)
+            return raw
+        except (ValueError, UnicodeDecodeError):
+            pass
+        try:
+            return unseal(raw, kl.key, context=_context(kl.origin.channel_id))
+        except DecryptionError as e:
+            raise DecryptionError(f"cannot unseal {content_kuri} on channel {kl.origin.channel_id}: the blob "
+                                  f"is present but the content key or the channel context does not match "
+                                  f"what sealed it") from e
+
+    def read_records(self, archive: str, book: str, kuris: list) -> dict:
+        """MANY records by their listing kuris in one batch — the folder's records for the tiles' thumbnails
+        and the link picker. `store.read_batch` collapses the misses into ONE gateway round trip (the
+        book-grant batch, `CachingProxyBackend.read_batch`); anything it did not serve is read singly.
+        Returns `{"records": {kuri: record}, "errors": {kuri: why}}` — one bad leaf never fails the folder.
+
+        THEN WARMS THE THUMBNAILS: every record's `thumbnail.ypath` names a blob in this book by address,
+        and the browser is about to ask for each one as an <img>. One more batch here, in the background,
+        puts them in the local cache so those requests are cache hits instead of one mint + one GET each
+        (the per-object signed fetch is the real cost of a cold folder: 1.5–2.5 s per object, measured)."""
+        import threading
+        from content.files import parse_ypath
+        kl, _ = self.books.worktree(archive, book)
+        store = kl._proxy_store()
+        wanted = [k for k in dict.fromkeys(kuris) if k and k.startswith("blake3://")]
+        fetched = _call(store.read_batch, wanted) if wanted else {}
+        records: dict = {}
+        errors: dict = {}
+        thumbs: list = []
+        for k in wanted:
+            try:
+                raw = self._bytes_at_kuri(kl, k, fetched.get(k))
+                rec = json.loads(raw)
+                if not isinstance(rec, dict):
+                    raise ValueError("not a JSON object")
+                records[k] = rec
+                yp = (rec.get("thumbnail") or {}).get("ypath")
+                if yp:
+                    try:
+                        b, tk = parse_ypath(yp)
+                        if b == book and not store.backend.cache.exists(tk) if hasattr(store.backend, "cache") else b == book:
+                            thumbs.append(tk)
+                    except (ValueError, TypeError):
+                        pass
+            except Exception as e:  # noqa: BLE001 — per-leaf: a sealed-elsewhere or non-record leaf is reported, not fatal
+                errors[k] = f"{type(e).__name__}: {e}"
+        if thumbs:
+            def warm():
+                try:
+                    store.read_batch(thumbs)     # write-through into the local cache; best effort
+                except Exception:  # noqa: BLE001 — a warm-up must never surface
+                    pass
+            threading.Thread(target=warm, name="rr-thumb-warm", daemon=True).start()
+        return {"records": records, "errors": errors, "thumbnails_warming": len(thumbs)}
+
+    def read_yobj(self, archive: str, book: str, kuri: str) -> dict:
+        """The RAW stored object behind a listing entry, by content address — a folder's list
+        yObj, a record, or a leaf's wrapper. The listing names all three the same way (a kuri),
+        so `read_kuri` (a shallow read of ANY stored object, unsealed with the book key) serves
+        all three and the caller never has to know which it asked for.
+
+        A payload that is not JSON is an ANSWER, not a failure: the store holds bytes as
+        readily as records, and refusing them would hide the very object the operator asked to
+        see. `is_json` false + `record` None lets the panel say "binary content" instead."""
+        kl, _ = self.books.worktree(archive, book)
+        data = _call(self._stored_bytes, kl, kuri)
+        try:
+            record, is_json = json.loads(data), True
+        except ValueError:
+            record, is_json = None, False
+        return {"kuri": kuri, "size": len(data), "is_json": is_json, "record": record}
+
+    @staticmethod
+    def _stored_bytes(kl, kuri: str) -> bytes:
+        """The bytes stored at `kuri`, sealed or not. `read_kuri` unseals unconditionally, which
+        is right for a leaf and WRONG for a folder: a folder's list yObj is cleartext canonical
+        JSON by construction (`content.cascade.cascade` — the folder yObjs are what make the tree
+        walkable, so they are never sealed), and unsealing one fails with a DecryptionError
+        naming the channel context. Hence the cleartext read is the FALLBACK, not the first move:
+        sealed is the norm, and reading raw first would decide by inspection what an unseal
+        decides by proof. An absent blob raises before either branch — a missing object is a
+        replication fact, not a key one, and must not be reported as cleartext."""
+        from content.crypto import DecryptionError
+        try:
+            return kl.read_kuri(kuri)
+        except DecryptionError:
+            return bytes(kl._proxy_store().get(kuri))
+
+    def collect_keys(self, archive: str) -> dict:
+        """Collect every content key the custodian has SEALED TO THIS OPERATOR and not yet held.
+
+        A granted seat is half a grant: the chain lets the operator FETCH the sealed bytes, and the content
+        key — sealed to their X25519 key and filed into their PRINCIPAL BOOK under `/keyring/…` by the
+        custodian's fulfilment — lets them READ. Until that grants leaf is unwrapped into this room's
+        keyring the row keeps saying `no key`, and the CLI's `ops/collect-keys.py` was the only thing that
+        unwrapped it. This is the room's own hand for it: walk `/keyring` in the principal book (grants
+        leaves are PUBLIC leaves — cleartext envelopes, their payload the sealed key — so `_leaf_bytes`
+        reads them), unwrap what is addressed to us, MERGE into the workspace keyring (never replace: a
+        keyring that loses a key is a book lost forever), and record the book's coordinates if unknown.
+
+        Keys already held are skipped; a leaf that will not unwrap (sealed to another key, another
+        principal's leaf) is reported by book, never raised — one bad leaf must not stop the others."""
+        from content.keygrants import keyring_book_of, merge_grants, unwrap_content_key
+        from content.keyring import KeyRing, atomic_write_text
+
+        pb = self.books.principal_book(archive)
+        if not pb:
+            raise JoinError(f"{archive}: no principal book known — nothing to collect from")
+        keys = self.books.join.keys(archive) or {}
+        if not keys.get("enc_private_hex") or not keys.get("enc_public_hex"):
+            raise JoinError(f"{archive}: no X25519 keypair in the join workspace — a grant is sealed to the "
+                            f"key the join minted")
+        enc_priv, enc_pub = bytes.fromhex(keys["enc_private_hex"]), bytes.fromhex(keys["enc_public_hex"])
+        held = self.books._held(archive)
+
+        # every `.yobj` under /keyring, flat or role-grouped (`/keyring/<role>/<aa>/<bb>/<project>/<book>.yobj`)
+        leaves: list = []
+        stack = ["/keyring"]
+        while stack:
+            folder = stack.pop()
+            try:
+                listing = self.list_folder(archive, pb["book"], folder, None)
+            except JoinError:
+                if folder == "/keyring":
+                    return {"collected": [], "skipped": sorted(held), "errors": {},
+                            "note": "no /keyring folder in the principal book yet — nothing delivered"}
+                continue
+            for e in listing.get("entries") or []:
+                path = e.get("path")
+                if not path or path == folder:
+                    continue
+                if e.get("is_folder"):
+                    stack.append(path)
+                elif path.endswith(".yobj"):
+                    leaves.append(path)
+
+        by_book: dict = {}
+        errors: dict = {}
+        kl, _ = self.books.worktree(archive, pb["book"])
+        for path in leaves:
+            try:
+                book = keyring_book_of(path)
+            except Exception:  # noqa: BLE001 — a leaf whose name is not a book uuid is not a grant
+                continue
+            if book in held:
+                continue
+            try:
+                by_book.setdefault(book, []).append(json.loads(self._leaf_bytes(kl, path)))
+            except Exception as exc:  # noqa: BLE001
+                errors[book] = f"could not read {path}: {type(exc).__name__}: {exc}"
+
+        ws = self.books.join.workspace(archive)
+        got: dict = {}
+        coords_path = os.path.join(ws, "books.json")
+        coords = self.books.join._read(archive, "books.json") or {}
+        collected: list = []
+        for book, recs in by_book.items():
+            grants = merge_grants(recs, book)
+            if grants is None:
+                errors[book] = "the keyring leaves carry no grants for this book"
+                continue
+            try:
+                key = unwrap_content_key(grants, enc_priv, enc_pub)
+            except Exception as exc:  # noqa: BLE001 — sealed to somebody else, or a stale key
+                errors[book] = f"the grant did not unwrap with this identity's key ({type(exc).__name__})"
+                continue
+            got[book] = key
+            collected.append(book)
+            if book not in coords:
+                # the coordinates every read needs: the channel from the chain's own book→channel map
+                # (`coords()` refuses an unknown one), a label that says what this is until a share or the
+                # custodian names it better
+                coords[book] = {"channel": self.books.channel_of(archive, book),
+                                "label": f"granted book {book[:8]}…"}
+        # A key HELD with no coordinate: a seat brought into a fresh room (a container, a new machine, an
+        # identity adopted from the vault) arrives with its keyring and an empty working folder, so every book it
+        # can read has no channel and `coords()` refuses it, and the skip above never revisits a held key.
+        # Record it as unknown here; the backfill below asks the chain for the channel.
+        for book in held:
+            if book != pb["book"] and book not in coords:
+                coords[book] = {"channel": None, "label": f"granted book {book[:8]}…"}
+        # BACKFILL: a coordinate recorded before the chain could be asked stays unknown forever otherwise,
+        # and an unknown channel is a book the room can list but never open
+        filled: list = []
+        for book, info in coords.items():
+            if isinstance(info, dict) and info.get("channel") is None:
+                ch = self.books.channel_of(archive, book)
+                if ch is not None:
+                    info["channel"] = ch
+                    filled.append(book)
+        if collected:
+            # under the identity lock, as every keyring write (see `JoinService.register_keys`)
+            with self.books.join._identity_lock(archive):
+                ring_path = self.books.join.keyring_path(archive)
+                ring = KeyRing.load(ring_path) if os.path.exists(ring_path) else KeyRing({})
+                for book, key in got.items():
+                    ring.set(book, key)
+                ring.save(ring_path)
+        if collected or filled:
+            atomic_write_text(coords_path, json.dumps(coords, indent=2), mode=0o600)
+        if collected:
+            # WHAT ARRIVED, AND WHEN — so the books list can say "new" until this identity opens it. In
+            # the identity's own folder: a grant sealed to one identity is news to that identity only.
+            # LAST, and never fatal: the key and the coordinates are what make the book readable and
+            # listed, and a badge that fails to save must cost the badge, never the book.
+            try:
+                self.books.record_granted(archive, collected)
+            except (OSError, ValueError):
+                pass
+        return {"collected": collected, "skipped": sorted(held), "errors": errors, "channels_filled": filled}
+
+    def read_bytes(self, archive: str, book: str, path: str) -> Tuple[Union[bytes, "ChunkedMedia"], str]:
+        """The bytes at a tree path — and, for a RECORD that points at media by address, the media. Under
+        the preservation model the folder holds the yObj and the picture lives in the store by kuri, so a
+        page that asks for "the image at /pictures/kuri.png.yobj" (an archive card's cover, a legacy link)
+        gets the picture, typed by the record's own `source.mime_type`, not 2 KB of JSON. A record without
+        a store-addressed source (a plain metadata record) is returned as itself. Media stored as a chunked
+        blob comes back as a `ChunkedMedia` (see `read_kuri_bytes`)."""
+        kl, _ = self.books.worktree(archive, book)
+        try:
+            data = _call(self._leaf_bytes, kl, path)
+        except JoinError:
+            # not on the anchored tree yet — a record STAGED in this session (an archive card's cover placed
+            # before the store) still has its bytes: the pending add pins the record's kuri
+            from content.cascade import normalize_path
+            staged = next((a for a in kl.pending_log.actions
+                           if a.kind == "add" and a.path == normalize_path(path)), None)
+            if staged is None:
+                raise
+            data = _call(kl.read_kuri, staged.content_kuri)
+        if path.endswith(".yobj"):
+            try:
+                from content.files import parse_ypath
+                rec = json.loads(data)
+                ypath = (rec.get("source") or {}).get("ypath") if isinstance(rec, dict) else None
+                if isinstance(ypath, str) and "/files/blake3/" in ypath:
+                    book_of, kuri = parse_ypath(ypath)
+                    if book_of == book:
+                        media = _call(_media_by_kuri, kl, kuri)
+                        return media, ((rec.get("source") or {}).get("mime_type")
+                                       or mimetypes.guess_type(path[:-5])[0] or "application/octet-stream")
+            except (ValueError, KeyError, TypeError):
+                pass
+        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        return data, ctype
+
+    def read_kuri_bytes(self, archive: str, book: str, kuri: str,
+                        name_hint: str = "") -> Tuple[Union[bytes, ChunkedMedia], str]:
+        """The media a record points at, by content address (`KilaiLocal.read_kuri`): its
+        `source.ypath` is the store's sharded object name, not a tree path. The type is the
+        caller's problem (the record's `source.mime_type` rides in as the route's type_hint);
+        `name_hint` only feeds the mimetypes guess as a fallback. A chunked blob (a large upload)
+        comes back as a `ChunkedMedia` for the route to stream, never as one buffer."""
+        kl, _ = self.books.worktree(archive, book)
+        data = _call(_media_by_kuri, kl, kuri)
+        ctype = (mimetypes.guess_type(name_hint)[0] if name_hint else None) or "application/octet-stream"
+        return data, ctype
+
+
+UNSATISFIABLE = "unsatisfiable"
+
+
+def parse_range(header: Optional[str], size: int):
+    """One satisfiable bytes-range (start, end inclusive); None for a full response;
+    UNSATISFIABLE when the range names bytes the entity does not have (-> 416)."""
+    if not header or not header.lower().startswith("bytes="):
+        return None
+    if size <= 0:
+        return None                     # an empty entity: always the full (empty) response
+    spec = header[6:].split(",")[0].strip()
+    try:
+        start_s, _, end_s = spec.partition("-")
+        if start_s == "":               # suffix form: bytes=-N
+            n = int(end_s)
+            if n <= 0:
+                return None
+            return max(0, size - n), size - 1
+        start = int(start_s)
+        if start >= size:               # BEFORE the order check: `bytes=<size>-` defaults its end to size-1,
+            return UNSATISFIABLE        # which reads as end < start, so it was a full 200, not a 416
+        end = int(end_s) if end_s else size - 1
+        if start < 0 or end < start:
+            return None
+        return start, min(end, size - 1)
+    except ValueError:
+        return None

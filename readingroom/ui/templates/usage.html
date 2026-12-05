@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Usage{% endblock %}
+{% block content %}
+<h1>Usage</h1>
+<p class="sub mono">{{ archive }} · what the conversations saved in your principal book used ·
+  <a href="/">← home</a></p>
+<p class="note">Read from the records themselves: the tokens each window used, measured from the agent's own
+  transcript, and the cost fixed when the record was saved. Only this chain's records; nothing here is written
+  anywhere.</p>
+<div class="usage-bar">
+  <label class="mono">by <select id="u-by">
+    <option value="actant">actant</option><option value="agent">agent</option><option value="model">model</option>
+  </select></label>
+  <label class="mono">since <input id="u-since" type="date"></label>
+  <label class="mono">until <input id="u-until" type="date"></label>
+  <span id="u-note" class="mono note"></span>
+</div>
+<div id="u-tiles" class="stat-cards"></div>
+<h3>Cost by month</h3>
+<div id="u-chart" class="usage-chart" role="img" aria-label="Cost by month, US dollars"></div>
+<div id="u-tip" class="usage-tip mono" hidden></div>
+<h3 id="u-table-title">By actant</h3>
+<div class="usage-table-wrap"><table id="u-table"></table></div>
+<p id="u-meta" class="note mono"></p>
+<style>
+  .usage-bar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  .usage-chart { position: relative; height: 180px; display: flex; align-items: flex-end; gap: 2px;
+                 border-bottom: 1px solid var(--line-strong); padding-top: 18px; }
+  .usage-chart .col { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column;
+                      justify-content: flex-end; align-items: center; cursor: default; }
+  .usage-chart .bar { width: min(28px, 70%); background: var(--accent); border-radius: 4px 4px 0 0;
+                      min-height: 1px; }
+  .usage-chart .col:hover .bar, .usage-chart .col:focus .bar { background: var(--accent-hover); }
+  .usage-chart .lbl { font-size: 10px; color: var(--ink-muted); margin-top: 4px; white-space: nowrap; }
+  .usage-chart .top { font-size: 10px; color: var(--ink-muted); margin-bottom: 2px; }
+  .usage-axis { display: flex; gap: 2px; }
+  .usage-tip { position: fixed; pointer-events: none; background: var(--bg, #fff); color: var(--ink);
+               box-shadow: 0 0 0 1px var(--line-ink); padding: 6px 8px; font-size: 11px; z-index: 10; }
+  .usage-table-wrap { overflow-x: auto; }
+  #u-table td { white-space: nowrap; }
+  #u-table-title { margin-top: 22px; }
+  #u-table td.n, #u-table th.n { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.USAGE = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('usage.js') }}"></script>
+{% endblock %}

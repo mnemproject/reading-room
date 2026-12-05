@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block title %}{{ draft.name }} · Drafts{% endblock %}
+{% block content %}
+{% set closed = draft.state == 'closed' %}
+<p class="mono note"><a href="/drafts">← all drafts</a></p>
+<h1>{{ draft.name }} <span class="chip{% if not closed %} ok{% endif %}">{{ draft.state }}</span></h1>
+<ul class="dr-facts mono">
+  {% for o in draft.origins %}
+  {% set where %}from {{ o.kind }} · {{ o.path or o.uri or 'Apple Photos' }}{% if o.mount %} → /{{ o.mount }}{% endif %}{% endset %}
+  {% if o.removed %}<li><s>{{ where }}</s> <span class="note">(removed)</span></li>
+  {% else %}<li>{{ where }} <button type="button" class="dr-link dr-mut dr-unorigin" data-index="{{ loop.index0 }}"
+    aria-label="Remove the source {{ o.mount or o.kind }}">remove</button></li>{% endif %}
+  {% else %}
+  <li>from nothing: an empty folder structure</li>
+  {% endfor %}
+  <li>items {{ draft['items'] }} · folders {{ draft.folders }} · last pull {{ draft.last_pull or 'never' }}</li>
+</ul>
+{% if closed %}
+<div class="dr-banner" role="status">This draft is closed{% if draft.closed_at %} ({{ draft.closed_at }}){% endif %}: it is
+  read-only. You can look, tick and filter; reopen it to change it.
+  <button type="button" id="dr-reopen">Reopen</button></div>
+{% endif %}
+<p id="dr-job" class="mono dr-note" role="status" aria-live="polite"></p>
+
+<div class="dr-work">
+  <section class="dr-tree" aria-labelledby="dr-tree-h">
+    <h2 id="dr-tree-h" class="dr-vh">Tree</h2>
+    <nav id="dr-crumbs" class="dr-crumbs mono" aria-label="Folder path"></nav>
+    <div class="dr-bar">
+      <button type="button" id="dr-all" class="secondary">Select all on this level</button>
+      <button type="button" id="dr-none" class="secondary">None</button>
+      <button type="button" id="dr-filter">Filter to ticked</button>
+      <button type="button" id="dr-unfilter" class="secondary">Undo filter</button>
+      <button type="button" id="dr-save" class="primary dr-mut">Save as draft</button>
+    </div>
+    <p id="dr-status" class="mono note" role="status" aria-live="polite"></p>
+    <div class="dr-bar" aria-label="Reorganise">
+      <button type="button" id="dr-mkdir" class="dr-mut">New folder</button>
+      <button type="button" id="dr-move" class="dr-mut">Move into…</button>
+      <button type="button" id="dr-rename" class="dr-mut">Rename</button>
+      <button type="button" id="dr-drop" class="dr-mut copper">Drop</button>
+    </div>
+    <ul id="dr-rows" class="dr-rows" aria-label="Items in this folder"></ul>
+  </section>
+
+  <aside class="dr-side">
+    <section aria-labelledby="dr-coll-h">
+      <h2 id="dr-coll-h">Collections</h2>
+      <ul id="dr-colls" class="dr-list"></ul>
+      <form id="dr-coll-form" class="dr-form">
+        <label>Name <input name="name" required class="mono"></label>
+        <label>Label <input name="label"></label>
+        <label>Holds collections (optional) <select name="children" id="dr-coll-kids" multiple size="3"></select></label>
+        <div><button type="submit" class="dr-mut">Save ticked as collection</button></div>
+      </form>
+      <p id="dr-coll-note" class="mono dr-note" role="status"></p>
+    </section>
+
+    <section aria-labelledby="dr-conn-h">
+      <h2 id="dr-conn-h">Connections</h2>
+      <ul id="dr-conns" class="dr-list"></ul>
+      <form id="dr-conn-form" class="dr-form">
+        <label>Archive <select name="archive" id="dr-conn-arch"></select></label>
+        <label>Book <select name="book" id="dr-conn-book"></select></label>
+        <label>Sub-path <input name="sub" class="mono" value="/"></label>
+        <label>Label (optional) <input name="label"></label>
+        <p id="dr-conn-uri" class="mono note"></p>
+        <div><button type="submit" class="dr-mut">Add connection</button></div>
+      </form>
+      <p id="dr-conn-note" class="mono dr-note" role="status"></p>
+    </section>
+
+    <section aria-labelledby="dr-push-h">
+      <h2 id="dr-push-h">Push</h2>
+      <form id="dr-push-form" class="dr-form">
+        <label>To <select name="uri" id="dr-push-uri"></select></label>
+        <label>What <select name="what" id="dr-push-what"></select></label>
+        <div><button type="submit" class="dr-mut">Plan the push</button></div>
+      </form>
+      <div id="dr-sheet" class="dr-sheet" hidden></div>
+      <p id="dr-push-note" class="mono dr-note" role="status" aria-live="polite"></p>
+    </section>
+
+    <section aria-labelledby="dr-hist-h">
+      <h2 id="dr-hist-h">History</h2>
+      <ol id="dr-hist" class="dr-list dr-hist mono"></ol>
+    </section>
+  </aside>
+</div>
+<link rel="stylesheet" href="{{ static('drafts.css') }}">
+{% endblock %}
+{% block scripts %}
+<script>window.DRAFT = {id: {{ draft.id | tojson }}, closed: {{ (draft.state == 'closed') | tojson }}};</script>
+<script src="{{ static('draftkit.js') }}"></script>
+<script src="{{ static('draft.js') }}"></script>
+{% endblock %}

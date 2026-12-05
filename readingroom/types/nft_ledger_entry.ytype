@@ -1,0 +1,117 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "nft_ledger_entry",
+  "label": "NFT ledger entry",
+  "description": "One chain action on an NFT by this identity (create, mint, set_metadata, set_collection_metadata, transfer, burn), kept append-only in the nfts channel under /ledger/<yyyy>/<mm>/<dd>/. It names the call, the chain coordinates, the deposit, and the extrinsic that carried it once it landed.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "op",
+      "chain",
+      "signer",
+      "status",
+      "at"
+    ],
+    "properties": {
+      "op": {
+        "type": "string",
+        "enum": [
+          "create",
+          "mint",
+          "set_collection_metadata",
+          "set_metadata",
+          "transfer",
+          "burn"
+        ]
+      },
+      "chain": {
+        "type": "object",
+        "description": "The pallet_nfts coordinates on the minting chain.",
+        "required": [
+          "genesis",
+          "collection"
+        ],
+        "properties": {
+          "genesis": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{64}$"
+          },
+          "collection": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "item": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pallet": {
+            "type": "string",
+            "description": "Always Nfts (pallet_nfts)."
+          }
+        }
+      },
+      "signer": {
+        "type": "string",
+        "description": "SS58 address that signed."
+      },
+      "params": {
+        "type": "object",
+        "description": "The call's parameters as submitted (addresses, never keys)."
+      },
+      "deposit_plancks": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "metadata_onchain": {
+        "type": "string",
+        "description": "The bytes set on chain (the pointer JSON), when the op sets metadata."
+      },
+      "record": {
+        "type": "string",
+        "description": "metarium:// of the nft_collection / nft_item record this op is about."
+      },
+      "subject": {
+        "type": "string",
+        "description": "metarium:// of the yObj the NFT stands for."
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "planned",
+          "landed",
+          "failed"
+        ]
+      },
+      "extrinsic": {
+        "type": "object",
+        "properties": {
+          "hash": {
+            "type": "string"
+          },
+          "block_hash": {
+            "type": "string"
+          },
+          "block_number": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "at": {
+        "type": "string",
+        "description": "RFC 3339, when the op was recorded."
+      }
+    }
+  }
+}

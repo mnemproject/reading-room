@@ -1,0 +1,214 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$role": "type-definition",
+  "$version": "1.0.0",
+  "name": "deck",
+  "label": "Deck",
+  "description": "A presentation kept in a book: a folder holding the deck (a self-contained HTML entry, by default index.html, and any assets beside it) and this record, filed as <folder>/deck.yobj. The record says what the deck is and holds everything a reader may want without running it: the title and summary, when and where it was given, each slide's title, the speaker's notes and a typed graph[] per slide to the research it stands on (videos, bookmarks, documents, other records, by metarium:// URI or <name>.local permalink), beside the deck's own graph[] (inherited from base). A graph page can draw the whole talk from this record alone. The Reading Room plays the deck on this machine only, sandboxed on a host of its own that loads nothing from outside its folder, and shows the notes in a presenter window.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "name",
+      "label",
+      "entry"
+    ],
+    "properties": {
+      "name": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9._-]*$",
+        "description": "the folder's name: a slug"
+      },
+      "label": {
+        "type": "string",
+        "description": "the deck's title as a person reads it"
+      },
+      "summary": {
+        "type": "string",
+        "description": "one or two sentences: what the talk says"
+      },
+      "author": {
+        "type": "string",
+        "pattern": "^(metarium://\\S+|https?://[a-z][a-z0-9-]*\\.local(:\\d+)?/\\S*)$",
+        "description": "the author's profile record, by metarium:// URI or .local permalink"
+      },
+      "given_at": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "place": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          }
+        }
+      },
+      "entry": {
+        "type": "string",
+        "pattern": "^([A-Za-z0-9_][A-Za-z0-9._-]*/)*[A-Za-z0-9_][A-Za-z0-9._-]*\\.html?$",
+        "description": "the deck's HTML, relative to the folder"
+      },
+      "cover": {
+        "type": "string",
+        "pattern": "^([A-Za-z0-9_][A-Za-z0-9._-]*/)*[A-Za-z0-9_][A-Za-z0-9._-]*$",
+        "description": "an image of the title slide, relative to the folder"
+      },
+      "aspect": {
+        "type": "string",
+        "enum": [
+          "16:9",
+          "4:3",
+          "16:10",
+          "1:1",
+          "9:16"
+        ]
+      },
+      "language": {
+        "type": "string",
+        "pattern": "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+        "description": "BCP-47 tag of the talk's language"
+      },
+      "protocol": {
+        "type": "integer",
+        "enum": [
+          1
+        ],
+        "description": "the room's deck protocol the deck speaks (postMessage: at/of, go, step, open, key); absent when it speaks none"
+      },
+      "slides": {
+        "type": "array",
+        "description": "in order: slide n is slides[n-1]",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "notes": {
+              "type": "string",
+              "description": "the speaker's notes; paragraphs separated by a blank line"
+            },
+            "graph": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "predicate",
+                  "yobj"
+                ],
+                "description": "one typed edge (the base type's graph item, with the object named by metarium:// URI or .local permalink)",
+                "properties": {
+                  "predicate": {
+                    "type": "string",
+                    "enum": [
+                      "owl:sameAs",
+                      "owl:equivalentTo",
+                      "owl:differentFrom",
+                      "rdfs:subClassOf",
+                      "rdfs:seeAlso",
+                      "rdfs:isDefinedBy",
+                      "skos:exactMatch",
+                      "skos:closeMatch",
+                      "skos:broadMatch",
+                      "skos:narrowMatch",
+                      "skos:relatedMatch",
+                      "cause:directCause",
+                      "cause:indirectCause",
+                      "cause:prerequisite",
+                      "cause:trigger",
+                      "cause:enables",
+                      "cause:prevents",
+                      "intent:aimsTo",
+                      "intent:intendedFor",
+                      "intent:achieves",
+                      "intent:facilitates",
+                      "intent:motivates",
+                      "axiom:necessaryFor",
+                      "axiom:sufficientFor",
+                      "axiom:mutuallyExclusive",
+                      "axiom:derivedFrom",
+                      "axiom:contradicts",
+                      "axiom:implies",
+                      "spatial:contains",
+                      "spatial:within",
+                      "spatial:connects",
+                      "spatial:near",
+                      "temporal:before",
+                      "temporal:after",
+                      "temporal:during",
+                      "temporal:versionOf",
+                      "temporal:hasVersion",
+                      "part:hasPart",
+                      "part:isPartOf",
+                      "part:hasComponent",
+                      "rel:references",
+                      "rel:dependsOn",
+                      "rel:influences",
+                      "rel:creates",
+                      "rel:modifies",
+                      "rel:addressedTo",
+                      "rel:has",
+                      "rel:issuedBy",
+                      "rel:linksTo",
+                      "rel:party",
+                      "custody:sealedOn",
+                      "custody:runsOn",
+                      "custody:storedOn",
+                      "identity:controls",
+                      "identity:signsWith",
+                      "identity:serves",
+                      "identity:supersedes",
+                      "identity:replicates"
+                    ]
+                  },
+                  "ytype": {
+                    "type": "string",
+                    "description": "the object's type, e.g. /ytypes/video/"
+                  },
+                  "ytype_label": {
+                    "type": "string"
+                  },
+                  "yobj": {
+                    "type": "string",
+                    "pattern": "^(metarium://\\S+|https?://[a-z][a-z0-9-]*\\.local(:\\d+)?/\\S*|/\\S*)$",
+                    "description": "the object: a metarium:// URI, a .local permalink, or a lookup path in this book"
+                  },
+                  "yobj_label": {
+                    "type": "string",
+                    "description": "how a person names it on the slide"
+                  },
+                  "note": {
+                    "type": "string",
+                    "description": "why this slide stands on it, in a sentence"
+                  }
+                }
+              },
+              "description": "what this slide stands on"
+            },
+            "media": {
+              "type": "string",
+              "pattern": "^([A-Za-z0-9_][A-Za-z0-9._-]*/)*[A-Za-z0-9_][A-Za-z0-9._-]*$",
+              "description": "an image of the slide, relative to the folder (for a board or a contact sheet)"
+            }
+          }
+        }
+      }
+    }
+  }
+}

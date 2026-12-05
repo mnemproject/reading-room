@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Namespaces{% endblock %}
+{% block content %}
+<nav id="ns-crumbs" class="mono ns-crumbs" aria-label="Namespace path"></nav>
+<h1 id="ns-title">Namespaces</h1>
+<p id="ns-sub" class="sub mono"></p>
+<p id="ns-source" class="note" hidden>Shown from your projects: each project you are on appears as a namespace. The
+  namespace tree replaces this when the archive serves one.</p>
+
+<section id="ns-desk" class="ns-desk" hidden>
+  <h3>Your desk</h3>
+  <div id="ns-desk-list" class="ns-chips"></div>
+</section>
+
+<section id="ns-overview" hidden>
+  <div class="ns-bar">
+    <input id="ns-filter" type="search" placeholder="Filter namespaces by name" aria-label="Filter namespaces">
+    <span id="ns-count" class="mono note"></span>
+  </div>
+  <table class="ns-table">
+    <thead><tr><th>namespace</th><th>your role</th><th class="n">repos</th><th class="n">volumes</th>
+      <th class="n">namespaces</th><th></th></tr></thead>
+    <tbody id="ns-rows"></tbody>
+  </table>
+</section>
+
+<section id="ns-focus" hidden>
+  <div class="ns-tabs" role="tablist">
+    <button role="tab" data-tab="repos" aria-selected="true">Repos</button>
+    <button role="tab" data-tab="volumes" aria-selected="false">Volumes</button>
+    <button role="tab" data-tab="namespaces" aria-selected="false">Namespaces</button>
+  </div>
+  <div id="ns-panel"></div>
+</section>
+
+<p id="ns-error" class="danger" hidden></p>
+
+<style>
+  .ns-crumbs { margin: 4px 0 2px; font-size: 12px; }
+  .ns-crumbs a { color: var(--ink-muted); }
+  .ns-crumbs .sep { color: var(--ink-muted); margin: 0 4px; }
+  .ns-bar { display: flex; gap: 12px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+  .ns-bar input { min-width: 240px; }
+  .ns-table { width: 100%; border-collapse: collapse; }
+  .ns-table th, .ns-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  .ns-table .n { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+  .ns-table .origin { color: var(--ink-muted); font-size: 11px; margin-left: 4px; }
+  .ns-desk { margin: 10px 0 18px; }
+  .ns-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ns-chips a { font-family: var(--font-mono); font-size: 12px; padding: 3px 8px; border-radius: 999px;
+                box-shadow: 0 0 0 1px var(--line-strong); text-decoration: none; }
+  .ns-pin { background: none; border: 0; cursor: pointer; color: var(--ink-muted); font-size: 14px; }
+  .ns-pin[aria-pressed="true"] { color: var(--accent); }
+  .ns-tabs { display: flex; gap: 4px; margin: 14px 0 10px; border-bottom: 1px solid var(--line); }
+  .ns-tabs button { background: none; border: 0; padding: 6px 12px; cursor: pointer; color: var(--ink-muted);
+                    border-bottom: 2px solid transparent; }
+  .ns-tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+  @media (max-width: 640px) { .ns-table th:nth-child(5), .ns-table td:nth-child(5) { display: none; } }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.NS = {archive: {{ archive | tojson }}, path: {{ path | tojson }}};</script>
+<script src="{{ static('namespaces.js') }}"></script>
+{% endblock %}

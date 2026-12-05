@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Review{% endblock %}
+{% block content %}
+<h1>Review &amp; approve</h1>
+<p class="sub mono">{{ archive }} / {{ book }} · <a href="/browse/{{ archive }}/{{ book }}">← browse</a> · <a href="/graph/{{ archive }}/{{ book }}">relationships</a> · <a href="/map/{{ archive }}/{{ book }}">map</a></p>
+
+{% if card %}{% include "_target_card.html" %}{% endif %}
+
+<label class="mono">commit message <span class="faint">· required — saved with the commit, shown to every reader</span>
+  <input id="msg" style="width:100%" placeholder="what this batch is" required autocomplete="off">
+</label>
+
+<div style="margin:12px 0">
+  <label class="mono"><input type="checkbox" id="advanced"> advanced view</label>
+</div>
+
+<table>
+  <thead><tr><th>change</th><th>path</th><th>size</th><th></th></tr></thead>
+  <tbody id="pending"></tbody>
+</table>
+<p class="mono" id="batch"></p>
+
+<p class="mono" id="signer"></p>
+<button id="approve">Approve &amp; push — signed by YOUR key</button>
+
+<div id="receipt" hidden>
+  <h2>Pushed ✓</h2>
+  <p class="mono" id="receipt-line"></p>
+  <table>
+    <thead><tr><th>change</th><th>path</th><th>kuri</th></tr></thead>
+    <tbody id="receipt-docs"></tbody>
+  </table>
+</div>
+<p id="stage-error" class="mono" style="color:var(--danger)" hidden></p>
+{% endblock %}
+{% block scripts %}
+<script>window.REVIEW = {archive: {{ archive | tojson }}, book: {{ book | tojson }}};</script>
+<script src="{{ static('links.js') }}"></script>
+<script src="{{ static('markdown.js') }}"></script>
+<script src="{{ static('review.js') }}"></script>
+{% endblock %}

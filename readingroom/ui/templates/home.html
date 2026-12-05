@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+{% block title %}Home{% endblock %}
+{% block content %}
+<h1>Reading Room</h1>
+<p class="sub">Your archives, the projects you are on, and the asks you've filed.
+<a href="/join">Join an archive →</a> · <a href="/drafts">Drafts →</a> · <a href="/services">Services →</a> · <a href="/studio">Studio →</a> · <a href="/headset">Headset →</a></p>
+
+<div id="archives"></div>
+<!-- ON THIS MACHINE: archives the operator vault holds and this room does not yet — the person's own archive
+     that `arann begin` made is one (its seat and local join are in the vault). Adding one is "Add from vault". -->
+<section id="vault-archives" hidden>
+  <h2>On this machine</h2>
+  <p class="sub">Archives your vault already holds. Adding one brings its identity into the room; nothing is copied.</p>
+  <div id="vault-archive-list"></div>
+</section>
+
+<section id="archive-detail" hidden>
+  <h2 id="arch-title" class="mono"></h2>
+  <!-- WHO IS SITTING HERE: the address this workspace minted, whether the chain can reach it (the
+       PrincipalChannelOf binding every inbound lane resolves first), and when the custodian last said
+       what it may do. Read from the join state and the vault whoami; never assembled from a stray keyfile. -->
+  <p class="mono note" id="you"></p>
+  <p class="mono"><a id="feed-link" class="hash" href="#">feed →</a> · <a id="mail-link" class="hash" href="#">mailbox →</a> · <a id="ns-link" class="hash" href="#">namespaces →</a> · <a id="usage-link" class="hash" href="#">usage →</a> <span id="mail-badge" class="chip pending" hidden></span></p>
+
+  <h3>Projects</h3>
+  <p class="note" id="holdings-note"></p>
+  <!-- PROJECTS FIRST. Each project the whoami names (and each one a curated share put in front of you)
+       is a group: your roles on it, the books under it with their access, and the ask each row can file —
+       read or write on THAT book, join THAT project — so no uuid is ever typed by hand. -->
+  <div id="holdings"></div>
+  <!-- offered coordinates ride inside the project groups; this block is kept for the rare share that
+       names no project at all -->
+  <div id="offered" hidden>
+    <h3>Shared with you</h3>
+    <p class="note">Coordinates your custodian shared that name no project. The ask that acts on each one
+      is in your <a id="offered-mail" class="hash" href="#">inbox</a>.</p>
+    <div id="offered-body"></div>
+  </div>
+
+  <h3>Request access</h3>
+  <p class="note">Project-level asks. Access to a particular book is asked for on its row above.</p>
+  <form id="request-form">
+    <!-- the identity this page acts as, read when the archive was chosen: the room refuses the ask when it now
+         acts as another (a switch in another tab), rather than filing it in the wrong name -->
+    <input type="hidden" name="identity" id="req-identity" value="">
+    <select name="kind">
+      <option value="discover">discover — what can I join?</option>
+      <option value="join_project">join_project — join an existing project</option>
+      <option value="new_project">new_project — start a new project</option>
+      <option value="create_book">create_book — a new book in a project</option>
+    </select>
+    <!-- create_book: a book belongs to a project (physical.requests._validate_create_book_params), so the
+         project is required; the NAME is the ask's subject. "Connect it to the drive" sets params.drive and is
+         offered only when a drive URL is set for this archive and the archivist knows connect_drive. -->
+    <input name="cb_label" id="req-cb-label" placeholder="the book's name (the ask's subject)" hidden>
+    <input name="cb_project" id="req-cb-project" placeholder="project id or uuid it belongs to" hidden>
+    <input name="cb_purpose" id="req-cb-purpose" placeholder="purpose — e.g. data (optional)" hidden>
+    <label class="note" id="req-cb-drive-row" hidden><input type="checkbox" name="cb_drive" id="req-cb-drive" disabled>
+      Connect it to mnemdrive</label>
+    <p class="note" id="req-cb-drive-note" hidden>mnemdrive's seat will write this book and hold its key, so the
+      people you give links to can reach the folders you share.</p>
+    <!-- join_project: name the project by id or by the uuid a share gave you; the role is the closed
+         vocabulary the custodian confirms or overrides. Naming nothing asks for your personal default
+         project. -->
+    <input name="jp_project" id="req-jp-project" placeholder="project id or uuid (blank = my personal default project)" hidden>
+    <select name="jp_role" id="req-jp-role" title="the role you ask for on the project" hidden>
+      <option value="">role — let the custodian decide</option>
+    </select>
+    <!-- new_project: the custodian creates the record + a code book + a data book and seats you. Every
+         param is optional by contract (physical.requests._validate_new_project_params); the NAME is the
+         ask's subject (target) and travels as params.display, the way the operator skill files it. The
+         role and codebook choices are the validators' own closed sets, served by /api/requests/vocabulary
+         — a role typed from memory is refused with a list the form could have shown. -->
+    <input name="np_display" id="req-np-display" placeholder="project name (the ask's subject)" hidden>
+    <input name="np_project_id" id="req-np-id" placeholder="project id (optional — the custodian derives one)" hidden>
+    <select name="np_role" id="req-np-role" title="the role you ask for on the new project" hidden>
+      <option value="">role — let the custodian decide</option>
+    </select>
+    <select name="np_source" id="req-np-source" title="how the project's code book starts" hidden>
+      <option value="">code book — custodian default</option>
+    </select>
+    <input name="np_template_id" id="req-np-template" placeholder="template id — e.g. starter" hidden>
+    <span class="note" id="req-np-template-note" hidden>a template id is a name your custodian
+      registered, not a book — to start from a book you can see, choose “fork an existing book”</span>
+    <input name="np_source_book" id="req-np-fork-book" placeholder="book uuid to fork" hidden>
+    <input name="np_source_channel" id="req-np-fork-ch" placeholder="its channel (optional)" inputmode="numeric" hidden>
+    <select name="scope" id="req-scope" title="what the discover ask is about">
+      <option value="projects">scope: projects — which projects can I join?</option>
+      <option value="books">scope: books — which books live under one project?</option>
+      <option value="domains">scope: domains — which apexes are on offer?</option>
+    </select>
+    <input name="project_uuid" id="req-project" placeholder="project uuid (the project whose books you ask about)" hidden>
+    <input name="target" id="req-target" placeholder="target" hidden>
+    <input name="params" id="req-params" placeholder="params JSON" hidden>
+    <!-- THE OPERATOR'S OWN WORDS, and the only part of an ask written for a person to read: `label` and
+         `description` are what the custodian sees beside the kind and target.
+         Neither joins the request's uuid seed (that is kind/target/requester/amount/params/in_reply_to/
+         created_at), so they change what the ask SAYS and never what it IS — no bearing on the twin
+         check or the shard path. Both optional; a request leaf is immutable, so words left out of a
+         filing are left out permanently. -->
+    <input name="label" id="req-label" placeholder="label — a short name for this ask (optional)">
+    <textarea name="description" id="req-description" rows="2"
+              placeholder="description — why you are asking, in your own words (optional)"></textarea>
+    <input name="in_reply_to" placeholder="in reply to (request uuid, for a follow-up)">
+    <button>File request</button>
+    <!-- filing pushes to the request book and anchors on chain: the outcome is said HERE, in the page.
+         An alert() alone is how a refusal went unseen and an operator concluded nothing had happened. -->
+    <span id="request-note" class="note mono" role="status"></span>
+  </form>
+
+  <h3>Write to your custodian</h3>
+  <!-- correspondence is its own thing: a `message` asks a person a question and is answered in your
+       mailbox; it is not an access ask and does not belong in the form that files them -->
+  <form id="message-form">
+    <textarea name="body" id="msg-body" rows="3" placeholder="your message" required></textarea>
+    <input name="subject" id="msg-subject" placeholder="subject" required>
+    <input name="in_reply_to" placeholder="in reply to (request uuid, for a follow-up)">
+    <input name="kind" value="message" hidden>
+    <input name="target" id="msg-target" hidden>
+    <input name="params" id="msg-params" hidden>
+    <button>Send</button>
+    <span id="message-note" class="note mono" role="status"></span>
+  </form>
+
+  <details>
+    <summary class="mono">request book settings</summary>
+    <form id="request-book-form">
+      <input name="book" placeholder="request book uuid" required>
+      <input name="channel" placeholder="channel" required>
+      <button class="secondary">Set</button>
+      <span id="request-book-note" class="note mono" role="status"></span>
+    </form>
+    <!-- each check is a shallow clone of the request book, so it only runs while an ask is still open -->
+    <form id="request-poll-form">
+      <label class="mono" for="request-poll-seconds">check pending requests every</label>
+      <input name="seconds" id="request-poll-seconds" type="number" min="0" max="3600" step="1"
+             inputmode="numeric" required>
+      <span class="mono">seconds (0 = off)</span>
+      <button class="secondary">Save</button>
+      <span id="request-poll-note" class="note mono" role="status"></span>
+    </form>
+  </details>
+  <details id="door-details">
+    <summary class="mono">chain door — how this room reaches the chain</summary>
+    <form id="chain-door-form" class="door">
+      <label class="door-opt">
+        <input type="radio" name="chain_door" value="rpc">
+        <span><strong>Public RPC</strong> — dial the deployment's node directly; no relay token needed.
+          <span id="door-rpc" class="mono faint"></span></span>
+      </label>
+      <label class="door-opt">
+        <input type="radio" name="chain_door" value="relay">
+        <span><strong>Relay</strong> — the anchor relay, using this archive's own bearer token.
+          <span id="door-relay" class="mono faint"></span></span>
+      </label>
+      <span id="door-note" class="note mono" role="status"></span>
+    </form>
+  </details>
+
+  <h3>My requests</h3>
+  <p class="note mono" id="requests-poll" role="status"></p>
+  <table>
+    <thead><tr><th>filed</th><th>kind</th><th>target</th><th>status</th></tr></thead>
+    <tbody id="requests"></tbody>
+  </table>
+</section>
+
+<!-- raised by the status check when an ask that was open comes back settled -->
+<dialog id="request-done-dialog" class="dialog">
+  <form method="dialog">
+    <div class="dialog-title">request updated</div>
+    <h2 id="request-done-title"></h2>
+    <ul id="request-done-list" class="mono"></ul>
+    <p class="note">Updating reads your mailbox and holdings again, so whatever the answer granted shows up here.</p>
+    <div class="dialog-actions">
+      <button type="submit" value="close">Close</button>
+      <button type="submit" value="update" class="primary">Update page</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('links.js') }}"></script>
+<script src="{{ static('home.js') }}"></script>
+{% endblock %}

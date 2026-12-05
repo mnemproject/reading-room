@@ -1,0 +1,53 @@
+/* The drafts pages (/drafts, /drafts/<id>). Every colour is a tokens.css variable. */
+.dr-form { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; margin: 10px 0; }
+.dr-form label { display: flex; flex-direction: column; gap: 4px; color: var(--ink-muted); font-size: 13px;
+  min-width: 0; max-width: 100%; }
+.dr-form input, .dr-form select { max-width: 100%; box-sizing: border-box; }
+.dr-form input.mono { min-width: min(360px, 100%); }
+.dr-note { white-space: pre-wrap; margin: 6px 0; }
+.dr-facts { list-style: none; padding: 0; margin: 6px 0; font-size: 12px; color: var(--ink-muted); }
+.dr-facts li, .dr-list li, .dr-uri, .dr-name { overflow-wrap: anywhere; }
+.dr-card { box-shadow: var(--edge); background: var(--bg-surface); padding: 10px 14px; margin: 10px 0; }
+.dr-card-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.dr-card h3 { margin: 0; font-size: 14px; }
+.dr-closed { opacity: .6; background: var(--bg-sunken); }
+.dr-sep { margin-top: 22px; color: var(--ink-muted); }
+.dr-actions, .dr-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.dr-banner { background: var(--pending-wash); box-shadow: 0 0 0 1px var(--pending); color: var(--pending-strong);
+  padding: 10px 14px; margin: 10px 0; }
+.dr-work { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 320px); gap: 24px; align-items: start; }
+@media (max-width: 900px) { .dr-work { grid-template-columns: minmax(0, 1fr); } }
+.dr-side section { margin-bottom: 22px; }
+.dr-vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.dr-crumbs { font-size: 12px; margin: 6px 0; overflow-wrap: anywhere; }
+.dr-link { background: none; box-shadow: none; padding: 0; color: var(--accent); cursor: pointer; text-align: left;
+  font: inherit; }
+.dr-link:hover { background: none; text-decoration: underline; color: var(--accent-hover); }
+.dr-rows { list-style: none; padding: 0; margin: 8px 0; }
+.dr-row { display: grid; grid-template-columns: auto 44px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+  padding: 5px 4px; border-bottom: 1px solid var(--line); }
+.dr-row.dr-on { background: var(--accent-wash); }
+.dr-row:hover { background: var(--bg-hover); }
+.dr-detail { font-size: 11.5px; color: var(--ink-muted); text-align: right; }
+.dr-thumb { position: relative; width: 44px; height: 44px; display: flex; align-items: center; justify-content: center;
+  background: var(--bg-well); overflow: hidden; }
+.dr-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.dr-icon { font-family: var(--font-mono); font-size: 9.5px; color: var(--ink-muted); letter-spacing: .04em; }
+.dr-k-dir { color: var(--accent); }
+.dr-k-video, .dr-k-screenshot { color: var(--pending); }
+.dr-badge { position: absolute; right: 0; bottom: 0; font-family: var(--font-mono); font-size: 8.5px; padding: 0 3px;
+  background: var(--bg-desktop); color: var(--ink-inverse); }
+.dr-list { list-style: none; padding: 0; margin: 6px 0; font-size: 12.5px; }
+.dr-list li { padding: 4px 0; border-bottom: 1px solid var(--line); }
+.dr-hist { max-height: 360px; overflow-y: auto; font-size: 11.5px; }
+.dr-sheet { box-shadow: var(--edge-strong); background: var(--bg-surface); padding: 10px 12px; margin: 10px 0; }
+.dr-sheet h3 { margin: 0 0 6px; }
+.dr-sheet h4 { margin: 10px 0 4px; font-size: 12.5px; overflow-wrap: anywhere; }
+.dr-sheet .dr-list { max-height: 260px; overflow-y: auto; }
+.dr-pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; background: var(--bg-sunken); padding: 8px;
+  max-height: 220px; overflow-y: auto; margin: 4px 0; }
+@media (max-width: 480px) {
+  .dr-row { grid-template-columns: auto 36px minmax(0, 1fr); }
+  .dr-thumb { width: 36px; height: 36px; }
+  .dr-detail { grid-column: 3; text-align: left; }
+}

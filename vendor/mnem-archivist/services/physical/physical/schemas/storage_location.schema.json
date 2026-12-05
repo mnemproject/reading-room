@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "storage_location",
+  "description": "Abstract storage location: where content lives, linked to a place via within.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["location_id", "kind", "status"],
+  "properties": {
+    "location_id": { "type": "string" },
+    "kind": { "enum": ["cloud_object_store", "harddisk", "vault", "tape", "other"] },
+    "status": { "enum": ["online", "offline", "archived", "lost", "decommissioned"] },
+    "within": { "type": "string", "description": "spatial:within place ref (the locator terminates here)" },
+    "stores": { "type": "array", "items": { "type": "string" }, "description": "content refs stored here (stored_on edge)" }
+  }
+}

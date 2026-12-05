@@ -1,0 +1,9 @@
+{
+  "package": "three",
+  "revision": "r150",
+  "file": "three.module.js",
+  "sha256": "02c8e18af8a24a7e55aa0d1899e68ab5923a9c5dc49964793c4bc06a0b051388",
+  "licence": "MIT (LICENSE beside it; the file's own header: Copyright 2010-2023 Three.js Authors, SPDX MIT)",
+  "copied_from": "the build vendored in oar-local (oar/ui/static/three.module.js), not downloaded",
+  "why": "Studio's WebGL / WebXR view (studio-xr.js); CSS 3D cannot enter an immersive-vr session"
+}

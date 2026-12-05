@@ -1,0 +1,244 @@
+{
+  "$schema": "https://mnemproject.net/taxonomy/1.0.0/schema.json",
+  "$version": "1.1.0",
+  "name": "inventoryBook",
+  "label": "Inventory Book",
+  "description": "The operator's infrastructure custody graph AND the custodian's operational record. `folders` is the seven-folder infra custody graph (unchanged since 1.0.0); `record_folders` declares the governance, app, domain, deployment and stream folders the code also writes. An object's FUNCTION (its ytype) decides the single folder it is catalogued in; each folder declares its shard strategy.",
+  "sharding": {
+    "levels": 2,
+    "width": 2,
+    "description": "Default: a leaf lives at /<folder>/<aa>/<bb>/<stem>.yobj \u2014 two levels of two hex chars off the front of the shard stem (the mnem fan-out convention; keeps every directory bounded). Folders declare which strategy they use via `shard`.",
+    "strategies": {
+      "id": "shard on the record's own uuid: /<folder>/<aa>/<bb>/<uuid>.yobj",
+      "blake3": "address-keyed: the id IS blake3(address) and shards on it: /<folder>/<aa>/<bb>/<hash>.yobj",
+      "state+id": "a FOLDER-ENCODED lifecycle state, then the uuid shard: /<folder>/<state>/<aa>/<bb>/<uuid>.yobj \u2014 a transition MOVES the leaf, so counts are a subtree read and no stale status field can contradict placement",
+      "grouped": "the group key both shards and names a subfolder: /<folder>/<pp>/<qq>/<group_uuid>/<leaf_key>.yobj \u2014 a per-group read is O(group), not O(all)",
+      "date": "time buckets: /<folder>/<YYYY-MM>/<DD>/<leaf> keyed on the record's own stable timestamp",
+      "singleton": "deliberately FLAT \u2014 a BOUNDED set (not growing), filed at /<folder>/<leaf>. The one sanctioned exception to the sharding rule",
+      "grouped+sub": "grouped, then a SECOND grouping directory, with a CONSTANT leaf stem: /<folder>/<pp>/<qq>/<group_uuid>/<sub_key>/<leaf>.yobj \u2014 six segments. NOT interchangeable with `grouped`: the group_uuid is NOT the leaf's immediate parent, so `parse_grouped_path` (which takes the group key as the penultimate segment) would return the SUB_KEY as the group key. Read such a path with the folder's own helper, never the generic grouped inverse."
+    }
+  },
+  "folders": [
+    {
+      "name": "principals",
+      "shard": "id",
+      "holds": "co-signed multi-key identities (person | org); each address signs the principal_id"
+    },
+    {
+      "name": "addresses",
+      "shard": "blake3",
+      "holds": "ss58 on-chain keypairs only; key-class + lifecycle"
+    },
+    {
+      "name": "devices",
+      "shard": "id",
+      "holds": "one folder, a device_kind discriminator (machine | hardware_wallet | hardware | \u2026) \u2014 the key/compute hosts"
+    },
+    {
+      "name": "services",
+      "shard": "id",
+      "holds": "running software (validator | index | media | coordinator); the sole authoritative home of node-role"
+    },
+    {
+      "name": "locations",
+      "shard": "id",
+      "holds": "physical OR logical places (rack | room | site | region | safe); nestable"
+    },
+    {
+      "name": "storage",
+      "shard": "id",
+      "holds": "where content BYTES live (cloud_object_store | harddisk | vault | tape)"
+    },
+    {
+      "name": "credentials",
+      "shard": "blake3",
+      "holds": "off-box NON-ss58 secret custody (seeds, node keys, GRANDPA, session keystores, SA keys, deploy keys, DNS tokens, TLS keys)"
+    }
+  ],
+  "ytype_folder": {
+    "principal": "principals",
+    "address": "addresses",
+    "device": "devices",
+    "machine": "devices",
+    "hardware_wallet": "devices",
+    "hardware": "devices",
+    "service": "services",
+    "location": "locations",
+    "storage": "storage",
+    "storage_location": "storage",
+    "harddisk": "storage",
+    "cloud_object_store": "storage",
+    "credential": "credentials",
+    "agent": "agents",
+    "cloudrun_service": "cloudrun",
+    "service_config": "service_config",
+    "channel_config": "channel_config",
+    "app_runtime": "app_runtime",
+    "service_health": "service_health",
+    "project": "projects",
+    "application": "applications",
+    "product": "products",
+    "bootstrap_template": "bootstrap_templates",
+    "domain_mapping": "domain_mappings",
+    "held_domain": "held_domains",
+    "email_route": "email_routes",
+    "externally_managed": "externally_managed",
+    "audit_run": "audit_runs",
+    "book_version": "book_versions",
+    "book_summary": "directory",
+    "decision_policy": "policy",
+    "watch_subscription": "subscriptions",
+    "app_role": "app_roles",
+    "operator_seat": "members",
+    "book_registration": "book_registrations",
+    "request": "requests",
+    "deployment_config": "deployment_config"
+  },
+  "rules": {
+    "catalogued_once": true,
+    "reject_unmapped_ytype": true,
+    "principal_folder": "principals",
+    "notes": [
+      "catalogued_once: a medium is catalogued ONCE, in the one folder its function decides \u2014 re-filing it under a different folder is rejected (a disk that holds content -> storage/; the same disk that holds a key -> devices/).",
+      "reject_unmapped_ytype: a ytype with no folder mapping is rejected, not silently misfiled \u2014 the inventory holds infrastructure only; a subject (a painting, a poster) belongs in a content/collection book.",
+      "address-keyed folders (shard: blake3) shard by blake3(address)[:2]/[2:4] and the leaf stem IS that hash \u2014 never the raw ss58 (every address shares the network prefix, so raw-prefix sharding is degenerate).",
+      "conversations/ holds sealed CONTENT, not infra records \u2014 the one sanctioned non-infra resident, kept in its own folder away from the infrastructure folders.",
+      "deployment_config uses shard=singleton: a BOUNDED set filed flat. Every other growing folder must shard, and the leaf's IMMEDIATE PARENT must be the shard bucket.",
+      "TWO folder lists, deliberately. `folders` remains EXACTLY the seven infrastructure-custody folders, because it is load-bearing: `physical.inventory.FOLDERS` is derived from it and means 'the seven' to `assets_by_folder` and to the `FOLDER_TIER` public/private policy. Widening it in place would silently change both. `record_folders` declares the governance / app / domain / stream folders the code also writes, with their shard strategies, so the taxonomy is COMPLETE without redefining an existing term. Adopting record_folders in assets_by_folder (so those records stop being invisible to the census) is a deliberate CODE change, reviewed on its own.",
+      "cloudrun_service resolves to TWO folders by record CONTENT, which the ytype_folder map alone cannot express: a record carrying BOTH project_uuid and code_book is filed under deployments/ (the project-placed service record); otherwise it is filed under cloudrun/. ytype_folder names cloudrun as the DEFAULT. This is the one ytype where folder is not decided by ytype alone, so catalogued_once is enforced per resolved folder, not per ytype.",
+      "grouped+sub (deployments/) is deliberately a SEPARATE strategy from grouped (book_registrations/): its group_uuid is not the leaf's immediate parent, so the generic grouped inverse mis-parses it."
+    ]
+  },
+  "record_folders": [
+    {
+      "name": "agents",
+      "shard": "id",
+      "holds": "agent records \u2014 an address's declared behaviour (skill, run_as_loop, loop_interval); links to its identity in addresses/ via identity:signsWith"
+    },
+    {
+      "name": "cloudrun",
+      "shard": "id",
+      "holds": "cloudrun_service records \u2014 a deployed Cloud Run service; identity is a uuid5 of its canonical provider_ref"
+    },
+    {
+      "name": "service_config",
+      "shard": "id",
+      "holds": "service_config records \u2014 a service's declared runtime configuration"
+    },
+    {
+      "name": "channel_config",
+      "shard": "id",
+      "holds": "channel_config records \u2014 a channel's published index/media endpoint binding (the cutover surface)"
+    },
+    {
+      "name": "app_runtime",
+      "shard": "id",
+      "holds": "app_runtime records \u2014 an application's runtime identity + its bound books"
+    },
+    {
+      "name": "service_health",
+      "shard": "id",
+      "holds": "service_health records \u2014 observed health of a service"
+    },
+    {
+      "name": "projects",
+      "shard": "id",
+      "holds": "project records \u2014 the canonical unit an app/book belongs to (supersedes applications/)"
+    },
+    {
+      "name": "applications",
+      "shard": "id",
+      "holds": "DEPRECATED legacy application records \u2014 superseded by projects/; kept for un-normalized reads"
+    },
+    {
+      "name": "products",
+      "shard": "id",
+      "holds": "product records \u2014 a product's display name/branding manifest"
+    },
+    {
+      "name": "bootstrap_templates",
+      "shard": "id",
+      "holds": "bootstrap_template records \u2014 the seed tree an app book is created from"
+    },
+    {
+      "name": "domain_mappings",
+      "shard": "id",
+      "holds": "domain_mapping records \u2014 one host -> resource binding; uuid5 of the normalized host; testnet mutable, mainnet FROZEN"
+    },
+    {
+      "name": "held_domains",
+      "shard": "id",
+      "holds": "held_domain records \u2014 an apex this custodian holds DNS zone control over; uuid5 of the normalized apex; references its dns_token in credentials/"
+    },
+    {
+      "name": "email_routes",
+      "shard": "id",
+      "holds": "email_route records \u2014 an apex's mail routing state"
+    },
+    {
+      "name": "externally_managed",
+      "shard": "id",
+      "holds": "externally_managed marks \u2014 a resource this book records but does NOT control"
+    },
+    {
+      "name": "audit_runs",
+      "shard": "id",
+      "holds": "audit_run records \u2014 a compliance/audit pass over this book (born uuid-sharded; no flat era)"
+    },
+    {
+      "name": "book_versions",
+      "shard": "id",
+      "holds": "book_version records \u2014 a published version of a book"
+    },
+    {
+      "name": "directory",
+      "shard": "id",
+      "holds": "book_summary cards \u2014 the request book's discovery surface, sharded by the DESCRIBED book's uuid"
+    },
+    {
+      "name": "policy",
+      "shard": "id",
+      "holds": "decision_policy rules \u2014 standing operator authorizations the request loop matches against; sharded by the rule's own uuid (stable, not date-keyed)"
+    },
+    {
+      "name": "subscriptions",
+      "shard": "id",
+      "holds": "watch_subscription rows \u2014 what the chain-listener watches; revocation re-files the same uuid-sharded leaf"
+    },
+    {
+      "name": "app_roles",
+      "shard": "state+id",
+      "holds": "app_role records under active/ | revoked/ \u2014 an operator's role set on an app; revoke MOVES the leaf"
+    },
+    {
+      "name": "members",
+      "shard": "state+id",
+      "holds": "operator_seat records under active/ | rotated/ \u2014 the member registry; a rotation MOVES the seat and is never reinstated"
+    },
+    {
+      "name": "book_registrations",
+      "shard": "grouped",
+      "holds": "book_registration records grouped by owning project_uuid, leaf named by book_uuid \u2014 one project's books read from a single folder"
+    },
+    {
+      "name": "deployments",
+      "shard": "grouped+sub",
+      "holds": "cloudrun_service records for a project's deployed services, at /deployments/<pp>/<qq>/<project_uuid>/<code_book>/service.yobj \u2014 grouped by project_uuid, then a SECOND level keyed by code_book, and every leaf is named service.yobj (a constant stem, not a leaf key)"
+    },
+    {
+      "name": "requests",
+      "shard": "date",
+      "holds": "request records at <YYYY-MM>/<DD>/<uuid>.yobj keyed on created_at (the STABLE shard key). Pull requests live OUTSIDE the date shards at requests/<book>/pull-requests/<N>.yobj"
+    },
+    {
+      "name": "conversations",
+      "shard": "date",
+      "holds": "session transcripts at <YYYY-MM>/<DD>/<conversationUUID>.md \u2014 sealed CONTENT (source.ypath), stored exactly like media; the sanctioned non-infra resident"
+    },
+    {
+      "name": "deployment_config",
+      "shard": "singleton",
+      "holds": "the deployment's own configuration record \u2014 a bounded singleton set filed flat at /<folder>/<uuid>.yobj; NOT a growing folder"
+    }
+  ]
+}

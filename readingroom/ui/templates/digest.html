@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Digest{% endblock %}
+{% block content %}
+<h1>Digest</h1>
+<p class="sub mono">{{ archive }} · {{ book[:8] }}… · a short reel cut from this book's videos, played from the archive ·
+  <a href="/browse/{{ archive }}/{{ book }}">← the book</a> · <a href="/crossings/{{ archive }}">crossings tray</a></p>
+<div class="dg-controls">
+  <label>Length
+    <select id="dg-seconds">{% for s in lengths %}<option value="{{ s }}">{{ s // 60 }} min</option>{% endfor %}</select>
+  </label>
+  <label>Collected since <input id="dg-since" type="date"></label>
+  <label>Folder <input id="dg-folder" class="mono" value="/" size="28"></label>
+  <button id="dg-build">Cut the digest</button>
+  <span id="dg-note" class="mono"></span>
+</div>
+<div class="dg-stage" hidden id="dg-stage">
+  <div class="dg-player">
+    <video id="dg-video" playsinline preload="auto"></video>
+    <div id="dg-caption" class="dg-caption"></div>
+    <details id="dg-license" class="dg-license"><summary id="dg-license-sum">licence</summary><pre id="dg-license-text" class="mono"></pre></details>
+    <div class="dg-bar">
+      <button id="dg-play" class="secondary">Play</button>
+      <button id="dg-prev" class="secondary">◀ clip</button>
+      <button id="dg-next" class="secondary">clip ▶</button>
+      <span id="dg-pos" class="mono"></span>
+    </div>
+  </div>
+  <ol id="dg-cuts" class="dg-cuts"></ol>
+</div>
+<section class="dg-picked" hidden id="dg-picked">
+  <h2>Picked</h2>
+  <p class="sub">The videos you ticked. Add them to the crossings tray, aimed at a list: each bookmark
+    folder is filed under the list as records pointing at the SAME stored bytes, so nothing is uploaded
+    again and a video can sit in several lists. Gather crossings for different lists, then stage and
+    commit them all at once from the <a href="/crossings/{{ archive }}">crossings tray</a>.</p>
+  <div class="dg-controls">
+    <label>List
+      <input id="dg-theme" class="mono" size="44" placeholder="/lists/my-list">
+    </label>
+    <label class="dg-check"><input type="checkbox" id="dg-times"> include each clip's start and end</label>
+    <button id="dg-import">Add to crossings</button>
+    <button id="dg-copy" class="secondary">Copy list</button>
+  </div>
+  <div id="dg-import-note" class="mono"></div>
+  <pre id="dg-picked-json" class="mono"></pre>
+</section>
+<style>
+  .dg-controls { display:flex; flex-wrap:wrap; gap:12px 18px; align-items:end; margin:8px 0 18px; }
+  .dg-controls label { display:flex; flex-direction:column; gap:4px; color:var(--ink-muted); font-size:13px; }
+  .dg-stage { display:grid; grid-template-columns:minmax(0,3fr) minmax(0,2fr); gap:18px; }
+  @media (max-width: 860px) { .dg-stage { grid-template-columns:1fr; } }
+  .dg-player video { width:100%; background:#000; border-radius:8px; aspect-ratio:16/9; }
+  .dg-caption { min-height:3.2em; margin:10px 0; font-family:var(--font-serif); font-size:17px; color:var(--ink); }
+  .dg-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .dg-cuts { list-style:none; margin:0; padding:0; max-height:70vh; overflow:auto; border:1px solid var(--line); border-radius:8px; }
+  .dg-cuts li { display:grid; grid-template-columns:auto 1fr; gap:4px 10px; padding:10px 12px; border-bottom:1px solid var(--line-soft); cursor:pointer; }
+  .dg-cuts li:hover { background:var(--bg-hover); }
+  .dg-cuts li.on { background:var(--accent-wash); }
+  .dg-cuts .t { font-weight:600; color:var(--ink); }
+  .dg-cuts .when { color:var(--ink-muted); font-size:12px; }
+  .dg-cuts .tx { grid-column:2; color:var(--ink-muted); font-size:13px; }
+  .dg-license { margin:0 0 10px; color:var(--ink-muted); font-size:13px; }
+  .dg-license pre { white-space:pre-wrap; background:var(--bg-sunken); padding:10px; border-radius:8px; max-height:30vh; overflow:auto; }
+  .dg-license.none summary { color:var(--danger); }
+  .dg-check { flex-direction:row !important; align-items:center; gap:6px !important; }
+  #dg-import-note { margin:6px 0 10px; white-space:pre-wrap; }
+  .dg-picked pre { white-space:pre-wrap; background:var(--bg-sunken); padding:12px; border-radius:8px; max-height:40vh; overflow:auto; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.DIGEST = {archive: {{ archive | tojson }}, book: {{ book | tojson }}};</script>
+<script src="{{ static('listpicker.js') }}"></script>
+<script src="{{ static('digest.js') }}"></script>
+{% endblock %}

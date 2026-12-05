@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Reading Room{% endblock %} · mnem</title>
+  <link rel="stylesheet" href="{{ static('tokens.css') }}">
+  <link rel="stylesheet" href="{{ static('app.css') }}">
+</head>
+<body class="{% block body_class %}page{% endblock %}">
+  <div class="spine" role="banner">
+    <a class="brand" href="{{ room or '' }}/"><span class="brand-mark">mnem</span><span class="brand-room">Reading Room</span></a>
+    <span class="spine-sep"></span>
+    {% if not permalink_view %}
+    <span id="identity-switch" class="spine-item" hidden></span>
+    <span id="identity-panel" class="spine-item" hidden></span>
+    <span id="chain-panel" class="spine-item">chain · …</span>
+    <span id="update-panel" class="spine-item update-panel" role="status" aria-live="polite" hidden></span>
+    {% endif %}
+  </div>
+  <main class="{% block main_class %}surface{% endblock %}">
+    {% block content %}{% endblock %}
+  </main>
+  {% if not permalink_view %}
+  <!-- The anchoring readout. Every page carries it: the window is the archive's, not one page's, and
+       an ask filed on the home page is still anchoring while the reader is three folders deep. -->
+  <div class="anchor-bar" id="anchor-bar" data-state="idle" role="status" aria-live="polite">
+    <span class="anchor-dot" id="anchor-dot"></span>
+    <span class="anchor-text" id="anchor-text">nothing waiting to anchor</span>
+    <button class="anchor-now" id="anchor-now" type="button" hidden>anchor now</button>
+  </div>
+  <script src="{{ static('busy.js') }}"></script>
+  <script src="{{ static('seal.js') }}"></script>
+  <script src="{{ static('chain.js') }}"></script>
+  <script src="{{ static('wallet.js') }}"></script>
+  <script src="{{ static('identities.js') }}"></script>
+  <script src="{{ static('signing.js') }}"></script>
+  <script src="{{ static('anchor.js') }}"></script>
+  <script src="{{ static('updates.js') }}"></script>
+  {% endif %}
+  {% block scripts %}{% endblock %}
+</body>
+</html>

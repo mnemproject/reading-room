@@ -1,0 +1,109 @@
+/*
+ * Reading Room design tokens — the mnem Studio INSTRUMENT REGISTER (visual language round 3e),
+ * the same variables the mnem Studio design tokens use:
+ *   slate desktop ground (the one sanctioned dark surface) · white working windows · ink rules ·
+ *   ELECTRIC BLUE accent · FLAT discipline (no radii; separation is drawn with 1px edges, never cast
+ *   with blur) · grotesque working voice · mono first-class for every identifier (kuri, ss58,
+ *   channel, block). Single register — the desktop is slate and the windows are white in every theme.
+ *
+ * The archive workstation adds ONE state colour: PENDING (staged, not yet pushed) in amber. Signal
+ * colours are never the accent.
+ */
+:root {
+  /* desktop */
+  --bg-desktop: #0e1417;
+  --bg-desktop-glow: #151e21;
+  --bg-desktop-edge: #0a0f11;
+
+  /* surfaces */
+  --bg-surface: #ffffff;
+  --bg-raised: #ffffff;
+  --bg-sunken: #f4f7f5;
+  --bg-well: #e9eeeb;                 /* inset fields, table heads */
+  --bg-hover: rgba(16, 26, 28, 0.045);
+  --bg-active: rgba(16, 26, 28, 0.08);
+
+  /* ink */
+  --ink: #101a1c;
+  --ink-muted: #4d5b56;
+  --ink-faint: #8b968f;
+  --ink-inverse: #e8efec;
+  --ink-inverse-muted: rgba(232, 239, 236, 0.55);
+  --ink-inverse-faint: rgba(232, 239, 236, 0.3);
+
+  /* accent */
+  --accent: #1717f4;
+  --accent-hover: #1111e8;
+  --accent-soft: #5d6eff;             /* ONLY on dark grounds */
+  --accent-wash: rgba(23, 23, 244, 0.06);
+  --accent-wash-strong: rgba(23, 23, 244, 0.14);
+  --accent-ink: #f0f2ff;              /* text on accent fills */
+
+  /* status */
+  --ok: #3f9a51;
+  --warn: #8a6510;
+  --danger: #c9564a;
+  /* pending = staged locally, not yet pushed — amber, the archive's one working-state colour */
+  --pending: #8a6510;
+  --pending-strong: #6d4f0b;
+  --pending-wash: rgba(138, 101, 16, 0.10);
+
+  /* lines */
+  --line: #dfe6e2;
+  --line-strong: #cbd5d0;
+  --line-ink: rgba(16, 26, 28, 0.9);
+  --line-dark: rgba(232, 239, 236, 0.12);
+
+  /* geometry: FLAT */
+  --radius: 0;
+  --radius-sm: 0;
+  --radius-full: 0;
+
+  /* elevation: none — edges are DRAWN */
+  --shadow-win: 0 0 0 1px var(--line-ink);
+  --shadow-pop: 0 0 0 1px var(--line-ink);
+  --shadow-soft: 0 0 0 1px rgba(16, 26, 28, 0.14);
+
+  /* motion */
+  --ease: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --t-fast: 150ms var(--ease);
+
+  /* type */
+  --font-display: "SF Pro Display", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-serif: "Iowan Old Style", Palatino, Georgia, serif;
+
+  /* layout */
+  --titlebar-h: 40px;
+  --sidebar-w: 196px;
+
+  --focus-ring-color: var(--accent);
+  --selection-bg: rgba(23, 23, 244, 0.18);
+
+  /* ── compatibility aliases: the pages written against the earlier token names resolve to the
+     register above, so every page draws from one palette while it is brought over. ── */
+  --paper: var(--bg-sunken);
+  --paper-raised: var(--bg-surface);
+  --paper-sunken: var(--bg-well);
+  --paper-hover: var(--bg-hover);
+  --verdigris: var(--accent);
+  --verdigris-deep: var(--accent-hover);
+  --verdigris-wash: var(--accent-wash);
+  --copper: var(--pending);
+  --copper-deep: var(--pending-strong);
+  --copper-wash: var(--pending-wash);
+  --line-soft: var(--line);
+  --edge: 0 0 0 1px var(--line-strong);
+  --edge-strong: 0 0 0 1px var(--line-ink);
+  --lift: none;
+  --float: var(--shadow-win);
+  --spine-bg: var(--bg-desktop);
+  --spine-fg: var(--ink-inverse);
+  --spine-fg-muted: var(--ink-inverse-muted);
+  --spine-accent: var(--accent-soft);
+  --spine-copper: #d9a441;
+  --spine-line: var(--line-dark);
+  --spine-h: var(--titlebar-h);
+  --seal-ink: var(--accent);
+}

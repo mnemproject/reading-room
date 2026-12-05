@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Target{% endblock %}
+{% block content %}
+<h1>Target</h1>
+<p class="sub mono">where the work is about to land · <a href="/browse/{{ archive }}/{{ book }}">browse</a> ·
+  <a href="/review/{{ archive }}/{{ book }}">review &amp; push</a></p>
+{% if error %}
+<p class="mono" style="color:var(--danger)">{{ error }}</p>
+{% else %}
+{% include "_target_card.html" %}
+<p class="mono faint">Confirm this target in chat before anything is staged, pushed or filed. An agent quotes the
+  fingerprint <b>{{ card.fingerprint }}</b>; a write that carries it is refused if it would land anywhere else.</p>
+{% endif %}
+{% endblock %}

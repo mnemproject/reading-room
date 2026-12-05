@@ -1,0 +1,53 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "collection",
+  "label": "Collection",
+  "description": "A named, curated pick of records: a list (yettagam /ytypes/list/) whose items are the picked records and, recursively, other collections. Each item may say when and where it was made and why it was picked. Made in a Reading Room draft and pushed with its members; the members are filed where they belong (photos by date), so one record can sit in many collections without moving.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/list/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "properties": {
+      "items": {
+        "type": "array",
+        "description": "The members, in order: picked records and sub-collections (an item whose ytype is /ytypes/collection/).",
+        "items": {
+          "type": "object",
+          "properties": {
+            "taken_at": {"type": "string", "description": "When the member was made (local wall clock, ISO 8601), if known."},
+            "place": {"type": "string", "description": "Where it was made, as a readable place name, if known."},
+            "kind": {"type": "string", "description": "image | video | screenshot | audio | record | file | collection"},
+            "note": {"type": "string", "description": "Why it is in this collection."}
+          }
+        }
+      },
+      "period": {
+        "type": "object",
+        "description": "The span the collection covers.",
+        "properties": {
+          "start": {"type": "string"},
+          "end": {"type": "string"}
+        }
+      },
+      "story": {
+        "type": "string",
+        "description": "A lookup path or metarium:// URI of a story record this collection illustrates."
+      },
+      "made_in": {
+        "type": "object",
+        "description": "Where it was arranged: the Reading Room draft and its origins (never key material).",
+        "properties": {
+          "draft": {"type": "string"},
+          "origins": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

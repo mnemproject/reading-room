@@ -1,0 +1,631 @@
+"""The onboarding intake — a PUBLIC-but-INVITE-GATED, KEYLESS front door.
+
+The chicken-and-egg the request book can't solve: a brand-new joiner has no ch4 seat, so their FIRST
+contact (Packet 1) can't ride the seated-member ingest path and can't reach the custodian's local machine.
+This service is the one public surface strangers can reach — it accepts a `join_request`, stores it, hands
+back a poll token, and later serves the custodian's `join_response`. That's ALL it does.
+
+INVITE-GATED (not an infinite public link). The custodian mints a **short-TTL invite** (`POST /invites`)
+and shares `…/join/{deployment}?invite=<token>`. The invite is a stateless HMAC over `{deployment, exp,
+jti}` — the intake verifies it with O(1) crypto and NO storage lookup, so:
+  - a link EXPIRES (default a week; custodian-set) — no permanent open deposit endpoint;
+  - the JOIN SKILL + the DEPOSIT are only served/accepted for a valid, unexpired invite;
+  - the COLD surface (missing/expired/forged invite) is a light, **cacheable** gate page — a flood of
+    junk never reaches storage or schema validation, it bounces on a hash compare (DDoS shape below).
+
+Why it is safe to expose publicly:
+  - **Keyless.** It holds no signing keys, verifies no authority, signs nothing, decides nothing. A
+    compromise leaks pending join requests (self-announced identities — low value) + the invite HMAC
+    secret (lets someone mint invites — still can't join without the custodian ADMITTING), never keys.
+  - **Rebuild-don't-trust.** A deposited packet is rebuilt server-side via `build_join_request` (closed
+    vocab, deterministic uuid, `status` FORCED to pending) — a client-shaped yObj is never stored verbatim.
+  - **Schema-gated at the door**, AFTER the cheap invite check.
+  - **Signature is the loop's job.** The intake MAY verify the self-signature (a spam gate); the
+    custodian's loop ALWAYS re-verifies on the trusted side.
+
+DDoS posture (defence in depth, cheapest-first):
+  1. The cold gate page + discovery are static + `Cache-Control: public` → a CDN/Cloudflare edge serves
+     them; the origin is barely touched. Front the service at `*.<your-domain>` behind a CDN/WAF for WAF + rate
+     limiting — the raw `run.app` has only Cloud Run's autoscale/concurrency caps.
+  2. Every mutating/actionable path (`GET /join/{d}` skill, `POST /join/{d}` deposit) first does an O(1)
+     HMAC invite check with NO I/O — invalid traffic bounces before storage/schema/signature work.
+  3. Body capped hard (`_MAX_BODY`); `--max-instances` bounds blast-radius cost.
+  4. (Hardening, not yet on) single-use invites: consume the `jti` in the store AFTER the HMAC passes, so
+     only already-authenticated requests ever touch the store.
+
+RESTORE LANE (docs/intake-restore-lane-plan.md): `POST /restore/{d}` takes a request signed by an address's
+sr25519 key (no invite — the signature is the gate, and without a verifier wired the lane is CLOSED), checks a
+replay window + a one-use nonce, stores it, and hands back a poll token. The custodian's processor pulls
+`/restores/pending/{d}`, decides, and posts a re-issued Packet 2 to `/restores/respond/{d}`. Still keyless.
+
+The only privileged credential gating `/invites` + `/pending` + `/respond` is the custodian capability
+token (bearer). `create_app(store, ...)` is a factory (tests inject a fake store + omit `invite_secret`
+to run the door open); `live_app()` wires the GCS store + sr25519 verify + the invite secret from env.
+"""
+from __future__ import annotations
+
+import base64
+import hmac
+import json
+import os
+import secrets
+import time
+from hashlib import sha256
+from typing import Callable, Mapping, Optional
+
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse
+
+from content.code_channels import validate_code_block
+from content.joinpackets import (build_join_request, standalone_resolver, verify_join_request)
+from content.restorepackets import (build_restore_request, iso as _restore_iso, parse_ts as _parse_ts,
+                                    restore_window_refusal, verify_restore_request)
+from content.schema import YObjValidationError, validate_yobj
+
+from .store import Store
+
+_MAX_BODY = 64 * 1024          # a join packet is a few hundred bytes; cap hard against abuse
+_SEP = "\x1f"                  # unit separator — safe delimiter inside the signed invite payload
+DEFAULT_INVITE_TTL = 7 * 24 * 3600   # a shared link expires in a week unless the custodian sets otherwise
+MAX_INVITE_TTL = 30 * 24 * 3600
+_COLD_CACHE = {"Cache-Control": "public, max-age=300"}   # the invite-less gate page is static + edge-cacheable
+_MAX_RESTORE_BODY = 2 * 1024   # a restore request is five short strings
+RESTORE_COOLDOWN = 15 * 60     # one OPEN restore per address for this long (bounds request-book flooding)
+
+
+def _iso(ts: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _public_base(request: Request) -> str:
+    """The externally-reachable base URL. Cloud Run (and any TLS-terminating proxy) hands the app an
+    `http://` `base_url` even though the public origin is `https://` — honor `X-Forwarded-Proto`, and
+    otherwise upgrade a non-local `http` origin to `https` so minted invite links aren't broken (a joiner
+    POSTing to `http://…` would hit a redirect urllib won't follow)."""
+    base = str(request.base_url).rstrip("/")
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+    if base.startswith("http://") and (proto == "https"
+                                       or ("localhost" not in base and "127.0.0.1" not in base)):
+        base = "https://" + base[len("http://"):]
+    return base
+
+
+def mint_invite(secret: str, deployment: str, *, ttl_seconds: int, now: int, jti: str) -> str:
+    """A stateless, URL-safe invite: base64url(`{deployment}{jti}{exp}` + HMAC-SHA256). Carries its own
+    expiry; verifiable with no storage lookup (the DDoS-cheap property)."""
+    payload = _SEP.join((deployment, jti, str(now + ttl_seconds)))
+    sig = hmac.new(secret.encode(), payload.encode(), sha256).hexdigest()
+    return base64.urlsafe_b64encode(f"{payload}{_SEP}{sig}".encode()).decode().rstrip("=")
+
+
+def invite_id_of(token: str) -> Optional[str]:
+    """The invite's id (`jti`) from a token ALREADY verified by `verify_invite`, else None. The id is random
+    and carries nothing personal; it is how the custodian's sealed prefill is matched to a join."""
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+        _dep, jti, _exp, _sig = raw.split(_SEP)
+        return jti or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def verify_invite(secret: str, token: str, deployment: str, *, now: int) -> tuple[bool, str]:
+    """(ok, reason). Constant-time HMAC compare, then deployment + expiry. Pure — no I/O."""
+    if not secret or not token:
+        return (False, "invite required")
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+        dep, jti, exp_s, sig = raw.split(_SEP)
+    except Exception:  # noqa: BLE001 — malformed token is a denial, not a 500
+        return (False, "malformed invite")
+    expect = hmac.new(secret.encode(), _SEP.join((dep, jti, exp_s)).encode(), sha256).hexdigest()
+    if not hmac.compare_digest(sig, expect):
+        return (False, "invalid invite")
+    if dep != deployment:
+        return (False, "invite is for a different archive")
+    if int(exp_s) < now:
+        return (False, "invite expired")
+    return (True, "ok")
+
+
+def join_skill_markdown(base: str, deployment: str, info: dict, invite: str) -> str:
+    """The SELF-CONTAINED join skill — served ONLY for a valid invite. Everything a fresh operator (or
+    their agent) needs from just this URL: no mnem repo, no cloned tooling. It mints the identity,
+    self-signs the two claims in the EXACT byte formats the custodian re-verifies (`content.joinpackets`:
+    `mnem-join:…` + `content.principal`: `mnem-principal:…`), deposits Packet 1 (carrying the invite), and
+    polls. Depends only on `substrate-interface` + `cryptography` (both pip-installable). The invite is
+    woven into the deposit URL so the actionable step inherits the link's expiry."""
+    genesis = info.get("genesis", "")
+    ss58 = info.get("ss58_format", 42)
+    return f'''# Join **{deployment}** as an operator
+
+You followed an **invite link** to the public **intake** for the `{deployment}` archive. Joining is a
+two-step handshake: you deposit a self-signed **Packet 1** here → the custodian reviews and **admits**
+you → you register with the keyring they seal back. This page is self-contained: Python + two libraries,
+**no repository to clone**. Your invite link expires — finish while it's valid, or ask for a fresh one.
+
+- **intake base URL:** `{base}`
+- **chain genesis:** `{genesis}`  ← verify this is the chain you mean to join *before* you commit keys to it
+- **ss58 format:** `{ss58}`
+
+Nothing can join without the custodian admitting you here; the intake is **keyless** — it stores your
+packet and relays the verdict, it signs and decides nothing.
+
+## 1 — Install
+```
+pip install substrate-interface cryptography
+```
+
+## 2 — Mint your identity + deposit Packet 1
+Run this. It mints your sr25519 signing key + X25519 encryption key, self-signs the claim, and deposits
+(carrying your invite). **Back up `join-keys.json`** — those keys ARE your operator identity; losing them
+loses your seat.
+```python
+import json, time, urllib.request
+from substrateinterface import Keypair
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+INTAKE, DEPLOYMENT = "{base}", "{deployment}"
+INVITE = "{invite}"                                       # from your invite link (expires)
+FULL_NAME = "Your Name"                                   # ← how you'll appear to the custodian
+
+mnemonic = Keypair.generate_mnemonic()
+kp = Keypair.create_from_mnemonic(mnemonic, ss58_format={ss58})
+# the enc key is DERIVED from your 12 words (HKDF over the sr25519 mini secret), so the words alone
+# recover this identity — the same derivation as the archivist's keywrap.derive_recipient_keypair
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+enc = X25519PrivateKey.from_private_bytes(HKDF(algorithm=hashes.SHA256(), length=32, salt=b"mnem/identity",
+                                               info=b"mnem/enc-x25519/v1").derive(bytes(kp.seed_hex)))
+enc_priv = enc.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                             serialization.NoEncryption()).hex()
+enc_pub = enc.public_key().public_bytes(serialization.Encoding.Raw,
+                                        serialization.PublicFormat.Raw).hex()
+addr, created_at = kp.ss58_address, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+# the TWO claims, signed in the exact byte formats the custodian re-verifies:
+self_sig = kp.sign(f"mnem-join:{{DEPLOYMENT}}:{{addr}}:{{enc_pub}}:{{created_at}}".encode()).hex()
+principal_sig = kp.sign(f"mnem-principal:{{addr}}".encode()).hex()
+
+import os, re
+# Your key VAULT — the SINGLE local key home ($MNEM_VAULT, default ~/mnem), structured by WHO the key is
+# for: `joiner/<your-name>`. A path UNIQUE to you, so creating another operator on this machine never
+# OVERWRITES these keys. This is your identity; losing it loses your seat.
+NAME_SLUG = re.sub(r"-{{2,}}", "-", re.sub(r"[^a-z0-9]+", "-", FULL_NAME.lower())).strip("-") or "joiner"
+VAULT_ROOT = os.path.abspath(os.path.expanduser(os.environ.get("MNEM_VAULT") or "~/mnem"))
+VAULT = os.path.join(VAULT_ROOT, "joiner", NAME_SLUG)
+os.makedirs(VAULT, exist_ok=True)
+KEYS = os.path.join(VAULT, "join-keys.json")
+json.dump({{"sr25519_mnemonic": mnemonic, "sr25519_address": addr,
+           "enc_public_hex": enc_pub, "enc_private_hex": enc_priv,
+           "enc_derivation": "hkdf-sha256(sr25519-mini-secret)/mnem-enc-x25519/v1"}},
+          open(KEYS, "w"), indent=2)                             # ← BACK THIS UP, then keep it secret
+print("vault dir:", VAULT)
+print("keys saved to:", KEYS)
+
+packet = {{"address": addr, "enc_key": enc_pub, "created_at": created_at,
+          "self_signature": self_sig, "principal_signature": principal_sig,
+          "profile": {{"full_name": FULL_NAME}}}}
+req = urllib.request.Request(f"{{INTAKE}}/join/{{DEPLOYMENT}}?invite={{INVITE}}",
+                             data=json.dumps(packet).encode(),
+                             headers={{"content-type": "application/json"}}, method="POST")
+receipt = json.load(urllib.request.urlopen(req))
+json.dump(receipt, open(os.path.join(VAULT, "join-receipt.json"), "w"), indent=2)
+print("deposited:", receipt)          # {{"uuid": ..., "poll_token": ..., "status": "pending"}}
+```
+
+## 3 — Poll for the custodian's verdict (no invite needed — you hold the poll token)
+```python
+import json, os, urllib.request
+VAULT = os.path.expanduser("PASTE_THE_VAULT_DIR_PRINTED_IN_STEP_2")   # e.g. ~/mnem/joiner/your-name
+r = json.load(open(os.path.join(VAULT, "join-receipt.json")))
+url = f"{base}/join/{deployment}/{{r['uuid']}}?token={{r['poll_token']}}"
+print(json.load(urllib.request.urlopen(url)))     # status: pending | admitted | rejected (+ response)
+```
+
+## 4 — Once admitted
+The poll `response` carries your **sealed keyring** (per-book keys, each sealed to your `enc_key` — safe
+in transit). Unseal it with your `enc_private_hex` and you're a seated operator: set your channel and you
+can read/file in the books you were granted.
+'''
+
+
+def _gate_page_html(base: str, deployment: Optional[str], reason: str) -> str:
+    who = f"the <b>{deployment}</b> archive" if deployment else "a mnem archive"
+    return (f'<!doctype html><meta charset=utf-8><title>Join a mnem archive</title>'
+            f'<style>body{{font:16px/1.6 system-ui;max-width:34rem;margin:4rem auto;padding:0 1rem;'
+            f'color:#18181b}}code{{background:#f4f4f5;padding:.1em .35em;border-radius:3px}}'
+            f'.muted{{color:#71717a}}</style>'
+            f'<h1>Join {who}</h1>'
+            f'<p>This is an <b>invite-only</b> join door. {reason.capitalize()}.</p>'
+            f'<p class=muted>Ask the archive\'s custodian for a fresh invite link — it looks like '
+            f'<code>{base}/join/&lt;archive&gt;?invite=…</code> and is valid for a limited time.</p>')
+
+
+def _gate_page_md(base: str, deployment: Optional[str], reason: str) -> str:
+    who = f"the **{deployment}** archive" if deployment else "a mnem archive"
+    return (f"# Join {who} — invite only\n\n{reason.capitalize()}. This join door is invite-only.\n\n"
+            f"Ask the custodian for a fresh invite link (`{base}/join/<archive>?invite=…`, time-limited), "
+            f"then open it to get the self-contained join instructions.\n")
+
+
+def create_app(store: Store, *, custodian_token: str,
+               verify: Optional[Callable[[str, bytes, str], bool]] = None,
+               new_token: Callable[[], str] = lambda: secrets.token_urlsafe(24),
+               invite_secret: Optional[str] = None,
+               now: Callable[[], int] = lambda: int(time.time()),
+               directory: Optional[dict] = None) -> FastAPI:
+    """The intake app over an injected `store`. `custodian_token` gates `/invites` + `/pending` +
+    `/respond`. `verify` (optional) is an sr25519 `verify(address, msg, sig)` spam gate. `new_token` mints
+    poll tokens. `invite_secret` (optional) turns on INVITE-GATING — when set, the join skill + deposit
+    require a valid unexpired invite; when None the door runs OPEN (tests/dev). `now` is the clock seam.
+
+    `directory` maps deployment name -> its PUBLIC discovery info (`{genesis, ss58_format, …}`) — what a
+    joiner's tooling readies Packet 1 from. Served at GET / and GET /info/{deployment}; secret-free."""
+    app = FastAPI(title="mnem onboarding intake")
+    _load = standalone_resolver()
+    _directory = directory or {}
+
+    def _require_custodian(authorization: Optional[str], x_custodian_token: Optional[str]) -> None:
+        supplied = x_custodian_token or ((authorization or "").removeprefix("Bearer ").strip())
+        if not supplied or not hmac.compare_digest(supplied, custodian_token):
+            raise HTTPException(status_code=401, detail="custodian capability token required")
+
+    def _invite_ok(deployment: str, invite: Optional[str]) -> tuple[bool, str]:
+        """The O(1), I/O-free gate. When no invite_secret is configured the door is OPEN (dev/tests)."""
+        if invite_secret is None:
+            return (True, "open")
+        return verify_invite(invite_secret, invite or "", deployment, now=now())
+
+    def _public_base(request: Request) -> str:
+        """The externally-reachable base URL. Cloud Run / App Engine terminate TLS at the edge and forward
+        HTTP internally, so `request.base_url` is http:// — the invite links + skill URLs we SERVE must use
+        the public scheme (`X-Forwarded-Proto`), or a joiner's POST hits an http→https redirect urllib
+        won't re-POST (and a shared invite link would read as insecure http)."""
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
+        host = request.headers.get("host") or request.url.netloc
+        return f"{proto}://{host}"
+
+    @app.get("/healthz")
+    def healthz():
+        return {"ok": True, "service": "intake"}
+
+    @app.get("/")
+    def discovery():
+        """Discover which deployment(s) this inbox fronts + what Packet 1 carries. Public, read-only,
+        secret-free. The actionable join flow itself is invite-gated (see `join`)."""
+        return {"service": "mnem-intake",
+                "deployments": {name: {**info, "deployment": name} for name, info in _directory.items()},
+                "packet1": {"required": ["address", "enc_key", "created_at", "self_signature",
+                                         "principal_signature"], "optional": ["profile"],
+                            "deposit": "POST /join/{deployment}?invite=<token>",
+                            "poll": "GET /join/{deployment}/{uuid}?token=…"},
+                "restore": {"request": "POST /restore/{deployment} {address, genesis, created_at, nonce, "
+                                       "signature} — signature by the address's sr25519 key over "
+                                       "mnem-restore:{deployment}:{genesis}:{address}:{created_at}:{nonce}",
+                            "poll": "GET /restore/{deployment}/{uuid}?token=…",
+                            "open": verify is not None},
+                "join": {"invite_only": invite_secret is not None,
+                         "open_with": "an invite link from the custodian: /join/{deployment}?invite=<token>",
+                         "mint": "POST /invites/{deployment} (custodian-token gated)"}}
+
+    @app.get("/info/{deployment}")
+    def info(deployment: str):
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        return {**_directory[deployment], "deployment": deployment}
+
+    # ---- invites: the custodian mints a short-TTL shareable link -----------------------------------
+    @app.post("/invites/{deployment}")
+    def mint(deployment: str, request: Request, ttl_seconds: int = Body(DEFAULT_INVITE_TTL, embed=True),
+             authorization: Optional[str] = Header(None), x_custodian_token: Optional[str] = Header(None)):
+        """Mint an expiring invite link for `deployment` (custodian-token gated). Returns the shareable
+        URL + its expiry. Stateless — the token carries its own signed expiry; nothing is stored."""
+        _require_custodian(authorization, x_custodian_token)
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        if invite_secret is None:
+            raise HTTPException(status_code=501, detail="invites not configured (no INTAKE_INVITE_SECRET)")
+        now_ = now()
+        ttl = max(300, min(int(ttl_seconds), MAX_INVITE_TTL))
+        jti = secrets.token_urlsafe(9)
+        tok = mint_invite(invite_secret, deployment, ttl_seconds=ttl, now=now_, jti=jti)
+        base = _public_base(request)
+        # `invite_id` lets the custodian key a PREFILL (name + email, kept sealed in their own ch1 — never
+        # here, never in the link) to this invite; the join that comes through it carries the same id.
+        return {"invite_url": f"{base}/join/{deployment}?invite={tok}", "invite_id": jti,
+                "deployment": deployment, "expires_at": _iso(now_ + ttl), "ttl_seconds": ttl}
+
+    # ---- the JOIN FRONT DOOR — invite-gated; cold surface is light + cacheable ---------------------
+    @app.get("/join")
+    def join_landing(request: Request, accept: Optional[str] = Header(None)):
+        """No deployment/invite → the light, cacheable invite-only gate page."""
+        base = _public_base(request)
+        reason = "you'll need an invite link to join"
+        if accept and "text/html" in accept:
+            return HTMLResponse(_gate_page_html(base, None, reason), headers=_COLD_CACHE)
+        return PlainTextResponse(_gate_page_md(base, None, reason), media_type="text/markdown",
+                                 headers=_COLD_CACHE)
+
+    @app.get("/join/{deployment}/skill.md")   # BEFORE /join/{deployment}/{uuid} so ".../skill.md" ≠ uuid
+    def deployment_skill_md(deployment: str, request: Request, invite: Optional[str] = Query(None)):
+        base = _public_base(request)
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        ok, reason = _invite_ok(deployment, invite)
+        if not ok:
+            return PlainTextResponse(_gate_page_md(base, deployment, reason), media_type="text/markdown",
+                                     status_code=403, headers=_COLD_CACHE)
+        return PlainTextResponse(join_skill_markdown(base, deployment, _directory[deployment], invite or ""),
+                                 media_type="text/markdown", headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/join/{deployment}")
+    def join_instructions(deployment: str, request: Request, invite: Optional[str] = Query(None),
+                          accept: Optional[str] = Header(None)):
+        base = _public_base(request)
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        ok, reason = _invite_ok(deployment, invite)
+        if not ok:
+            # COLD surface — light + edge-cacheable; a crawler/flood never reaches the skill or storage.
+            if accept and "text/html" in accept:
+                return HTMLResponse(_gate_page_html(base, deployment, reason), status_code=403,
+                                    headers=_COLD_CACHE)
+            return PlainTextResponse(_gate_page_md(base, deployment, reason), media_type="text/markdown",
+                                     status_code=403, headers=_COLD_CACHE)
+        md = join_skill_markdown(base, deployment, _directory[deployment], invite or "")
+        if accept and "text/html" in accept:
+            return HTMLResponse(f'<!doctype html><meta charset=utf-8><title>Join {deployment}</title>'
+                                f'<style>body{{font:15px/1.5 system-ui;max-width:52rem;margin:2rem auto;'
+                                f'padding:0 1rem}}pre{{background:#f4f4f5;padding:1rem;border-radius:6px;'
+                                f'overflow-x:auto;white-space:pre-wrap}}</style>'
+                                f'<p><i>Join skill for <b>{deployment}</b> — agents fetch the raw markdown '
+                                f'at this URL with <code>Accept: text/markdown</code>.</i></p>'
+                                f'<pre>{md.replace("<", "&lt;")}</pre>',
+                                headers={"Cache-Control": "private, no-store"})
+        return PlainTextResponse(md, media_type="text/markdown",
+                                 headers={"Cache-Control": "private, no-store"})
+
+    @app.post("/join/{deployment}")
+    async def deposit(deployment: str, request: Request, invite: Optional[str] = Query(None),
+                      x_mnem_invite: Optional[str] = Header(None)):
+        """Deposit Packet 1 — INVITE-GATED (query `?invite=` or header `X-Mnem-Invite`). The invite check
+        is FIRST and I/O-free — verified from the query/header BEFORE the body is read or parsed — so an
+        unauthorized flood bounces on an O(1) hash compare, never touching the body, storage, schema, or
+        signature work. The RAW body is byte-capped before JSON parsing (both pre-storage)."""
+        import json
+
+        ok, reason = _invite_ok(deployment, invite or x_mnem_invite)
+        if not ok:
+            raise HTTPException(status_code=403, detail=f"invite required: {reason}")
+        raw = await request.body()                     # read ONLY after the invite gate passes
+        if len(raw) > _MAX_BODY:                        # byte cap BEFORE parse (not repr length, not post-parse)
+            raise HTTPException(status_code=413, detail="packet too large")
+        try:
+            packet = json.loads(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="invalid JSON") from e
+        if not isinstance(packet, dict):
+            raise HTTPException(status_code=400, detail="packet must be a JSON object")
+        for field in ("address", "enc_key", "created_at"):
+            if not packet.get(field):
+                raise HTTPException(status_code=400, detail=f"{field} is required")
+        if packet.get("deployment") not in (None, deployment):
+            raise HTTPException(status_code=400, detail="deployment mismatch (path vs body)")
+        try:
+            req = build_join_request(deployment, packet["address"], packet["enc_key"],
+                                     created_at=packet["created_at"],
+                                     self_signature=packet.get("self_signature", ""),
+                                     principal_signature=packet.get("principal_signature", ""),
+                                     profile=packet.get("profile"), status="pending")
+            validate_yobj(req, strict=True, require_schema=True, load=_load)
+        except (ValueError, YObjValidationError) as e:
+            raise HTTPException(status_code=400, detail=f"invalid join_request: {e}") from e
+        if verify is not None and not verify_join_request(req, verify=verify):
+            raise HTTPException(status_code=400, detail="signature does not verify")
+        store.put_request(deployment, req)
+        # Remember WHICH invite this join came through (its random id, beside the packet — never inside it), so
+        # the custodian's seat can apply the prefill they keyed to that invite. Absent on an open dev door.
+        used = invite or x_mnem_invite
+        put_ref = getattr(store, "put_invite_ref", None)
+        if invite_secret is not None and used and put_ref is not None:
+            inv_id = invite_id_of(used)
+            if inv_id:
+                put_ref(deployment, req["uuid"], inv_id)
+                claim = getattr(store, "claim_invite_use", None)
+                if claim is not None:
+                    claim(deployment, inv_id, req["uuid"])
+        token = new_token()
+        store.put_token(token, deployment, req["uuid"])
+        return {"uuid": req["uuid"], "poll_token": token, "status": req["status"]}
+
+    @app.get("/join/{deployment}/{uuid}")
+    def poll(deployment: str, uuid: str, token: str = Query(...)):
+        """Poll a deposited packet by its poll token — no invite needed (the poll token, issued at
+        deposit, scopes the joiner to their OWN packet)."""
+        resolved = store.resolve_token(token)
+        if resolved != (deployment, uuid):
+            raise HTTPException(status_code=403, detail="invalid poll token for this packet")
+        req = store.get_request(deployment, uuid)
+        if req is None:
+            raise HTTPException(status_code=404, detail="no such packet")
+        return {"uuid": uuid, "status": req.get("status"),
+                "response": store.get_response(deployment, uuid)}
+
+    @app.get("/pending/{deployment}")
+    def pending(deployment: str, authorization: Optional[str] = Header(None),
+                x_custodian_token: Optional[str] = Header(None)):
+        """The custodian's loop pulls pending Packet 1s (capability-gated). Read-only — no decision here."""
+        _require_custodian(authorization, x_custodian_token)
+        pending_ = store.list_pending(deployment)
+        get_ref = getattr(store, "get_invite_ref", None)
+        claim = getattr(store, "claim_invite_use", None)
+        invites = {}
+        if get_ref is not None:
+            for r in pending_:
+                inv_id = get_ref(deployment, r.get("uuid", ""))
+                if inv_id:
+                    first = claim(deployment, inv_id, r["uuid"]) if claim is not None else r["uuid"]
+                    invites[r["uuid"]] = {"invite_id": inv_id, "first_use": first == r["uuid"]}
+        # `invites`: request uuid → {invite_id, first_use}, BESIDE the packets (a packet is a strict yObj; this
+        # is the intake's own bookkeeping). `first_use: false` means the link was used before by someone else —
+        # a forwarded or shared link; the console shows it, and the seat applies a prefill only once.
+        return {"pending": pending_, "invites": invites}
+
+    @app.post("/respond/{deployment}")
+    def respond(deployment: str, response: dict = Body(...),
+                authorization: Optional[str] = Header(None),
+                x_custodian_token: Optional[str] = Header(None)):
+        """The custodian's loop posts the join_response (capability-gated). Schema-gated; storing it
+        advances the paired request's status so the joiner's next poll sees the verdict."""
+        _require_custodian(authorization, x_custodian_token)
+        if response.get("deployment") not in (None, deployment):
+            raise HTTPException(status_code=400, detail="deployment mismatch (path vs body)")
+        try:
+            validate_yobj(response, strict=True, require_schema=True, load=_load)
+        except (ValueError, YObjValidationError) as e:
+            raise HTTPException(status_code=400, detail=f"invalid join_response: {e}") from e
+        store.put_response(deployment, response)
+        return {"ok": True, "request_uuid": response.get("request_uuid"), "status": response.get("status")}
+
+    # ---- the RESTORE lane (docs/intake-restore-lane-plan.md) ---------------------------------------
+    # An operator who kept only their words asks for their keyring back. No invite (they have none): the
+    # gate is their own signature, checked here after the cheap checks, and re-checked by the custodian.
+    # Every request that passes gets the same answer — the intake knows nothing about membership.
+    @app.post("/restore/{deployment}")
+    async def restore(deployment: str, request: Request):
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        genesis = str(_directory[deployment].get("genesis") or "")
+        if verify is None or not genesis:
+            # CLOSED, never open: without a verifier anyone could file a restore for any address
+            raise HTTPException(status_code=501, detail="restore is not available on this inbox")
+        raw = await request.body()
+        if len(raw) > _MAX_RESTORE_BODY:
+            raise HTTPException(status_code=413, detail="request too large")
+        try:
+            packet = json.loads(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="invalid JSON") from e
+        now_ = now()
+        try:
+            req = build_restore_request(deployment, packet, received_at=_restore_iso(now_))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"invalid restore request: {e}") from e
+        if req["genesis"].lower() != genesis.lower():
+            raise HTTPException(status_code=400, detail="genesis is not this archive's chain")
+        late = restore_window_refusal(req["created_at"], now=now_)
+        if late:
+            raise HTTPException(status_code=400, detail=late)
+        if not verify_restore_request(req, verify=verify):
+            raise HTTPException(status_code=400, detail="signature does not verify")
+        open_ = store.latest_restore(deployment, req["address"])
+        if (open_ and open_.get("status") == "pending"
+                and now_ - (_parse_ts(open_.get("received_at", "")) or 0) < RESTORE_COOLDOWN):
+            raise HTTPException(status_code=429, detail="a restore for this address is already open — poll it")
+        if not store.claim_nonce(deployment, req["address"], req["nonce"]):
+            raise HTTPException(status_code=409, detail="this request was already used — sign a fresh one")
+        store.put_restore(deployment, req)
+        token = new_token()
+        store.put_token(token, deployment, f"restore:{req['uuid']}")
+        return {"uuid": req["uuid"], "poll_token": token, "status": req["status"]}
+
+    @app.get("/restore/{deployment}/{uuid}")
+    def restore_poll(deployment: str, uuid: str, token: str = Query(...)):
+        """The requester's poll — the poll token minted at deposit scopes them to their OWN restore. A join's
+        poll token never reads a restore, nor the reverse (tokens are stored namespaced)."""
+        if store.resolve_token(token) != (deployment, f"restore:{uuid}"):
+            raise HTTPException(status_code=403, detail="invalid poll token for this restore")
+        req = store.get_restore(deployment, uuid)
+        if req is None:
+            raise HTTPException(status_code=404, detail="no such restore")
+        return {"uuid": uuid, "status": req.get("status"),
+                "response": store.get_restore_response(deployment, uuid)}
+
+    @app.get("/restores/pending/{deployment}")
+    def restores_pending(deployment: str, authorization: Optional[str] = Header(None),
+                         x_custodian_token: Optional[str] = Header(None)):
+        """The custodian's processor pulls pending restores (capability-gated). It re-verifies each one."""
+        _require_custodian(authorization, x_custodian_token)
+        return {"pending": store.list_pending_restores(deployment)}
+
+    @app.post("/restores/respond/{deployment}")
+    def restores_respond(deployment: str, response: dict = Body(...),
+                         authorization: Optional[str] = Header(None),
+                         x_custodian_token: Optional[str] = Header(None)):
+        """The custodian posts the re-issued Packet 2 (a join_response, accepted or rejected) for a restore
+        this inbox holds. Schema-gated; storing it settles the restore so the requester's poll sees it."""
+        _require_custodian(authorization, x_custodian_token)
+        if response.get("deployment") not in (None, deployment):
+            raise HTTPException(status_code=400, detail="deployment mismatch (path vs body)")
+        if response.get("status") not in ("accepted", "rejected"):
+            raise HTTPException(status_code=400, detail="a restore answer is accepted or rejected")
+        if store.get_restore(deployment, str(response.get("request_uuid") or "")) is None:
+            raise HTTPException(status_code=404, detail="no such restore")
+        try:
+            validate_yobj(response, strict=True, require_schema=True, load=_load)
+        except (ValueError, YObjValidationError) as e:
+            raise HTTPException(status_code=400, detail=f"invalid join_response: {e}") from e
+        store.put_restore_response(deployment, response)
+        return {"ok": True, "request_uuid": response.get("request_uuid"), "status": response.get("status")}
+
+    return app
+
+
+def directory_from_env(env: Mapping[str, str]) -> dict:
+    """The discovery directory `live_app` serves at GET / and GET /info/{deployment}, built from env. PURE.
+
+    `INTAKE_DEPLOYMENT` names the one deployment (unset ⇒ an empty directory). Its info carries
+    `INTAKE_GENESIS` + `INTAKE_SS58_FORMAT`, and, when set, `INTAKE_RPC` (the chain RPC url) and
+    `INTAKE_CODE` (a JSON `code` block: where this chain's code channels are). A malformed `INTAKE_CODE` raises
+    `ValueError` here, so the service fails at boot
+    instead of serving a block an installer would trust. Every value is public: no token or secret is read."""
+    name = env.get("INTAKE_DEPLOYMENT")
+    if not name:
+        return {}
+    info: dict = {"genesis": env.get("INTAKE_GENESIS", ""),
+                  "ss58_format": int(env.get("INTAKE_SS58_FORMAT", "42"))}
+    if env.get("INTAKE_RPC"):
+        info["rpc"] = env["INTAKE_RPC"]
+    raw = env.get("INTAKE_CODE")
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"INTAKE_CODE is not JSON: {e}") from None
+        info["code"] = validate_code_block(parsed)
+    return {name: info}
+
+
+def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
+    """Production wiring: a GCS-backed store + sr25519 self-sig verify, custodian token + INVITE SECRET
+    from env. Invite-gating is ALWAYS on in production (INTAKE_INVITE_SECRET required) — no accidental
+    open door.
+      INTAKE_BUCKET / INTAKE_PREFIX            deposited-packet store
+      INTAKE_CUSTODIAN_TOKEN (bearer)          gates /invites + /pending + /respond
+      INTAKE_DEPLOYMENT / INTAKE_GENESIS / INTAKE_SS58_FORMAT   the discovery info (GET /)
+      INTAKE_RPC / INTAKE_CODE                 the chain RPC + code channels, served in the same info
+                                               (see `directory_from_env`)
+    Invite-gating is ALWAYS on in production — the invite-signing key is DERIVED from the custodian
+    token (an HMAC subkey), so no separate secret to provision; a leaked invite reveals neither the
+    bearer token nor the power to mint, and rotating the token invalidates outstanding (short-lived)
+    invites. Override with INTAKE_INVITE_SECRET only if you want the two keys fully separated.
+    """
+    from .store import GcsStore
+    bucket = os.environ["INTAKE_BUCKET"]
+    token = os.environ["INTAKE_CUSTODIAN_TOKEN"]
+    invite_secret = os.environ.get("INTAKE_INVITE_SECRET") or hmac.new(
+        token.encode(), b"mnem-intake-invite-v1", sha256).hexdigest()
+    store = GcsStore(bucket, prefix=os.environ.get("INTAKE_PREFIX", "intake"))
+    directory = directory_from_env(os.environ)
+
+    def _sr25519_verify(address: str, msg: bytes, sig: str) -> bool:
+        from substrateinterface import Keypair  # noqa: PLC0415 — live-only
+        try:
+            return Keypair(ss58_address=address).verify(msg, bytes.fromhex(sig.removeprefix("0x")))
+        except Exception:
+            return False
+
+    return create_app(store, custodian_token=token, verify=_sr25519_verify,
+                      invite_secret=invite_secret, directory=directory)

@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "hardware_wallet",
+  "description": "A hardware wallet sealing substrate keys (sudo/admin shares off-cloud, sealed-on a device).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["wallet_id", "model", "status"],
+  "properties": {
+    "wallet_id": { "type": "string" },
+    "model": { "type": "string", "description": "e.g. ledger-nano-s, trezor-model-t" },
+    "sealed_on": { "type": "string", "description": "machine_id / place ref the wallet is custodied at (custody edge)" },
+    "addresses": { "type": "array", "items": { "type": "string" }, "description": "substrate addresses whose keys are sealed in this wallet" },
+    "key_role": { "enum": ["sudo-share", "control", "operational", "scribe-admin", "custodian-admin"] },
+    "status": { "enum": ["active", "retired", "lost"] }
+  }
+}
