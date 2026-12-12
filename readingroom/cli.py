@@ -151,6 +151,11 @@ def doctor(args) -> int:
                 # operator cannot read past — there is nothing at the other end of a hash to be open.
                 facts.append({"fact": f"{name}.{k}", "value": str(v)})
 
+    # NOT A DOOR: which build this is (readingroom/_build.py, written by the build; a checkout is `source`)
+    from . import BUILD
+    facts.append({"fact": "version", "value": f"{BUILD['version']} ({BUILD['line']} line"
+                                              + (f", {BUILD['commit'][:12]})" if BUILD["commit"] else ")")})
+
     # NOT A DOOR either: whether a signed release is waiting. Said here so Claude can tell the person at the
     # start of a session; the update itself happens only on their press (or their yes, through the room).
     try:

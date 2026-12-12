@@ -99,14 +99,39 @@
     }).catch(function () { sec.hidden = true; });
   }
 
+  // THE BOOKS TABS (organization plan O11): Active is the namespace listing, which leaves archived books and
+  // namespaces out; Archived asks /api/archives/<a>/archived ONLY when its tab is clicked (archived.js), never on load.
+  var bookTab = 'active';
+  var openArchivedBooks = window.rrArchived.mount({archive: function () { return current; },
+                                                   path: function () { return '/'; },
+                                                   panel: $('holdings-archived'),
+                                                   shown: function () { return bookTab === 'archived'; }});
+  function showBookTab(tab) {
+    bookTab = tab;
+    document.querySelectorAll('#book-tabs button').forEach(function (b) {
+      b.setAttribute('aria-selected', String(b.dataset.btab === tab));
+    });
+    $('holdings-active').hidden = tab === 'archived';
+    $('holdings-archived').hidden = tab !== 'archived';
+    if (tab === 'archived') openArchivedBooks();     // the archived read: made on this click only
+  }
+  document.querySelectorAll('#book-tabs button').forEach(function (b) {
+    b.addEventListener('click', function () { showBookTab(b.dataset.btab); });
+  });
+
   function select(name) {
     current = name;
+    showBookTab('active');
     window.rrArchive = name; window.dispatchEvent(new Event('rr-archive'));   // the spine follows the selection
     $('arch-title').textContent = name;
     $('feed-link').href = '/feed/' + encodeURIComponent(name);
     $('mail-link').href = '/mailbox/' + encodeURIComponent(name);
+    $('machines-link').href = '/me/' + encodeURIComponent(name) + '/machines';
     $('ns-link').href = '/n/' + encodeURIComponent(name);
+    if (window.rrLoadNamespaceChoices) window.rrLoadNamespaceChoices(name);
     $('usage-link').href = '/usage/' + encodeURIComponent(name);
+    $('nfts-link').href = '/nfts/' + encodeURIComponent(name);
+    $('room-link').href = '/room/' + encodeURIComponent(name);
     // the mailbox badge: unread envelopes, and whether the principal book's root moved since the operator
     // last looked. `for=<archive>` is checked on arrival — switching archives mid-flight would otherwise
     // paint the previous archive's count under the new one's name.
@@ -181,6 +206,8 @@
         lab.title = st.identity; you.appendChild(lab); you.appendChild(document.createTextNode(' · '));
       }
       if (st.address) you.appendChild(window.chainText.address(st.address)); else you.appendChild(document.createTextNode('(no identity minted)'));
+      // a grant_balance ask funds the asker's own address: the form reads it from here
+      if ($('req-identity')) $('req-identity').dataset.address = st.address || '';
       you.appendChild(document.createTextNode(' · ' + (st.step || '')));
       var prof = document.createElement('a'); prof.className = 'hash'; prof.href = '/profile/' + encodeURIComponent(current);
       prof.textContent = 'profile →'; you.appendChild(document.createTextNode(' · ')); you.appendChild(prof);
@@ -408,7 +435,13 @@
     open.className = 'hash';
     open.href = '/browse/' + encodeURIComponent(current) + '/' + encodeURIComponent(bk.uuid);
     open.textContent = bk.label || bk.uuid;
-    tr.appendChild(td(open));
+    var nameCell = td(open);
+    if (window.rrStar && bk.held !== false && bk.channel != null) {
+      nameCell.insertBefore(document.createTextNode(' '), open);
+      nameCell.insertBefore(window.rrStar.button(current, bk.uuid, window.rrStar.stateIn(starred, bk.uuid), null),
+                            nameCell.firstChild);
+    }
+    tr.appendChild(nameCell);
     tr.appendChild(td(bk.channel != null ? window.chainText.channel(bk.channel) : '—'));
     var meta = document.createElement('span');
     if (bk.role) meta.appendChild(chip(bk.role));
@@ -430,7 +463,14 @@
     // operator holds no key for; this is the copy `DeploymentDeliverer` sealed into their own book, so
     // the endpoint here is the operator's own to read. Drawn on the row because the row is where the
     // question is asked — "this code, is it up, and where?".
-    var dep = bk.project_uuid ? running[bk.project_uuid + '/' + bk.uuid] : null;
+    // A row the namespace service has already answered for (`services` present) shows ONLY those copies: they are
+    // gated on a seat the chain proved, so a removed seat hides the service. The older project-keyed read below is
+    // for rows that carry no answer.
+    var dep = bk.services === undefined && bk.project_uuid ? running[bk.project_uuid + '/' + bk.uuid] : null;
+    if (bk.services !== undefined && window.rrServices && bk.role !== 'volume') {
+      var sl = window.rrServices.list(bk);
+      if (sl.firstChild) { meta.appendChild(document.createTextNode(' ')); meta.appendChild(sl); }
+    }
     if (dep && !dep.unreadable) {
       var st = String(dep.status || 'unknown');
       meta.appendChild(chip(st, st === 'running' ? 'ok' : (st === 'stopped' ? 'warn' : 'pending')));
@@ -659,6 +699,16 @@
     return m;
   }
 
+  // STARRED BOOKS (lists plan, L2): the set, read once per draw. A failed read (null) or a star record that could
+  // not be read draws the toggle as a disabled "?" — unknown, never a hollow ☆ that could star a book twice
+  var starred = null;
+  function loadStarred() {
+    var want = current;
+    starred = null;           // never another archive's set while this one is read (a quick A → B → C switch)
+    if (!window.rrStar) return Promise.resolve();
+    return window.rrStar.load(want).then(function (s) { if (current === want) starred = s; });
+  }
+
   function loadVocabulary() {
     return fetch('/api/requests/vocabulary').then(parse)
       .then(function (r) { serviceKinds = (r.ok && r.j && r.j.service_kinds) || []; })
@@ -677,6 +727,7 @@
       loadDeployments(),
       loadVocabulary(),
       loadDriveSetting(),
+      loadStarred(),
     ]).then(function (both) {
       var r = both[0];
       host.textContent = '';
@@ -689,79 +740,101 @@
       var h = r.j;
       offeredApexes = (h.offered && h.offered.apexes) || [];
       $('holdings-note').textContent = h.note || '';
+      // "TRY MNEMBYTE" (hosting design §1a): the room decided from the seats it just read; this only draws it
+      if (window.rrMnembyteOffer && $('mnembyte-offer')) window.rrMnembyteOffer.render($('mnembyte-offer'), h.mnembyte_offer);
       // any held book without its key → one collection attempt (a re-render after it, never a loop)
       if (tryCollect !== false) {
         var keyless = [].concat.apply([], (h.projects || []).map(function (p) { return p.books || []; })
+                                          .concat((h.in_namespace || []).map(function (g) { return g.books || []; }))
                                           .concat((h.ungrouped || []).map(function (g) { return g.books || []; })))
           .some(function (bk) { return bk.has_key === false; });
         if (keyless) collectKeys();
       }
-      var off = h.offered || {};
-      // a share names a project by uuid; the whoami by id. `offered.projects` carries both once the
-      // room resolved them, so an offered book can find the group its project already has.
-      var idOfUuid = {}, uuidOfId = {};
-      (off.projects || []).forEach(function (p) {
-        if (p.project_id) { idOfUuid[p.project_uuid] = p.project_id; uuidOfId[p.project_id] = p.project_uuid; }
-      });
-      var groups = {};    // project_id -> {slot, books, offered}
-      (h.projects || []).forEach(function (p) { groups[p.project_id] = { slot: p, books: (p.books || []).slice(), offered: false }; });
-      (off.projects || []).forEach(function (p) {
-        if (p.joined) return;
-        var id = p.project_id || p.project_uuid;
-        if (!groups[id]) groups[id] = { slot: { project_id: id, project_uuid: p.project_uuid, display: p.display, roles: [] }, books: [], offered: true };
-      });
-      var loose = [];
-      (off.books || []).forEach(function (b) {
-        if (b.held) return;
-        var id = idOfUuid[b.project_uuid] || b.project_uuid;
-        var row = { uuid: b.book_uuid, channel: b.channel_id, label: b.purpose || b.book_uuid, has_key: false, held: false, via: 'shared by your custodian' };
-        if (id && groups[id]) groups[id].books.push(row);
-        else if (id) groups[id] = { slot: { project_id: id, project_uuid: b.project_uuid, roles: [] }, books: [row], offered: true };
-        else loose.push(b);
-      });
-      Object.keys(groups).sort().forEach(function (id) {
-        var g = groups[id], p = g.slot, puuid = p.project_uuid || uuidOfId[p.project_id];
-        var note = document.createElement('span'); note.className = 'note mono';
+      // BOOKS BY NAMESPACE (organization plan O17: no roles, no projects as a grouping). `by_namespace` is the same
+      // tree /n/ reads: each group a namespace, each row the person's own SEAT (actant or listener) read from the
+      // chain, and archived books and namespaces left out (O11) — the Archived tab lists them, only when clicked.
+      var bn = h.by_namespace;
+      if (!bn) {
+        var miss = document.createElement('p'); miss.className = 'note danger mono';
+        miss.textContent = 'could not group your books by namespace' + (h.by_namespace_error ? ': ' + h.by_namespace_error : '');
+        host.appendChild(miss);
+        bn = { groups: [], unread: [] };
+      }
+      if (bn.source === 'records' && bn.note) {
+        var src = document.createElement('p'); src.className = 'note';
+        src.textContent = 'The chain could not be read here, so books are placed only where a record names their namespace, ' +
+                          'and seats are not shown: ' + bn.note;
+        host.appendChild(src);
+      }
+      // THE HOME LISTS THE NAMESPACES YOU ARE SEATED IN, starred first (design: namespaces-and-services §1, §3). A
+      // namespace is a place that holds namespaces and books; a seat on it covers everything below, so its page
+      // (`/n/…`) is the working view. A star is a record in your principal book (staged, not pushed).
+      if (!(bn.groups || []).length && !(bn.unconfirmed || []).length && bn.source !== 'records') {
+        var none = document.createElement('p'); none.className = 'note';
+        none.textContent = 'You are not seated in any namespace in this archive yet. A namespace shows here once an ' +
+                           'invite or the custodian seats your address on it.';
+        host.appendChild(none);
+      }
+      if (bn.starred_known === false && (bn.groups || []).length) {
+        var sk = document.createElement('p'); sk.className = 'note';
+        sk.textContent = 'Your stars could not be read, so nothing is sorted by them and the star buttons are off.';
+        host.appendChild(sk);
+      }
+      (bn.groups || []).forEach(function (g) {
         var actions = [];
-        if (g.offered || p.from_share) {
-          var params = {}; if (puuid) params.project_uuid = puuid; if (p.project_id && p.project_id !== puuid) params.project_id = p.project_id;
-          actions.push(projectAsk('join_project', puuid || p.project_id, params, 'join', note));
+        var nl = document.createElement('a'); nl.className = 'hash';
+        nl.href = '/n/' + encodeURIComponent(current) + g.path.split('/').map(encodeURIComponent).join('/');
+        nl.textContent = 'open the namespace →';
+        actions.push(nl);
+        var counts = g.counts || {};
+        var sub = (counts.namespaces ? counts.namespaces + ' namespace' + (counts.namespaces === 1 ? '' : 's') + ' below' : '');
+        var box = group('namespace · ' + g.path, sub,
+                        g.books || [], function (bk) { return bk.seat ? 'your seat: ' + bk.seat : (bk.seat_known ? 'no seat' : ''); },
+                        [], actions);
+        var gh = box.firstChild;
+        if (g.seat) { gh.insertBefore(chip('your seat: ' + g.seat, g.seat === 'actant' ? 'ok' : ''), gh.children[1] || null); }
+        if (window.rrStar && g.named !== false && g.channel != null) {
+          var note = document.createElement('span'); note.className = 'note mono';
+          gh.insertBefore(window.rrStar.namespaceButton(current, g.path, bn.starred_known === false ? null : !!g.starred, note),
+                          gh.children[1] || null);
+          gh.appendChild(note);
         }
-        if (puuid) actions.push(projectAsk('discover', puuid, { scope: 'books', project_uuid: puuid }, 'which books?', note));
-        actions.push(note);
-        var title = 'project · ' + (p.display && p.display !== p.project_id ? p.display + ' · ' : '') + (p.project_id || '');
-        // A deployment is filed under the PROJECT's uuid, which the group carries and the book row does
-        // not — stamp it on each row so the row can find its own service without a second lookup.
-        (g.books || []).forEach(function (bk) { if (p.project_uuid) bk.project_uuid = p.project_uuid; });
-        host.appendChild(group(title,
-                               g.offered ? 'shared by your custodian — you are not on this project yet'
-                                 : p.from_share ? 'placed by a curated share — you are not on this project'
-                                 : ((p.roles || []).length ? '' : 'on this project, no role recorded'),
-                               g.books,
-                               function (bk) { return bk.via || ''; },
-                               p.roles || [],
-                               actions));
-        if (g.offered) { var lastHead = host.lastChild.firstChild; lastHead.insertBefore(chip('not joined', 'pending'), lastHead.children[1] || null); }
+        host.appendChild(box);
       });
+      // SEATS NOT CONFIRMED: a record or an invite names these, the chain did not say you hold a seat. No seat chip, no star.
+      (bn.unconfirmed || []).forEach(function (u) {
+        var al = document.createElement('a'); al.className = 'hash';
+        al.href = '/n/' + encodeURIComponent(current) + u.path.split('/').map(encodeURIComponent).join('/');
+        al.textContent = 'open the namespace →';
+        host.appendChild(group('seat not confirmed · ' + u.path,
+                               u.invited_as ? 'an invite named this namespace (as ' + u.invited_as + '); the chain was not asked' :
+                                              'you hold books recorded here; the chain was not read',
+                               u.books || [], function (bk) { return bk.why || ''; }, [], [al]));
+      });
+      if ((bn.other || []).length) {
+        host.appendChild(group('other books you hold', 'a seat on the book, not on its namespace — or in no namespace',
+                               bn.other, function (bk) { return bk.why || ''; }));
+      }
+      if ((bn.unread || []).length) {
+        host.appendChild(group('not placed', 'the chain was not read for these and no record names their namespace',
+                               bn.unread, function (bk) { return bk.why || ''; }));
+      }
+      // what was SHARED with you and is not held: shown apart, so the listing never implies possession
+      var off = h.offered || {};
       var ob = $('offered-body'), any = false;
       ob.textContent = '';
-      loose.forEach(function (b) {
+      (off.books || []).forEach(function (b) {
+        if (b.held) return;
         any = true;
         var row = document.createElement('p'); row.className = 'note mono';
         row.appendChild(document.createTextNode('book '));
         row.appendChild(chip('not held', 'pending'));
-        row.appendChild(document.createTextNode(' ' + b.book_uuid));
+        row.appendChild(document.createTextNode(' ' + (b.purpose ? b.purpose + ' · ' : '') + b.book_uuid +
+                                                (b.channel_id != null ? ' · ch' + b.channel_id : '')));
         ob.appendChild(row);
       });
       $('offered').hidden = !any;
       $('offered-mail').href = '/mailbox/' + encodeURIComponent(current);
-      (h.ungrouped || []).forEach(function (g) {
-        host.appendChild(group(g.purpose === 'not recorded' ? 'project not recorded' : g.purpose,
-                               g.purpose === 'not recorded'
-                                 ? 'nothing has told this room which project these belong to'
-                                 : 'by the purpose your custodian recorded',
-                               g.books || []));
-      });
     });
   }
 
@@ -922,146 +995,133 @@
   }
 
 
-  // the request form shows only the fields the chosen kind can use. A `discover` ask has NO target of
-  // its own — the server derives it from the scope (physical.requests.discover_target), because the
-  // target seeds the request uuid and a free one files the same question as several rows to curate.
-  // the closed vocabularies come from the validators that will refuse anything else, so the selects
-  // can never drift from what build_request accepts
+  // the request form shows only the fields the chosen kind can use. The kinds it files are namespace and book
+  // asks (create_book, create_namespace, grant_balance, archive, activate); the old project asks and the
+  // discovery ask are no longer filed from here — the room still READS them in the history and inbox.
+  // The closed vocabulary comes from the validators that will refuse anything else, so the form can never
+  // drift from what build_request accepts
   // one uuid shape for every form that has to tell a uuid from a name
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  // a namespace path as the archivist names one (app_registry.validate_namespace_path): /seg[/seg…], at most 8,
+  // lowercase [a-z0-9-], none all digits — checked here so a typo is refused before the chain is dialled
+  var NS_PATH = /^(\/(?![0-9]+(\/|$))[a-z0-9][a-z0-9-]*){1,8}$/;
+  var NS_SHAPE = 'a namespace is a path like /team or /team/events — lowercase letters, digits and dashes';
+  // /n/ pages link here with ?ask=<kind>&namespace=<path> ("New namespace", "New book"): the form
+  // opens on that kind with the namespace filled in, and nothing is filed until the person submits it
+  function prefillFromLink() {
+    var q = new URLSearchParams(location.search), ask = q.get('ask'), ns = q.get('namespace') || '';
+    var f = $('request-form');
+    if (!ask || !f) return;
+    var opt = Array.prototype.filter.call(f.kind.options, function (o) { return o.value === ask && !o.disabled; })[0];
+    if (!opt) return;
+    f.kind.value = ask;
+    if (ask === 'create_book') $('req-cb-namespace').value = ns;
+    if (ask === 'create_namespace') $('req-cn-path').value = ns && ns !== '/' ? ns.replace(/\/+$/, '') + '/' : '/';
+    // the Archived tab's "Activate" (archived.js): the book or namespace is filled in, the reason is the person's
+    if (LC_KINDS.indexOf(ask) >= 0) {
+      $('req-lc-scope').value = q.get('scope') === 'namespace' ? 'namespace' : 'book';
+      $('req-lc-key').value = q.get('key') || '';
+    }
+    syncRequestForm();
+    f.scrollIntoView({ block: 'start' });
+  }
 
-  var NP = ['req-np-display', 'req-np-id', 'req-np-role', 'req-np-source', 'req-np-template',
-            'req-np-fork-book', 'req-np-fork-ch'];
-  var CB = ['req-cb-label', 'req-cb-project', 'req-cb-purpose'];
+  var CB = ['req-cb-label', 'req-cb-namespace', 'req-cb-purpose'];
+  var CN = ['req-cn-path', 'req-cn-display'];
+  // archive / activate a BOOK or a NAMESPACE (organization plan O17, archivist R3): target = the book uuid or the
+  // namespace path; params exactly {scope, book_uuid | path, reason}
+  var LC_KINDS = ['archive', 'activate'];
+  var LC = ['req-lc-scope', 'req-lc-key', 'req-lc-reason'];
+  // D7: a book in a namespace may belong to no project — but only where the vendored validator accepts it.
+  // The vocabulary asks the validator; until it says yes, the project stays required on this form.
+  var cbProjectOptional = false;
+  // the namespaces records have named on THIS archive: the pickers' choices (a typed path is still accepted)
+  window.rrLoadNamespaceChoices = function (archive) {
+    fetch('/api/requests/vocabulary?archive=' + encodeURIComponent(archive)).then(parse).then(function (r) {
+      var list = $('req-ns-list'); list.textContent = '';
+      ((r.ok && r.j.namespaces) || []).forEach(function (ns) {
+        var o = document.createElement('option'); o.value = ns; list.appendChild(o);
+      });
+    }).catch(function () {});
+  };
   fetch('/api/requests/vocabulary').then(parse).then(function (r) {
     if (!r.ok) return;
-    (r.j.roles || []).forEach(function (role) {
-      ['req-np-role', 'req-jp-role'].forEach(function (id) {
-        var o = document.createElement('option'); o.value = role; o.textContent = 'role: ' + role;
-        $(id).appendChild(o);
-      });
+    cbProjectOptional = r.j.create_book_project_optional === true;
+    // create_namespace is offered only when the validator that will judge it knows the kind
+    var cnOpt = $('req-kind-create-namespace');
+    var knowsCn = (r.j.kinds || []).indexOf('create_namespace') >= 0;
+    cnOpt.hidden = !knowsCn; cnOpt.disabled = !knowsCn;
+    // archive / activate, likewise: only when the vendored validator knows them (archivist R3)
+    [['archive', 'req-kind-archive'], ['activate', 'req-kind-activate']].forEach(function (k) {
+      var knows = (r.j.kinds || []).indexOf(k[0]) >= 0;
+      $(k[1]).hidden = !knows; $(k[1]).disabled = !knows;
     });
-    (r.j.codebook_sources || []).forEach(function (src) {
-      var o = document.createElement('option'); o.value = src;
-      var SRC_LABEL = { empty: 'start empty', template: 'from a template', fork: 'fork an existing book' };
-      o.textContent = 'code book: ' + (SRC_LABEL[src] || src);   // an unknown source wears its own name, never another's
-      $('req-np-source').appendChild(o);
-    });
+    syncRequestForm();
+    prefillFromLink();
   }).catch(function () {});
 
   function syncRequestForm() {
-    var f = $('request-form'), kind = f.kind.value, discover = kind === 'discover', np = kind === 'new_project', jp = kind === 'join_project';
-    var cb = kind === 'create_book';
-    var scope = $('req-scope'), project = $('req-project'), target = $('req-target'), params = $('req-params');
+    var f = $('request-form'), kind = f.kind.value;
+    var cb = kind === 'create_book', gb = kind === 'grant_balance', cn = kind === 'create_namespace';
+    var lc = LC_KINDS.indexOf(kind) >= 0;
+    var target = $('req-target'), params = $('req-params');
     // `hidden` is presentational — only `disabled` keeps a control OUT of the submission, and a field
     // the chosen kind cannot use must not ride in a governance record even inertly
     function show(node, on) { node.hidden = !on; node.disabled = !on; }
-    show(scope, discover); show(project, discover && scope.value === 'books');
     show(target, false);                       // every kind here derives its target from its own fields
-    show($('req-jp-project'), jp); show($('req-jp-role'), jp);
     CB.forEach(function (id) { show($(id), cb); });
-    $('req-cb-label').required = cb; $('req-cb-project').required = cb;
+    show($('req-gb-mai'), gb); $('req-gb-mai').required = gb;
+    $('req-amount').disabled = !gb;            // machine-filled from the MAI field on submit; never typed
+    CN.forEach(function (id) { show($(id), cn); });
+    LC.forEach(function (id) { show($(id), lc); $(id).required = lc; });
+    $('req-lc-note').hidden = !lc;
+    ['req-cn-sealed', 'req-cn-admin'].forEach(function (id) { $(id).disabled = !cn; });
+    ['req-cn-sealed-row', 'req-cn-admin-row', 'req-cn-note'].forEach(function (id) { $(id).hidden = !cn; });
+    $('req-cn-path').required = cn; $('req-cn-display').required = cn;
+    $('req-cb-label').required = cb;
+    $('req-cb-namespace').required = cb;      // a book is placed by its namespace; there is no project to name
+    $('req-cb-noproject-note').hidden = !(cb && cbProjectOptional);
+    $('req-cb-project-required-note').hidden = !(cb && !cbProjectOptional);
     // "Connect it to the drive" only where it can mean something: a drive is set and connect_drive is known
     var drv = cb && !!driveInfo.url && driveInfo.connect;
     $('req-cb-drive-row').hidden = !drv; $('req-cb-drive').disabled = !drv; $('req-cb-drive-note').hidden = !drv;
     if (!drv) $('req-cb-drive').checked = false;
-    var src = $('req-np-source').value;
-    NP.forEach(function (id) { show($(id), np); });
-    // the note follows the template field in BOTH directions — hidden when the kind changes away, not
-    // only when the source does
-    show($('req-np-template-note'), np && src === 'template');
-    if (np) {
-      show($('req-np-template'), src === 'template');
-      show($('req-np-fork-book'), src === 'fork'); show($('req-np-fork-ch'), src === 'fork');
-    }
-    // `params` is the PAYLOAD, not an input this kind cannot use: for a discover ask the form fills it
-    // from the scope fields, so it is hidden but must stay ENABLED — a disabled control is left out of
-    // the FormData, which is why a discover ask reached the server with no params at all and was refused.
-    // A new_project ask fills it the same way, from its own fields.
+    // `params` is the PAYLOAD, not an input this kind cannot use: the form fills it from the kind's own
+    // fields, so it is hidden but must stay ENABLED — a disabled control is left out of the FormData.
     params.hidden = true; params.disabled = false;
-    target.required = false; project.required = discover && scope.value === 'books';
-    $('req-np-display').required = np; $('req-np-fork-book').required = np && src === 'fork';
+    target.required = false;
     target.placeholder = kind === 'message' ? 'subject' : kind === 'grant_read' || kind === 'grant_write' ? 'book uuid to read/write' : 'target';
     params.placeholder = kind === 'message' ? 'params JSON — {"body": "your message"}' : 'params JSON (optional)';
   }
   $('request-form').kind.addEventListener('change', syncRequestForm);
-  $('req-scope').addEventListener('change', syncRequestForm);
-  $('req-np-source').addEventListener('change', syncRequestForm);
   syncRequestForm();
   $('request-form').addEventListener('submit', function (e) {
     var f = e.target;
-    if (f.kind.value === 'join_project') {
-      // the project by id OR uuid (a share gives the uuid; a name you know gives the id); the target is
-      // whichever was named, the way the operator skill files it. Blank = the personal default project.
-      var ref = f.jp_project.value.trim(), jq = {};
-      var isUuid = UUID.test(ref);
-      if (ref) { if (isUuid) jq.project_uuid = ref; else jq.project_id = ref; }
-      if (f.jp_role.value) jq.role = f.jp_role.value;
-      f.params.value = Object.keys(jq).length ? JSON.stringify(jq) : '';
-      f.target.value = ref || 'personal'; f.target.disabled = false;
-      f.jp_project.disabled = true; f.jp_role.disabled = true;
-      setTimeout(function () { f.params.value = ''; syncRequestForm(); }, 0);
-      return;
-    }
-    if (f.kind.value === 'new_project') {
-      // the NAME is the subject (target) and travels as params.display — the shape the operator skill
-      // files (`--target "<name>" --params '{"display": "<name>", "role": "owner"}'`). Only what the
-      // operator actually chose is sent: every new_project param is optional, and an empty string is
-      // not "unset" to a strict validator. The knob fields then leave the submission, since their
-      // content now lives inside params and a governance record carries no field nothing reads.
-      // what the validator would refuse is refused HERE, before a dep dir is built and the chain is
-      // dialled for a typo in a field labelled optional. `required` does not trim, so a blank name
-      // would otherwise reach the server as display:"" plus an empty target and come back with a
-      // refusal that talks about a book uuid.
-      var name = f.np_display.value.trim(), q = {}, chan = f.np_source_channel.value.trim();
-      function refuse(msg) {
-        e.preventDefault(); e.stopImmediatePropagation();
-        say('request-form', msg, true);
-      }
-      if (!name) return refuse('a new project needs a name — it is the subject of the ask');
-      q.display = name;
-      if (f.np_project_id.value.trim()) q.project_id = f.np_project_id.value.trim();
-      if (f.np_role.value) q.role = f.np_role.value;
-      if (f.np_source.value) {
-        q.codebook_source = f.np_source.value;
-        if (q.codebook_source === 'template') {
-          var tid = f.np_template_id.value.trim();
-          // a template id NAMES a `bootstrap_template` record the custodian filed in their inventory —
-          // it is not a book. A book uuid typed here reaches the custodian as `no active
-          // bootstrap_template '<uuid>' filed`, which reads like the book is missing when what the
-          // operator meant was "start from THAT book" — which is the fork source. (live, 2026-09-12)
-          if (UUID.test(tid)) {
-            return refuse('that is a book uuid, and a template id is a name your custodian registered ' +
-                          '(“starter”, say). To start from that book, choose “fork an existing book” ' +
-                          'and paste the uuid there.');
-          }
-          if (tid) q.template_id = tid;
-        }
-        if (q.codebook_source === 'fork') {
-          if (!f.np_source_book.value.trim()) return refuse('forking needs the uuid of the book to fork');
-          q.source_book_uuid = f.np_source_book.value.trim();
-          // the validator wants an int; Number("ch9") is NaN, which JSON writes as null, and 9.5 is
-          // not an int either — both would be refused only after the round trip
-          if (chan && !/^\d+$/.test(chan)) return refuse('the fork channel is a whole number, e.g. 11');
-          if (chan) q.source_channel_id = parseInt(chan, 10);
-        }
-      }
-      f.params.value = JSON.stringify(q); f.target.value = name; f.target.disabled = false;
-      NP.forEach(function (id) { $(id).disabled = true; });
-      setTimeout(function () { f.params.value = ''; syncRequestForm(); }, 0);   // machine-filled: spent once read
+    if (f.kind.value === 'grant_balance') {
+      var mai = f.gb_mai.value.trim(), plancks = window.mai.toPlancks(mai);
+      var mine = ($('req-identity').dataset.address || '').trim();
+      function stop(msg) { e.preventDefault(); e.stopImmediatePropagation(); say('request-form', msg, true); }
+      if (!plancks) return stop('how many MAI — a number above nothing, such as 2 or 0.5 (at most 12 decimal places)');
+      if (!mine) return stop('this room has no address for you on this archive yet — finish joining first');
+      f.amount.value = plancks; f.amount.disabled = false;
+      f.target.value = mine; f.target.disabled = false;
+      f.gb_mai.disabled = true;
+      setTimeout(function () { f.amount.value = ''; syncRequestForm(); }, 0);
       return;
     }
     if (f.kind.value === 'create_book') {
-      // the NAME is the subject (target); the project (by id or uuid) is required by the validator; the drive
-      // box adds `drive: true`. Only what was chosen is sent, and the knob fields leave the submission.
-      var bookName = f.cb_label.value.trim(), proj = f.cb_project.value.trim(), purpose = f.cb_purpose.value.trim(), cq = {};
-      if (!bookName || !proj) {
-        e.preventDefault(); e.stopImmediatePropagation();
-        say('request-form', !bookName ? 'a new book needs a name — it is the subject of the ask'
-                                      : 'a book belongs to a project — name it by id or uuid', true);
-        return;
-      }
-      if (UUID.test(proj)) cq.project_uuid = proj; else cq.project_id = proj;
+      // the NAME is the subject (target); the NAMESPACE is where the book goes (params.namespace). No project is
+      // named: projects are replaced by namespaces. The drive box adds `drive: true`. Only what was chosen is sent,
+      // and the knob fields leave the submission. An archive whose validator still demands a project
+      // (`cbProjectOptional` false) is told so rather than filed a book it would refuse.
+      var bookName = f.cb_label.value.trim(), purpose = f.cb_purpose.value.trim(), cq = {};
+      var cbNs = f.cb_namespace.value.trim();
+      function cbRefuse(msg) { e.preventDefault(); e.stopImmediatePropagation(); say('request-form', msg, true); }
+      if (!bookName) return cbRefuse('a new book needs a name — it is the subject of the ask');
+      if (!cbNs) return cbRefuse('a new book names the namespace it goes in — e.g. /team');
+      if (!NS_PATH.test(cbNs)) return cbRefuse(NS_SHAPE);
+      if (!cbProjectOptional) return cbRefuse('this archive still asks every book for a project, which this room no longer files — ask your custodian to update the archive');
+      cq.namespace = cbNs;
       if (purpose) cq.purpose = purpose;
       if (!$('req-cb-drive').disabled && $('req-cb-drive').checked) {
         // a book on mnemdrive is an ask in someone's name: the room checks it is still the one this page read
@@ -1077,20 +1137,36 @@
       setTimeout(function () { f.params.value = ''; $('req-cb-drive').checked = false; syncRequestForm(); }, 0);
       return;
     }
-    if (f.kind.value !== 'discover') return;
-    // build the discover params from the scope fields so the user never types the JSON by hand, then
-    // fold those fields OUT of the submission: their content now lives inside `params`, and a governance
-    // record should carry no field nothing reads
-    var p = { scope: f.scope.value }; if (p.scope === 'books') p.project_uuid = f.project_uuid.value.trim();
-    f.params.value = JSON.stringify(p); f.target.value = '';
-    f.scope.disabled = true; f.project_uuid.disabled = true;
-    // restore the fields once the FormData has been read — and SPEND the machine-filled params. `params`
-    // is part of build_request's uuid seed and the grant kinds have no closed-params wall, so a
-    // grant_write filed carrying a leftover {"scope":"projects"} (or a new_project's {"display":…})
-    // gets a uuid no correctly filed identical ask can supersede: a second indistinguishable row in
-    // the custodian's queue. Clearing what this handler wrote, rather than sniffing its shape on the
-    // way out, is what keeps the next machine-filled kind from re-opening the hole.
-    setTimeout(function () { f.params.value = ''; syncRequestForm(); }, 0);
+    if (f.kind.value === 'create_namespace') {
+      // target = the new path; params are EXACTLY {display, sealed, admin} — the validator's closed set
+      var cnPath = f.cn_path.value.trim(), cnName = f.cn_display.value.trim();
+      function cnRefuse(msg) { e.preventDefault(); e.stopImmediatePropagation(); say('request-form', msg, true); }
+      if (!NS_PATH.test(cnPath)) return cnRefuse(NS_SHAPE);
+      if (!cnName) return cnRefuse('a namespace needs a name people read — e.g. Team events');
+      f.params.value = JSON.stringify({ display: cnName, sealed: $('req-cn-sealed').checked, admin: $('req-cn-admin').checked });
+      f.target.value = cnPath; f.target.disabled = false;
+      CN.forEach(function (id) { $(id).disabled = true; });
+      $('req-cn-sealed').disabled = true; $('req-cn-admin').disabled = true;
+      setTimeout(function () { f.params.value = ''; $('req-cn-sealed').checked = false; $('req-cn-admin').checked = false; syncRequestForm(); }, 0);
+      return;
+    }
+    if (LC_KINDS.indexOf(f.kind.value) >= 0) {
+      // target = the book uuid or the namespace path; params EXACTLY {scope, book_uuid | path, reason} — the
+      // validator's closed set. The reason is kept in the history and the namespace's members read it.
+      var lcScope = f.lc_scope.value, lcKey = f.lc_key.value.trim(), lcWhy = f.lc_reason.value.trim();
+      function lcRefuse(msg) { e.preventDefault(); e.stopImmediatePropagation(); say('request-form', msg, true); }
+      if (lcScope === 'book' && !UUID.test(lcKey)) return lcRefuse('name the book by its uuid');
+      if (lcScope === 'namespace' && !NS_PATH.test(lcKey)) return lcRefuse(NS_SHAPE);
+      if (!lcWhy) return lcRefuse('say why — the reason is kept, and the namespace\'s members read it');
+      if (lcWhy.length > 500) return lcRefuse('a reason is at most 500 characters');
+      var lcParams = { scope: lcScope, reason: lcWhy };
+      if (lcScope === 'book') lcParams.book_uuid = lcKey; else lcParams.path = lcKey;
+      f.params.value = JSON.stringify(lcParams);
+      f.target.value = lcKey; f.target.disabled = false;
+      LC.forEach(function (id) { $(id).disabled = true; });
+      setTimeout(function () { f.params.value = ''; syncRequestForm(); }, 0);
+      return;
+    }
   }, true);   // capture: the DOM dispatches the target node in BOTH passes and filters by the capture
               // flag, so this runs before wire()'s bubbling handler reads the FormData — by spec, not
               // by registration order

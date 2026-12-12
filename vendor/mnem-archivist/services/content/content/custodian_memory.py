@@ -32,6 +32,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
 from uuid import UUID, uuid5
 
+from .instants import _ISO_RE, parse_instant  # noqa: F401 — their home is the leaf
 from .schema import validate_yobj_strict
 
 STORY_YTYPE = "/ytypes/concierge_story/"
@@ -50,7 +51,6 @@ CHARS_PER_WORD = 12                # a character cap beside every word cap: one 
 _LIST_ITEMS = 30
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_ISO_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z")       # fullmatch only
 _UUID_NS = UUID("4a1d6e83-2f5c-4b9e-8d07-6c3e1a9f5b24")
 
 
@@ -144,14 +144,6 @@ def _items(values: Optional[Iterable[str]], what: str) -> list:
     for line in out:
         _bounded(line, LINE_WORDS, f"a line of {what}")
     return out
-
-
-def parse_instant(s: str) -> datetime:
-    """An ISO 8601 UTC instant (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) as an aware datetime, or ValueError — the
-    pattern AND the calendar (`2026-02-30`, `T25:00`, a trailing newline are all refused)."""
-    if not isinstance(s, str) or not _ISO_RE.fullmatch(s):
-        raise ValueError(f"an ISO 8601 UTC instant (YYYY-MM-DDTHH:MM:SSZ), got {s!r}")
-    return datetime.fromisoformat(s[:-1]).replace(tzinfo=timezone.utc)
 
 
 def instant_of(value) -> Optional[datetime]:

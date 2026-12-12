@@ -43,6 +43,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _namespace_of(project: dict) -> dict:
+    """`{"namespace": path}` when a project entry names the namespace it lives in (whoami 2.2.0, YIP-0037), else
+    {} — absent is unknown, never the root, so nothing is filled in."""
+    ns = project.get("namespace")
+    return {"namespace": ns} if isinstance(ns, str) and ns.startswith("/") and ns != "/" else {}
+
+
 def _name(doc: dict) -> Optional[str]:
     full = doc.get("full_name")
     if isinstance(full, str) and full.strip():
@@ -68,7 +75,8 @@ def summary(doc: Optional[dict], address: Optional[str] = None) -> Optional[dict
     for p in doc.get("projects") or []:
         if isinstance(p, dict) and p.get("project_id"):
             projects.append({"project_id": str(p["project_id"]),
-                             "roles": [str(r) for r in (p.get("roles") or []) if isinstance(r, str)]})
+                             "roles": [str(r) for r in (p.get("roles") or []) if isinstance(r, str)],
+                             **_namespace_of(p)})
     return {"kind": "identity", "handle": doc.get("handle"), "display_name": _name(doc),
             "first_name": doc.get("first_name"), "last_name": doc.get("last_name"),
             "address": address if mine else None, "address_status": mine.get("status"),
@@ -232,7 +240,8 @@ def whoami_summary(whoami: Optional[dict]) -> Optional[dict]:
     for p in whoami.get("projects") or []:
         if isinstance(p, dict) and p.get("project_id"):
             projects.append({"project_id": str(p["project_id"]),
-                             "roles": [str(r) for r in (p.get("roles") or []) if isinstance(r, str)]})
+                             "roles": [str(r) for r in (p.get("roles") or []) if isinstance(r, str)],
+                             **_namespace_of(p)})
     return {"address": whoami.get("operator_address"),
             "principal_book": pb.get("uuid") or pb.get("book"), "principal_channel": pb.get("channel"),
             "projects": projects, "seated_at": whoami.get("seated_at"), "updated_at": whoami.get("updated_at")}

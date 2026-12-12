@@ -153,14 +153,16 @@ def _created_kind(ask: dict) -> str:
 
 def _params_facts(params: Optional[str]) -> dict:
     """What a created book's ask named that its reply will not: `project_id` (or the older `project`),
-    `purpose`, and `drive: true` when it asked for the book on the drive. Empty when the params name none."""
+    `purpose`, the `namespace` it asked the book (or project) into, and `drive: true` when it asked for the book
+    on the drive. Empty when the params name none."""
     try:
         obj = json.loads(params) if params else {}
     except (ValueError, TypeError):
         return {}
     if not isinstance(obj, dict):
         return {}
-    out = {"project_id": obj.get("project_id") or obj.get("project"), "purpose": obj.get("purpose")}
+    out = {"project_id": obj.get("project_id") or obj.get("project"), "purpose": obj.get("purpose"),
+           "namespace": obj.get("namespace")}
     facts = {k: v for k, v in out.items() if isinstance(v, str) and v}
     if obj.get("drive") is True:      # a create_book asked to put the new book on the drive as it is made
         facts["drive"] = True
@@ -205,6 +207,9 @@ import threading
 #: for the whole window is enough. Re-entrant, so a window opened inside another on the same thread
 #: (nothing does today) cannot deadlock itself.
 _ENV_LOCK = threading.RLock()
+#: one lock per archive around a top-up's "already open?" check and its filing (BookService.file_request)
+_TOP_UP_LOCKS: dict = {}
+_TOP_UP_LOCKS_GUARD = threading.Lock()
 
 
 @contextlib.contextmanager
@@ -239,6 +244,36 @@ def _env_window_locked(window: dict):
                 os.environ[k] = old
 
 
+#: Seconds a namespace-tree chain read may wait on the node (BookService.namespace_reader).
+NAMESPACE_READ_TIMEOUT = 5.0
+
+
+def _namespace_path(value) -> bool:
+    """Is `value` a well-formed namespace path (`/team`, `/acme/press`)? The archivist's own rule
+    (`physical.app_registry.validate_namespace_path`), so a path the room shows is one a request can name."""
+    if not isinstance(value, str):
+        return False
+    try:
+        from physical.app_registry import validate_namespace_path
+        validate_namespace_path(value)
+    except Exception:  # noqa: BLE001 — malformed, or no validator: not a path the room can trust
+        return False
+    return True
+
+
+def _create_book_project_optional() -> bool:
+    """Does the vendored archivist's validator accept a `create_book` that names a namespace and NO project?
+    Asked of `build_request` itself with a well-formed probe, so the form's rule is the validator's rule and
+    flips on its own when the room re-vendors an archivist that loosens it."""
+    try:
+        from physical.requests import build_request
+        build_request("create_book", "probe", "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+                      created_at="2026-01-01T00:00:00Z", params={"namespace": "/probe"})
+    except Exception:  # noqa: BLE001 — refused (or no validator): the project stays required on the form
+        return False
+    return True
+
+
 def _entries(value) -> list:
     """The list inside a cached share field, or nothing.
 
@@ -267,6 +302,24 @@ def _is_request_book(info: dict) -> bool:
     trusts one and not the other would be inconsistent for no reason."""
     return str(info.get("label") or "").strip().lower().startswith("request book")
 
+
+
+def _request_amount(kind: str, amount) -> Optional[int]:
+    """The ask's `amount` in plancks (10**12 a MAI), for `grant_balance` (the sum to send) and `top_up` (the level
+    to fund to) only: the processor and the
+    custodian's console read the request's own `amount`, never a number inside `params` (A12 end-to-end run,
+    2026-12-05: a grant_balance with its amount in params could not be approved)."""
+    if amount in (None, ""):
+        return None
+    if kind not in ("grant_balance", "top_up"):
+        raise JoinError(f"only a grant_balance or top_up ask carries an amount, not a {kind}")
+    try:
+        value = int(str(amount).strip())
+    except ValueError:
+        raise JoinError("the amount is a whole number of plancks (10^12 a MAI)") from None
+    if value <= 0:
+        raise JoinError("the amount must be more than nothing")
+    return value
 
 class BookService:
     def __init__(self, data_dir: str, join: JoinService,
@@ -593,21 +646,27 @@ class BookService:
         KIND (code book / data book) and the operator's roles — as the holdings know them. The book uuid is
         an address, not a name; a header that leads with the project reads like the archive is organised,
         which it is. Unknown facts are None, never guessed: a book the whoami did not place under a project
-        keeps the uuid as its title."""
+        keeps the uuid as its title.
+
+        `namespace` is the namespace path the room has been TOLD the book sits in (an ask or a reply named it, or
+        the whoami names its project's namespace) — None when nothing said. A book in a namespace with no project
+        is a normal book (D7), so its header leads with the namespace, never with "project not recorded"."""
         try:
             h = self.holdings(archive)
         except Exception:  # noqa: BLE001 — the header is decoration; a holdings failure must not 500 the page
             h = {}
-        out = {"project_id": None, "project_uuid": None, "kind": None, "roles": [], "label": None}
+        out = {"project_id": None, "project_uuid": None, "kind": None, "roles": [], "label": None,
+               "namespace": None}
         for g in h.get("projects") or []:
             for b in g.get("books") or []:
                 if b.get("uuid") == book:
-                    out.update(project_id=g.get("project_id"), roles=list(g.get("roles") or []), label=b.get("label"))
+                    out.update(project_id=g.get("project_id"), roles=list(g.get("roles") or []), label=b.get("label"),
+                               namespace=b.get("namespace"))
         if out["label"] is None:
-            for g in h.get("ungrouped") or []:
+            for g in (h.get("in_namespace") or []) + (h.get("ungrouped") or []):
                 for b in g.get("books") or []:
-                    if b.get("uuid") == book:
-                        out["label"] = b.get("label")
+                    if b.get("uuid") == book and out["label"] is None:
+                        out.update(label=b.get("label"), namespace=b.get("namespace"))
         out["kind"] = _book_kind(out["label"])
         if out["project_id"]:
             try:
@@ -664,8 +723,11 @@ class BookService:
                 else:
                     whoami_stamp = {"principal_root": live_root, "fetched_at": _now(), "source": "live"}
                 for entry in (whoami or {}).get("projects") or []:
+                    # whoami 2.2.0: the namespace the project lives in, when the custodian recorded one
+                    ns = entry.get("namespace")
                     projects.append({"project_id": entry.get("project_id"),
-                                     "roles": list(entry.get("roles") or []), "books": []})
+                                     "roles": list(entry.get("roles") or []), "books": [],
+                                     **({"namespace": ns} if _namespace_path(ns) else {})})
             except Exception:  # noqa: BLE001 — an absent/unreadable whoami leaves projects UNKNOWN, not empty
                 whoami_stamp = None
             for uuid in ov.list_books(root, archive, ident):
@@ -730,9 +792,26 @@ class BookService:
                    else "a curated share named its project")
             slot["books"].append(dict(rows.pop(book), via=via))
         projects.sort(key=lambda p: str(p.get("project_id") or ""))
+        # THE NAMESPACE A BOOK WAS TOLD IT SITS IN: an ask or a reply that named it, else (for a project's book)
+        # the namespace the whoami records for its project — a project's repo and volume sit directly in it,
+        # whether the project is a manifest there or (N2) the namespace itself
+        book_ns = self._learned_book_namespaces(archive)
+        for slot in projects:
+            for b in slot["books"]:
+                ns = book_ns.get(b["uuid"]) or slot.get("namespace")
+                if ns:
+                    b["namespace"] = ns
+        # A BOOK IN A NAMESPACE WITH NO PROJECT is a normal book (D7: every book has one namespace, a project is
+        # optional) — grouped under its namespace, never under "project not recorded", which says something
+        # is missing
+        in_namespace: dict = {}
         ungrouped: dict = {}
         for row in rows.values():
-            ungrouped.setdefault(row.get("purpose") or "not recorded", []).append(row)
+            ns = book_ns.get(row["uuid"])
+            if ns:
+                in_namespace.setdefault(ns, []).append(dict(row, namespace=ns))
+            else:
+                ungrouped.setdefault(row.get("purpose") or "not recorded", []).append(row)
         # what has been OFFERED but is not held: shown apart from what the operator is on, and with the
         # books they do not yet hold marked as such, so the listing never implies possession.
         # A share names a project by UUID and the whoami names it by ID — and the two are a pure
@@ -774,8 +853,13 @@ class BookService:
             except Exception:  # noqa: BLE001 — decoration; never cost the holdings
                 _p["project_uuid"] = None
         return {"projects": projects, "offered": offered, "whoami_stamp": whoami_stamp,
+                "in_namespace": [{"namespace": k, "books": sorted(v, key=lambda r: str(r.get("label") or ""))}
+                                 for k, v in sorted(in_namespace.items())],
                 "ungrouped": [{"purpose": k, "books": sorted(v, key=lambda r: str(r.get("label") or ""))}
                               for k, v in sorted(ungrouped.items())],
+                # every namespace a record has named to this room: its path, and its channel when a custodian's
+                # reply said which (`via` says which record) — the names the namespace tree reads chain parents by
+                "namespaces": self._known_namespaces(archive, projects),
                 "book_detail": detail,
                 "note": ("a book's project is only known when the operator learned it — the whoami names "
                          "projects and roles, not which book belongs to which, so the rest are grouped by "
@@ -919,6 +1003,146 @@ class BookService:
         except Exception:  # noqa: BLE001 — this feeds books(); a damaged record reads as no invite
             return {}
 
+    # ------------------------------------------------------------- namespaces (NS4)
+
+    def _filed_log(self, archive: str) -> list:
+        """This identity's `requests-filed.json`, or [] when it is absent or damaged (it feeds books())."""
+        try:
+            with open(os.path.join(self.join.workspace(archive), "requests-filed.json"), encoding="utf-8") as f:
+                log = json.load(f)
+        except (OSError, ValueError):
+            return []
+        return [e for e in log if isinstance(e, dict)] if isinstance(log, list) else []
+
+    def _learned_book_namespaces(self, archive: str) -> dict:
+        """`{book_uuid: namespace path}` the room was TOLD: a fulfilment reply that named the namespace it made a
+        book in (`namespace:` beside `book_uuid:` / `code_book_uuid:` …), else this identity's own ask that named
+        one (`create_book` / `new_project` with `params.namespace`), matched to the reply by `request_uuid`. A
+        reply is the custodian's word and wins over the ask."""
+        out: dict = {}
+        asked = {e["uuid"]: e.get("namespace") for e in self._filed_log(archive)
+                 if isinstance(e.get("uuid"), str) and _namespace_path(e.get("namespace"))}
+        for row in self._mailbox_summaries(archive):
+            # a REJECTED reply made nothing: its namespace names no book
+            if row.get("kind") != "response" or row.get("status") == "rejected":
+                continue
+            ns = (row.get("namespace") or {}).get("path") if isinstance(row.get("namespace"), dict) else None
+            ns = ns if _namespace_path(ns) else asked.get(row.get("request_uuid"))
+            if not ns:
+                continue
+            made = [row["created_book"]] if isinstance(row.get("created_book"), str) else []
+            made += [b for b in _entries(row.get("shared_books")) if isinstance(b, str)]
+            for b in made:
+                out.setdefault(b, ns)
+        return out
+
+    def _known_namespaces(self, archive: str, projects: Optional[list] = None) -> list:
+        """Every namespace a record has NAMED to this room, as `[{path, channel, via}]`: a custodian's reply
+        (`namespace:` with `namespace_channel:` — a `create_namespace`, a `new_project` or `create_book` placed in
+        one) and the whoami's project namespaces. `channel` is None unless a reply said which. Never a guess: the
+        tree places these by the chain's parent pointers, and only names channels with them.
+
+        An ASK is not here: a `create_namespace` still pending (or rejected) names a namespace that may never exist,
+        and the tree and the pickers must not show it as one. An ask's namespace only names the book its reply
+        made (`_learned_book_namespaces`)."""
+        found: dict = {}
+
+        def add(path, channel, via):
+            if not _namespace_path(path):
+                return
+            ch = channel if isinstance(channel, int) and not isinstance(channel, bool) and channel > 0 else None
+            slot = found.setdefault(path, {"path": path, "channel": None, "via": via})
+            if ch is not None and slot["channel"] is None:
+                slot.update(channel=ch, via=via)
+
+        for row in self._mailbox_summaries(archive):
+            # a rejected reply names a namespace that was never made
+            ns = row.get("namespace") if row.get("kind") == "response" and row.get("status") != "rejected" else None
+            if isinstance(ns, dict):
+                add(ns.get("path"), ns.get("channel"), "a reply from your custodian")
+        for p in projects or []:
+            add(p.get("namespace"), None, "your whoami")
+        return sorted(found.values(), key=lambda n: n["path"])
+
+    def namespace_reader(self, archive: str):
+        """`(reader, None)` — something with `supports_namespaces()` and `namespace_ancestors(channel)` that reads
+        the CHAIN's parent pointers through this archive's door — or `(None, why)` when the door cannot. The relay
+        serves no namespace reads, so on the relay door the tree is placed by what records name, and says so."""
+        try:
+            door = self.chain_door(archive)
+        except JoinError as e:
+            return None, str(e)
+        if door["chain_door"] == "rpc" and door.get("rpc"):
+            try:
+                from mnembook.client import MnembookClient, dial_substrate
+                # a short read timeout: the tree is a page's read, and a node that stalls must cost seconds, not
+                # the socket default. The caller (NamespaceService._ancestors) closes it when done.
+                return MnembookClient(dial_substrate(door["rpc"], read_timeout=NAMESPACE_READ_TIMEOUT)), None
+            except Exception as exc:  # noqa: BLE001 — an unreachable node is a reason, never an empty tree
+                return None, f"could not dial the chain at {door['rpc']}: {type(exc).__name__}: {exc}"
+        return None, ("this archive's chain door is the relay, which serves no namespace reads — choose the rpc "
+                      "door in Settings to read the tree from the chain")
+
+    def namespace_book_states(self, archive: str, channels=()) -> dict:
+        """`{namespace channel: {"children": {"/children/<ch>.yobj": record}, "lifecycle": record | None}}` — the
+        archive state (O17 R3b) in each NAMESPACE BOOK this identity holds a key for, among `channels` (the namespace
+        tree passes the chain's namespace channels; a namespace's own book sits on its own channel).
+
+        A book that cannot be listed or read is left out: a state this room cannot read leaves its books and
+        namespaces shown as active, never hidden on a guess. Which entry may speak for which book is decided by the
+        caller (`readingroom.lifecycle.trusted_child`); this only reads."""
+        from .browse import BrowseService
+        from .lifecycle import CHILDREN_FOLDER, LIFECYCLE_PATH
+        want = {int(c) for c in channels or () if isinstance(c, int) and not isinstance(c, bool) and c > 0}
+        if not want:
+            return {}
+        coords = self.join._read(archive, "books.json") or {}
+        held = self._held(archive)
+        browse = BrowseService(self)
+
+        def listing(uuid: str, folder: str) -> list:
+            out, cursor = [], None
+            while True:
+                page = browse.list_folder(archive, uuid, folder, cursor=cursor, limit=500)
+                out += [e for e in page.get("entries") or [] if isinstance(e, dict)]
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    return out
+
+        out: dict = {}
+        for uuid, info in sorted(coords.items()):
+            try:
+                ch = int(info.get("channel"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if uuid not in held or ch not in want or ch in out:
+                continue
+            state: dict = {"children": {}, "lifecycle": None, "book": uuid}
+            try:
+                paths: dict = {}
+                for e in listing(uuid, CHILDREN_FOLDER):
+                    p = "/" + str(e.get("path") or "").strip("/")
+                    # only an entry the listing places directly in /children/ is a children entry: nothing is
+                    # remapped there from another path (a record elsewhere never speaks for a channel)
+                    if (not e.get("is_folder") and e.get("kuri") and p.endswith(".yobj")
+                            and p.startswith(CHILDREN_FOLDER + "/") and p.count("/") == 2):
+                        paths.setdefault(e["kuri"], []).append(p)
+                for e in listing(uuid, "/"):
+                    p = "/" + str(e.get("path") or "").strip("/")
+                    if not e.get("is_folder") and e.get("kuri") and p == LIFECYCLE_PATH:
+                        paths.setdefault(e["kuri"], []).append(p)
+                recs = browse.read_records(archive, uuid, list(paths))["records"] if paths else {}
+            except Exception:  # noqa: BLE001 — no reach, no index: this book tells nothing
+                continue
+            for kuri, rec in recs.items():
+                for p in paths.get(kuri) or ():
+                    if p == LIFECYCLE_PATH:
+                        state["lifecycle"] = rec
+                    else:
+                        state["children"][p] = rec
+            out[ch] = state
+        return out
+
 
     def index_listing(self, archive: str, book: str, route: str, params: dict):
         """GET one of the index's LISTING routes (`list`, `recent`, `row`, `folders`) for `book`, signed by the
@@ -934,6 +1158,21 @@ class BookService:
             if r.status_code != 403:
                 return r
         return client.get(path, params=params)
+
+    def index_resolve(self, archive: str, book: str, paths: list):
+        """POST the index's `resolve` route for `book` (the leaf kuri at each path, and the projection's root), signed
+        like the listings and asked again unsigned on a 403 (`index_listing`'s rule). Returns the transport's
+        response."""
+        from .index_auth import listing_headers
+        client = self._index_client(archive)
+        path = f"/books/{book}/resolve"
+        body = {"paths": list(paths)}
+        headers = listing_headers(self._listing_signer(archive), book, "resolve")
+        if headers:
+            r = client.post(path, json=body, headers=headers)
+            if r.status_code != 403:
+                return r
+        return client.post(path, json=body)
 
     def _listing_signer(self, archive: str):
         """The acting identity's signer for listings, or None (no identity yet, or its keys do not read)."""
@@ -1189,12 +1428,34 @@ class BookService:
         # including the default — are not in the vocabulary at all. `build_cloudrun_service` refuses them,
         # but only AFTER `gcloud run deploy` has already run, so the ask would have left a live service
         # with no record. The page renders what the validator says, or it invents a vocabulary.
+        import physical.requests as _pr
+        # an archivist older than NS1a has no create_namespace: the vocabulary is still served, without it
+        ns_params = getattr(_pr, "CREATE_NAMESPACE_PARAMS", None)
+        kinds = [k for k in getattr(_pr, "REQUEST_KINDS", ()) if ns_params is not None or k != "create_namespace"]
         return {"roles": list(WHOAMI_ROLES), "codebook_sources": list(CODEBOOK_SOURCES),
-                "service_kinds": list(SERVICE_KINDS)}
+                "service_kinds": list(SERVICE_KINDS),
+                # the kinds the archivist's validator knows — the form offers `create_namespace` only when the
+                # vendored archivist does (NS1a), so a form newer than its validator never files a refused kind
+                "kinds": kinds,
+                "create_namespace_params": sorted(ns_params or ()),
+                # D7 says a book in a namespace may belong to no project; whether THIS archivist's validator
+                # accepts that yet is asked of the validator itself, never assumed (NS1b loosens it)
+                "create_book_project_optional": _create_book_project_optional()}
+
+    def namespace_choices(self, archive: str) -> list:
+        """The namespaces a request form may offer on `archive`: every one a record named to this room
+        (`_known_namespaces`), plus the whoami's. A typed path is still accepted — this is a list to pick from,
+        not a wall; the archivist's validator judges the shape and the custodian the placement."""
+        try:
+            h = self.holdings(archive)
+        except Exception:  # noqa: BLE001 — the picker is a convenience; an unreadable archive offers none
+            return []
+        return [n["path"] for n in h.get("namespaces") or []]
 
     def file_request(self, archive: str, kind: str, target: str,
                      params: Optional[str] = None, in_reply_to: Optional[str] = None,
-                     label: Optional[str] = None, description: Optional[str] = None) -> dict:
+                     label: Optional[str] = None, description: Optional[str] = None,
+                     amount: Optional[object] = None, identity: Optional[str] = None) -> dict:
         """File a governance ask, continuing the thread when its twin is already settled.
 
         The filing itself is `_file_request_once` (the CLI lane, verbatim). What this adds is the
@@ -1208,9 +1469,31 @@ class BookService:
         leaf is immutable, so a filing that drops them drops them permanently — they travel with the
         continuation below for the same reason."""
         self._refuse_what_the_room_must_not_file(kind, params)
+        if kind == "top_up":
+            # one top-up at a time per archive: the "already open" check and the filing happen under one lock, so
+            # a double click (or two tabs) files once and the second reads the first as open
+            with self._top_up_lock(archive):
+                self._top_up_guard(archive, target, identity=identity, amount=amount)
+                return self._file_request_checked(archive, kind, target, params, in_reply_to, label, description,
+                                                  amount)
+        return self._file_request_checked(archive, kind, target, params, in_reply_to, label, description, amount)
+
+    def _top_up_lock(self, archive: str) -> threading.Lock:
+        with _TOP_UP_LOCKS_GUARD:
+            return _TOP_UP_LOCKS.setdefault(archive, threading.Lock())
+
+    def _file_request_checked(self, archive: str, kind: str, target: str, params: Optional[str],
+                              in_reply_to: Optional[str], label: Optional[str], description: Optional[str],
+                              amount: Optional[object]) -> dict:
+        params, from_uuid = self._create_book_project_by_id(archive, kind, params)
+        plancks = _request_amount(kind, amount)
+        more = {"amount": plancks} if plancks is not None else {}     # only grant_balance / top_up carry one
         try:
-            return self._file_request_once(archive, kind, target, params, in_reply_to,
-                                           label=label, description=description)
+            entry = self._file_request_once(archive, kind, target, params, in_reply_to,
+                                            label=label, description=description, **more)
+            if from_uuid:
+                entry["project_id_from_uuid"] = from_uuid    # said back: the ask names the project by its id
+            return entry
         except JoinError as e:
             status, twin = _twin_in_refusal(str(e))
             if not twin or in_reply_to:
@@ -1224,16 +1507,44 @@ class BookService:
                     f"Watch it under “My requests”, or ask something else.") from e
             # exactly ONE automatic retry: a refusal of the continuation is surfaced as it comes
             entry = self._file_request_once(archive, kind, target, params, in_reply_to=twin,
-                                            label=label, description=description)
+                                            label=label, description=description, **more)
             entry["continued_from"] = twin
             entry["continued_from_status"] = status
             return entry
+
+    def _top_up_guard(self, archive: str, target: str, *, identity: Optional[str] = None,
+                      amount: Optional[object] = None) -> None:
+        """The room's own wall for a `top_up` (the balance watch, `readingroom.topup`): it names the identity the
+        person confirmed it as, which must be the one the room acts as on `archive`; its target is THAT identity's
+        own address; its level is within the watch's ceiling; and no other top-up of that identity is open. The
+        archivist's processor holds its own limits; this keeps a wrong or second ask from reaching the custodian."""
+        from datetime import datetime, timezone
+
+        from .topup import MAX_FUND_TO_MAI, PLANCKS_PER_MAI, find_open_top_up
+        acting = self.join.active_identity(archive)
+        if not identity or not acting or identity != acting:
+            raise JoinError(f"a top-up names the identity it was confirmed as, and that is the one the room acts as "
+                            f"({acting or 'none'}); it named {identity or 'none'}: nothing was filed")
+        address = self.join.address(archive, identity)
+        if not address or target != address:
+            raise JoinError(f"a top-up is only for the identity the room acts as here ({address or 'none'}), "
+                            f"not {target or 'nobody'}: nothing was filed")
+        plancks = _request_amount("top_up", amount)
+        if plancks is None:
+            raise JoinError("a top-up names the level it asks to be funded to: nothing was filed")
+        if plancks > int(MAX_FUND_TO_MAI) * PLANCKS_PER_MAI:
+            raise JoinError(f"a top-up asks for at most {MAX_FUND_TO_MAI} MAI: nothing was filed")
+        opened = find_open_top_up(self.my_requests(archive), address, datetime.now(timezone.utc))
+        if opened:
+            raise JoinError(f"a top-up for {address} is already open (filed {opened.get('filed_at')}, "
+                            f"{opened.get('status') or 'status unread'}): nothing was filed")
 
     def _file_request_once(self, archive: str, kind: str, target: str,
                            params: Optional[str] = None,
                            in_reply_to: Optional[str] = None,
                            label: Optional[str] = None,
-                           description: Optional[str] = None) -> dict:
+                           description: Optional[str] = None,
+                           amount: Optional[int] = None) -> dict:
         """One filing attempt into the archive's request book, through the archive's ANCHORING LANE.
 
         The leaf is built by the CLI's own functions (`build_request_leaf` → `request_shard_path`), so
@@ -1244,7 +1555,7 @@ class BookService:
         window lands, and the bottom bar is where that is shown.
 
         The filed log is written under a lock, atomically — it is the only record of the shard path."""
-        frk = archivist.ops_module("file-request-kilai")
+        frk = archivist.core_ops("file_request_kilai")
         from content.keyring import atomic_write_text
         from content.tree import canonical_json
         from physical.requests import REQUEST_YTYPE
@@ -1284,7 +1595,7 @@ class BookService:
         lane = self.anchoring.lane(archive, rb["book"], rb["channel"])
         kl = lane.window.kilai
         requester = self._requester(archive, lane.window.signer)
-        ns = argparse.Namespace(kind=kind, target=target, amount=None,
+        ns = argparse.Namespace(kind=kind, target=target, amount=amount,
                                 params=params or None, in_reply_to=in_reply_to or None,
                                 label=label or None, description=description or None)
         request = _call(frk.build_request_leaf, ns, requester=requester, created_at=now)
@@ -1380,6 +1691,52 @@ class BookService:
     #: wall that is missing on the next kind — the archivist says exactly that about its own owner-wall,
     #: and this is the next kind.
     _ROOM_BINDING_KINDS = ("link_domain", "expose_service")
+
+    def _create_book_project_by_id(self, archive: str, kind: str, params: Optional[str]) -> tuple:
+        """A `create_book` that names a NAMESPACE names its project by ID: arann refuses one whose project is given
+        only by uuid ("books are filed by project id"), and it would refuse it only after the ask was sealed into
+        the request book and anchored under the person's key. So the room resolves the uuid to the id of a project
+        it knows (the whoami's, the vault's, a curated share's) and files the id; a uuid it cannot resolve is
+        refused here, before anything is written, saying to name the project by its id.
+
+        Returns `(params, the uuid that was resolved or None)`. Every other ask passes through untouched."""
+        if kind != "create_book" or not params:
+            return params, None
+        try:
+            obj = json.loads(params)
+        except (ValueError, TypeError):
+            return params, None           # the validator refuses unparseable params with its own message
+        if not isinstance(obj, dict) or not obj.get("namespace") or obj.get("project_id") or obj.get("project"):
+            return params, None
+        uuid = obj.get("project_uuid")
+        if not isinstance(uuid, str) or not uuid.strip():
+            return params, None
+        uuid = uuid.strip().lower()
+        known: dict = {}
+        try:
+            from physical.app_registry import project_uuid_candidates
+            held = self.holdings(archive)
+            for p in held.get("projects") or []:
+                pid = p.get("project_id")
+                if isinstance(pid, str) and pid:
+                    for cand in project_uuid_candidates(pid):
+                        known.setdefault(str(cand).lower(), pid)
+                    if isinstance(p.get("project_uuid"), str):
+                        known.setdefault(p["project_uuid"].lower(), pid)
+            for op in (held.get("offered") or {}).get("projects") or []:
+                if isinstance(op.get("project_uuid"), str) and isinstance(op.get("project_id"), str) and op["project_id"]:
+                    known.setdefault(op["project_uuid"].lower(), op["project_id"])
+        except Exception:  # noqa: BLE001 — not knowing the projects is a refusal below, never a guess
+            known = {}
+        pid = known.get(uuid)
+        if not pid:
+            raise JoinError(f"a book placed in a namespace names its project by id (books are filed by project id), "
+                            f"and {uuid} is not a project this room knows by id — type the project's id (e.g. "
+                            f"team-films), or leave the project out to place the book in {obj['namespace']} alone. "
+                            "Nothing was filed.")
+        obj.pop("project_uuid", None)
+        obj["project_id"] = pid
+        return json.dumps(obj), uuid
 
     @staticmethod
     def _refuse_what_the_room_must_not_file(kind: str, params: Optional[str]) -> None:

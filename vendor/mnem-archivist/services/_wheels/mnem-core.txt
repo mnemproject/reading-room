@@ -1,0 +1,4 @@
+# mnem-core, pinned by hash (mnem-core docs/wheel-distribution.md). Install FIRST, from this directory only:
+#   pip install --no-index --find-links services/_wheels --no-deps --require-hashes -r services/_wheels/mnem-core.txt
+# The wheel is built from mnem-core 93a01307 (the public v0.18.0 release on github.com/mnemproject/mnem-core) with SOURCE_DATE_EPOCH=1796980652, that commit's time (reproducible: scripts/build_wheel.sh, independent of the builder's umask since mnem-core PR 12).
+mnem-core==0.18.0 --hash=sha256:a759dff6b22fa6ba3dbf6d5fd8b597b584ed69f02cbd2a5e065e3e43642a1e8f

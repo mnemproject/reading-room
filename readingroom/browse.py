@@ -15,40 +15,17 @@ from __future__ import annotations
 import json
 import os
 import mimetypes
-from typing import Iterator, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 
 from .books import BookService
+# the media pieces live in the shared channel viewer (mnembyte-hosting-design §6b), and stay importable from here
+from .channel_viewer.media import UNSATISFIABLE, ChunkedMedia, parse_range  # noqa: F401 — re-exported
+from .channel_viewer.render import media_of_record
 from .session import JoinError, _call
 
-
-class ChunkedMedia:
-    """A CHUNKED blob a record points at (`content.chunked`; staged by `KilaiLocal.put_stream`), opened
-    by its manifest and never assembled into one buffer. The media route streams it: `iter_all` for a
-    full response, `iter_span` for a Range — each holds ONE chunk's plaintext in memory at a time."""
-
-    def __init__(self, archiver, manifest, channel_id: int, key: bytes):
-        self.archiver, self.manifest, self.channel_id, self.key = archiver, manifest, channel_id, key
-
-    @property
-    def size(self) -> int:
-        return int(self.manifest.size)
-
-    def read_range(self, start: int, end: int) -> bytes:
-        """Plaintext `[start, end)` — the archiver's `read_range`, fetching only the chunks it spans."""
-        return self.archiver.read_range(self.manifest, start, end, self.channel_id, key=self.key)
-
-    def iter_span(self, start: int, end: int) -> Iterator[bytes]:
-        """Plaintext `[start, end)`, one chunk's slice at a time (a browser's `bytes=0-` asks for all of
-        it, so the span is read chunk by chunk rather than as one `read_range` buffer)."""
-        from content import chunked
-        size_each = self.manifest.chunk_size
-        for index, lo, hi in chunked.plan_range(self.manifest, start, end):
-            base = index * size_each
-            yield self.read_range(base + lo, base + hi)
-
-    def iter_all(self) -> Iterator[bytes]:
-        """Every chunk in order, the plaintext's blake3 checked at the end (`iter_plaintext`)."""
-        return self.archiver.iter_plaintext(self.manifest, self.channel_id, key=self.key)
+# an asciicast v2 terminal recording: leaves, drive links and downloads carry its type, and the viewer opens it
+# as a terminal (ui/static/terminal.js)
+mimetypes.add_type("application/x-asciicast", ".cast")
 
 
 def _media_by_kuri(kl, kuri: str) -> Union[bytes, ChunkedMedia]:
@@ -223,6 +200,20 @@ class BrowseService:
         except DecryptionError:
             return bytes(kl._proxy_store().get(kuri))
 
+    def stored_object(self, archive: str, book: str, kuri: str) -> Tuple[bytes, bool]:
+        """`(bytes, unsealed)` for the object stored at `kuri` in `book`: unsealed with the book key when that opens
+        it (a record), else the stored bytes as they are (a folder's list yObj or a commit, which are cleartext, or
+        a sealed object this key does not open). `_stored_bytes`'s order. The app bridge's object read."""
+        from content.crypto import DecryptionError
+        kl, _ = self.books.worktree(archive, book)
+
+        def read(kl, kuri):
+            try:
+                return kl.read_kuri(kuri), True
+            except DecryptionError:
+                return bytes(kl._proxy_store().get(kuri)), False
+        return _call(read, kl, kuri)
+
     def collect_keys(self, archive: str) -> dict:
         """Collect every content key the custodian has SEALED TO THIS OPERATOR and not yet held.
 
@@ -247,7 +238,10 @@ class BrowseService:
         if not keys.get("enc_private_hex") or not keys.get("enc_public_hex"):
             raise JoinError(f"{archive}: no X25519 keypair in the join workspace — a grant is sealed to the "
                             f"key the join minted")
-        enc_priv, enc_pub = bytes.fromhex(keys["enc_private_hex"]), bytes.fromhex(keys["enc_public_hex"])
+        from content.recipient_keys import recipient_private
+        # the 96-byte hybrid private key when the words derive it: a grant sealed v2 (post-quantum) opens only with it,
+        # and a v1 grant still opens with the same value
+        enc_priv, enc_pub = recipient_private(keys), bytes.fromhex(keys["enc_public_hex"])
         held = self.books._held(archive)
 
         # every `.yobj` under /keyring, flat or role-grouped (`/keyring/<role>/<aa>/<bb>/<project>/<book>.yobj`)
@@ -367,15 +361,10 @@ class BrowseService:
             data = _call(kl.read_kuri, staged.content_kuri)
         if path.endswith(".yobj"):
             try:
-                from content.files import parse_ypath
-                rec = json.loads(data)
-                ypath = (rec.get("source") or {}).get("ypath") if isinstance(rec, dict) else None
-                if isinstance(ypath, str) and "/files/blake3/" in ypath:
-                    book_of, kuri = parse_ypath(ypath)
-                    if book_of == book:
-                        media = _call(_media_by_kuri, kl, kuri)
-                        return media, ((rec.get("source") or {}).get("mime_type")
-                                       or mimetypes.guess_type(path[:-5])[0] or "application/octet-stream")
+                # which blob a record's media is: the shared viewer's rule (channel_viewer.render), one code base
+                found = media_of_record(json.loads(data), book, path)
+                if found:
+                    return _call(_media_by_kuri, kl, found[0]), found[1]
             except (ValueError, KeyError, TypeError):
                 pass
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
@@ -394,30 +383,36 @@ class BrowseService:
         return data, ctype
 
 
-UNSATISFIABLE = "unsatisfiable"
+class _RoomObjects:
+    """The `ObjectSource` for one room book: leaf bytes by kuri through the shallow worktree (`_bytes_at_kuri`,
+    sealed or public leaves alike), media by kuri (`_media_by_kuri`, a chunked blob streamed)."""
+
+    def __init__(self, svc: BrowseService, archive: str, book: str):
+        self.svc, self.archive, self.book = svc, archive, book
+
+    def _read(self, fn, kuri: str):
+        from .channel_viewer.reader import ReaderError
+        try:
+            kl, _ = self.svc.books.worktree(self.archive, self.book)
+            return _call(fn, kl, kuri)
+        except JoinError as e:
+            raise ReaderError(str(e)) from e
+
+    def leaf_bytes(self, kuri: str) -> bytes:
+        return self._read(BrowseService._bytes_at_kuri, kuri)
+
+    def media_bytes(self, kuri: str):
+        return self._read(_media_by_kuri, kuri)
 
 
-def parse_range(header: Optional[str], size: int):
-    """One satisfiable bytes-range (start, end inclusive); None for a full response;
-    UNSATISFIABLE when the range names bytes the entity does not have (-> 416)."""
-    if not header or not header.lower().startswith("bytes="):
-        return None
-    if size <= 0:
-        return None                     # an empty entity: always the full (empty) response
-    spec = header[6:].split(",")[0].strip()
-    try:
-        start_s, _, end_s = spec.partition("-")
-        if start_s == "":               # suffix form: bytes=-N
-            n = int(end_s)
-            if n <= 0:
-                return None
-            return max(0, size - n), size - 1
-        start = int(start_s)
-        if start >= size:               # BEFORE the order check: `bytes=<size>-` defaults its end to size-1,
-            return UNSATISFIABLE        # which reads as end < start, so it was a full 200, not a 416
-        end = int(end_s) if end_s else size - 1
-        if start < 0 or end < start:
-            return None
-        return start, min(end, size - 1)
-    except ValueError:
-        return None
+def room_channel_reader(svc: BrowseService, archive: str, book: str, *, genesis: Optional[str] = None,
+                        channel: Optional[int] = None, label: str = ""):
+    """A channel viewer reader (`readingroom.channel_viewer`) over ONE book this room holds: listings and path
+    lookups from the index projection (signed by the acting identity, as the browse view's), bytes unsealed with
+    the book key the room holds. The way to run the hosted viewer's UI over a room book."""
+    from .channel_viewer.reader import IndexChannelReader
+    return IndexChannelReader(
+        book,
+        list_page=lambda params: svc.books.index_listing(archive, book, "list", params),
+        resolve_paths=lambda paths: svc.books.index_resolve(archive, book, paths),
+        objects=_RoomObjects(svc, archive, book), genesis=genesis, channel=channel, label=label)

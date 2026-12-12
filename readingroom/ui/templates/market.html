@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Market channels{% endblock %}
+{% block content %}
+<h1>Market channels</h1>
+<p class="sub mono">{{ archive }} · {{ book }} · your channels and what is listed in them ·
+  <a href="/browse/{{ archive | urlencode }}/{{ book | urlencode }}">← browse</a></p>
+<p class="note">Everything here only <strong>stages</strong>. Nothing is listed on mnembyte until you push the batch
+  from the review sheet, after its target card. A channel's medium is chosen first and can never change.</p>
+<div id="m-notes"></div>
+
+<h3>Channels</h3>
+<div id="m-channels" class="mk-grid"><p class="faint mono">reading…</p></div>
+
+<details class="mk-box" id="m-new">
+  <summary><strong>New channel</strong></summary>
+  <form id="m-new-form">
+    <label>Medium (fixed once made) <select name="medium" id="m-medium"></select></label>
+    <label>Title <input name="title" maxlength="80" required></label>
+    <fieldset><legend>Kinds it accepts</legend><div id="m-kinds" class="mk-checks"></div></fieldset>
+    <label>About <textarea name="about" rows="2" maxlength="2000"></textarea></label>
+    <button type="submit">Stage the channel</button>
+  </form>
+</details>
+
+<details class="mk-box" id="m-pub">
+  <summary><strong>Publish an item</strong></summary>
+  <form id="m-pub-form">
+    <label>Channel <select name="channel" id="p-channel" required></select></label>
+    <label>Media item (its path in this book) <input name="item" id="p-item" placeholder="/media/items/…/….yobj" required></label>
+    <label>Title (defaults to the item's) <input name="title" maxlength="200"></label>
+    <label>Kind <select name="kind" id="p-kind" required></select></label>
+    <fieldset><legend>License</legend>
+      <label>Pick one <select name="license_ref" id="p-license"><option value="">— or make one below —</option></select></label>
+      <label>…or make one from a preset <select name="license_preset" id="p-preset">
+        <option value="">—</option>
+        <option value="personal-use">Personal use (stream, save, port)</option>
+        <option value="cc-by">CC BY 4.0</option><option value="cc-by-sa">CC BY-SA 4.0</option>
+        <option value="cc-by-nc">CC BY-NC 4.0</option><option value="cc-by-nd">CC BY-ND 4.0</option>
+        <option value="cc0">CC0 1.0</option><option value="all-rights-reserved">All rights reserved (stream only)</option>
+      </select></label>
+      <label>Attribution (for CC BY and its kin) <input name="attribution" maxlength="200"></label>
+    </fieldset>
+    <label>Genre <input name="genre" maxlength="40" placeholder="techno"></label>
+    <label>Tags (commas) <input name="tags" placeholder="live, 2026"></label>
+    <fieldset><legend>Free feeds</legend><div id="p-feeds" class="mk-checks"></div></fieldset>
+    <fieldset><legend>Stores</legend><div id="p-stores" class="mk-checks"></div>
+      <p class="note faint">A store needs a license that lets a buyer keep the item, with you as its licensor. The
+        price is the store's, set elsewhere.</p></fieldset>
+    <label>State <select name="state"><option value="listed">listed</option><option value="unlisted">unlisted</option></select></label>
+    <button type="submit">Stage the listing</button>
+  </form>
+</details>
+<p class="note">Staged work waits in the <a href="/review/{{ archive | urlencode }}/{{ book | urlencode }}">review sheet</a>.</p>
+<style>
+  .mk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin: 8px 0 18px; }
+  .mk-card { box-shadow: 0 0 0 1px var(--line-ink); border-radius: 6px; padding: 10px; min-width: 0; }
+  .mk-card h4 { margin: 2px 0 6px; overflow-wrap: anywhere; }
+  .mk-card ul { padding-left: 16px; margin: 4px 0; }
+  .mk-card li { margin: 4px 0; overflow-wrap: anywhere; }
+  .mk-box { margin: 10px 0; }
+  .mk-box form { display: grid; gap: 8px; max-width: 640px; margin-top: 8px; }
+  .mk-box label { display: grid; gap: 2px; }
+  .mk-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+  .mk-checks label { display: inline-flex; gap: 4px; align-items: center; }
+  .mk-off { opacity: .45; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.MARKET = {{ {"archive": archive, "book": book} | tojson }};</script>
+<script src="{{ static('market.js') }}"></script>
+{% endblock %}

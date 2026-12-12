@@ -47,7 +47,9 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import logging
 import os
+import re
 import secrets
 import time
 from hashlib import sha256
@@ -56,11 +58,15 @@ from typing import Callable, Mapping, Optional
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
+from content import addresskindpackets as akp
 from content.code_channels import validate_code_block
+from content.invite_prefill import check_invite_id
+from content.invites import check_joiner_preview
 from content.joinpackets import (build_join_request, standalone_resolver, verify_join_request)
 from content.restorepackets import (build_restore_request, iso as _restore_iso, parse_ts as _parse_ts,
                                     restore_window_refusal, verify_restore_request)
 from content.schema import YObjValidationError, validate_yobj
+from content.seed_words import MNEMONIC_WORDS
 
 from .store import Store
 
@@ -68,8 +74,13 @@ _MAX_BODY = 64 * 1024          # a join packet is a few hundred bytes; cap hard 
 _SEP = "\x1f"                  # unit separator — safe delimiter inside the signed invite payload
 DEFAULT_INVITE_TTL = 7 * 24 * 3600   # a shared link expires in a week unless the custodian sets otherwise
 MAX_INVITE_TTL = 30 * 24 * 3600
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")   # the room's `X-Mnem-Machine`: sha256 hex, nothing else is kept
 _COLD_CACHE = {"Cache-Control": "public, max-age=300"}   # the invite-less gate page is static + edge-cacheable
+_MAX_ASK_BODY = 64 * 1024      # 200 addresses of at most 128 characters, pretty-printed, and framing
 _MAX_RESTORE_BODY = 2 * 1024   # a restore request is five short strings
+_MAX_LOOKUP_BODY = 4 * 1024    # an invite lookup is one token
+_MAX_PREVIEW_BODY = 16 * 1024  # a joiner preview is at most MAX_PREVIEW_GRANTS short rows
+_NO_STORE = {"Cache-Control": "private, no-store"}
 RESTORE_COOLDOWN = 15 * 60     # one OPEN restore per address for this long (bounds request-book flooding)
 
 
@@ -84,6 +95,10 @@ def _public_base(request: Request) -> str:
     POSTing to `http://…` would hit a redirect urllib won't follow)."""
     base = str(request.base_url).rstrip("/")
     proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+    if proto == "http":
+        # a proxy that says so serves plain http (an arann archive's network door on a local network, which
+        # has no TLS); a TLS-terminating proxy says https, and Cloud Run's front end sets it itself
+        return base
     if base.startswith("http://") and (proto == "https"
                                        or ("localhost" not in base and "127.0.0.1" not in base)):
         base = "https://" + base[len("http://"):]
@@ -170,9 +185,9 @@ INTAKE, DEPLOYMENT = "{base}", "{deployment}"
 INVITE = "{invite}"                                       # from your invite link (expires)
 FULL_NAME = "Your Name"                                   # ← how you'll appear to the custodian
 
-mnemonic = Keypair.generate_mnemonic()
+mnemonic = Keypair.generate_mnemonic(words={MNEMONIC_WORDS})   # {MNEMONIC_WORDS} words, kept in join-keys.json below
 kp = Keypair.create_from_mnemonic(mnemonic, ss58_format={ss58})
-# the enc key is DERIVED from your 12 words (HKDF over the sr25519 mini secret), so the words alone
+# the enc key is DERIVED from your words (HKDF over the sr25519 mini secret), so the words alone
 # recover this identity — the same derivation as the archivist's keywrap.derive_recipient_keypair
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -255,7 +270,7 @@ def create_app(store: Store, *, custodian_token: str,
                new_token: Callable[[], str] = lambda: secrets.token_urlsafe(24),
                invite_secret: Optional[str] = None,
                now: Callable[[], int] = lambda: int(time.time()),
-               directory: Optional[dict] = None) -> FastAPI:
+               directory: Optional[dict] = None, address_kind: bool = True) -> FastAPI:
     """The intake app over an injected `store`. `custodian_token` gates `/invites` + `/pending` +
     `/respond`. `verify` (optional) is an sr25519 `verify(address, msg, sig)` spam gate. `new_token` mints
     poll tokens. `invite_secret` (optional) turns on INVITE-GATING — when set, the join skill + deposit
@@ -264,6 +279,7 @@ def create_app(store: Store, *, custodian_token: str,
     `directory` maps deployment name -> its PUBLIC discovery info (`{genesis, ss58_format, …}`) — what a
     joiner's tooling readies Packet 1 from. Served at GET / and GET /info/{deployment}; secret-free."""
     app = FastAPI(title="mnem onboarding intake")
+    _ask_limit = akp.RateLimiter()
     _load = standalone_resolver()
     _directory = directory or {}
 
@@ -289,7 +305,14 @@ def create_app(store: Store, *, custodian_token: str,
 
     @app.get("/healthz")
     def healthz():
-        return {"ok": True, "service": "intake"}
+        from content.build_info import health_fields
+        return {"ok": True, **health_fields("intake")}
+
+    @app.get("/version")
+    def version():
+        """What build this intake runs (auto-update plan S1)."""
+        from content.build_info import version_body
+        return version_body("intake")
 
     @app.get("/")
     def discovery():
@@ -306,6 +329,12 @@ def create_app(store: Store, *, custodian_token: str,
                                        "mnem-restore:{deployment}:{genesis}:{address}:{created_at}:{nonce}",
                             "poll": "GET /restore/{deployment}/{uuid}?token=…",
                             "open": verify is not None},
+                "address_kind": {"request": "POST /address-kind/{deployment} {asker, genesis, created_at, nonce, "
+                                            "addresses, signature} — signature by the asker's sr25519 key over "
+                                            "mnem-address-kind:{deployment}:{genesis}:{asker}:{created_at}:{nonce}:"
+                                            "{sha256 hex of the sorted, de-duplicated addresses joined by newlines}",
+                                 "poll": "GET /address-kind/{deployment}/{uuid}?token=…",
+                                 "open": verify is not None and address_kind},
                 "join": {"invite_only": invite_secret is not None,
                          "open_with": "an invite link from the custodian: /join/{deployment}?invite=<token>",
                          "mint": "POST /invites/{deployment} (custodian-token gated)"}}
@@ -336,6 +365,97 @@ def create_app(store: Store, *, custodian_token: str,
         # here, never in the link) to this invite; the join that comes through it carries the same id.
         return {"invite_url": f"{base}/join/{deployment}?invite={tok}", "invite_id": jti,
                 "deployment": deployment, "expires_at": _iso(now_ + ttl), "ttl_seconds": ttl}
+
+    # ---- the joiner's preview of a pre-approved invite (A1) ------------------------------------------
+    # The intake cannot open the directory book (it is keyless), so the custodian's side PUBLISHES what an invite
+    # brings when it makes the invite (`invite_preview` / `create_invite`'s `joiner_preview`) and WITHDRAWS it on
+    # a revoke. The joiner's Reading Room asks with the token in a POST body (never a URL), before the deposit.
+    @app.put("/invites/{deployment}/{invite_id}/preview")
+    async def publish_preview(deployment: str, invite_id: str, request: Request,
+                              authorization: Optional[str] = Header(None),
+                              x_custodian_token: Optional[str] = Header(None)):
+        """Store the joiner's preview of invite `invite_id` (custodian-token gated). The body is REBUILT by
+        `check_joiner_preview`: only projects (id, role), books (label, channel, access) and namespaces (path,
+        seat) are kept."""
+        _require_custodian(authorization, x_custodian_token)
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        try:
+            check_invite_id(invite_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="not an invite id") from None
+        raw = await request.body()
+        if len(raw) > _MAX_PREVIEW_BODY:
+            raise HTTPException(status_code=413, detail="preview too large")
+        try:
+            clean = check_joiner_preview(json.loads(raw))
+        except ValueError as e:                        # json.JSONDecodeError is a ValueError
+            raise HTTPException(status_code=400, detail=f"invalid preview: {e}") from None
+        if clean["invite_id"] != invite_id:
+            raise HTTPException(status_code=400, detail="invite id mismatch (path vs body)")
+        store.put_invite_preview(deployment, invite_id, clean)
+        return {"ok": True, "invite_id": invite_id, "expires_at": clean["expires_at"]}
+
+    @app.delete("/invites/{deployment}/{invite_id}/preview")
+    def withdraw_preview(deployment: str, invite_id: str, authorization: Optional[str] = Header(None),
+                         x_custodian_token: Optional[str] = Header(None)):
+        """Withdraw an invite's preview (custodian-token gated): a revoked invite brings nothing. Idempotent."""
+        _require_custodian(authorization, x_custodian_token)
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        try:
+            check_invite_id(invite_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="not an invite id") from None
+        store.drop_invite_preview(deployment, invite_id)
+        return {"ok": True, "invite_id": invite_id}
+
+    @app.post("/join/{deployment}/preview")
+    async def lookup_preview(deployment: str, request: Request):
+        """What an invite brings, for the joiner, BEFORE they deposit: `{"brings": {projects, books,
+        expires_at}}`. The token rides the body (`{"invite": "<token>"}`), never the URL, so it lands in no log.
+        A forged or expired token is refused like the deposit (403). A valid token whose invite is revoked
+        (preview withdrawn), already used (a deposit came through it) or past its preview's expiry, or that
+        brings nothing, answers `{"brings": null}`: the same answer for each, so nothing else is told."""
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        raw = await request.body()
+        if len(raw) > _MAX_LOOKUP_BODY:
+            raise HTTPException(status_code=413, detail="request too large")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid JSON") from None
+        token = body.get("invite") if isinstance(body, dict) else None
+        if not isinstance(token, str) or not token:
+            raise HTTPException(status_code=400, detail="invite is required")
+        if invite_secret is None:                      # an OPEN dev door would answer for any made-up token
+            raise HTTPException(status_code=501, detail="invites not configured (no INTAKE_INVITE_SECRET)")
+        ok, reason = _invite_ok(deployment, token)
+        if not ok:
+            raise HTTPException(status_code=403, detail=f"invite required: {reason}")
+        nothing = {"deployment": deployment, "brings": None}
+        inv_id = invite_id_of(token)
+        if not inv_id:
+            return _no_store(nothing)
+        try:
+            check_invite_id(inv_id)
+        except ValueError:
+            return _no_store(nothing)
+        peek = getattr(store, "invite_first_use", None)
+        get = getattr(store, "get_invite_preview", None)
+        if peek is None or get is None or peek(deployment, inv_id):
+            return _no_store(nothing)
+        try:
+            p = check_joiner_preview(get(deployment, inv_id))
+        except ValueError:                             # absent (None) or not a well-formed preview
+            return _no_store(nothing)
+        if p["invite_id"] != inv_id or p["expires_at"] <= _iso(now()):
+            return _no_store(nothing)
+        brings = {"projects": p["projects"], "books": p["books"], "expires_at": p["expires_at"]}
+        if p.get("namespaces"):                        # departments (O17): each path and seat, only when named
+            brings["namespaces"] = p["namespaces"]
+        return _no_store({"deployment": deployment, "brings": brings})
 
     # ---- the JOIN FRONT DOOR — invite-gated; cold surface is light + cacheable ---------------------
     @app.get("/join")
@@ -389,7 +509,7 @@ def create_app(store: Store, *, custodian_token: str,
 
     @app.post("/join/{deployment}")
     async def deposit(deployment: str, request: Request, invite: Optional[str] = Query(None),
-                      x_mnem_invite: Optional[str] = Header(None)):
+                      x_mnem_invite: Optional[str] = Header(None), x_mnem_machine: Optional[str] = Header(None)):
         """Deposit Packet 1 — INVITE-GATED (query `?invite=` or header `X-Mnem-Invite`). The invite check
         is FIRST and I/O-free — verified from the query/header BEFORE the body is read or parsed — so an
         unauthorized flood bounces on an O(1) hash compare, never touching the body, storage, schema, or
@@ -434,8 +554,30 @@ def create_app(store: Store, *, custodian_token: str,
             if inv_id:
                 put_ref(deployment, req["uuid"], inv_id)
                 claim = getattr(store, "claim_invite_use", None)
-                if claim is not None:
-                    claim(deployment, inv_id, req["uuid"])
+                if claim is not None and claim(deployment, inv_id, req["uuid"]) == req["uuid"]:
+                    # the invite is used: its preview has done its job (the lookup answers null for it anyway)
+                    drop = getattr(store, "drop_invite_preview", None)
+                    if drop is not None:
+                        try:
+                            drop(deployment, inv_id)
+                        except Exception:  # noqa: BLE001 — a preview left behind still reads null once used
+                            pass
+        # PR C2: the room's machine fingerprint (`X-Mnem-Machine`) and how many join requests this invite has
+        # brought, kept BESIDE the packet for the custodian's card (never inside it, never in a poll answer). The
+        # header is only kept when it is exactly a fingerprint (64 lowercase hex): anything else is dropped, so
+        # nothing a client chooses to send is stored or echoed.
+        try:        # bookkeeping only: a storage error here must not turn a stored request into a 500 for the joiner
+            put_machine = getattr(store, "put_machine", None)
+            if put_machine is not None and _FINGERPRINT_RE.fullmatch(x_mnem_machine or ""):
+                put_machine(deployment, req["uuid"], x_mnem_machine)
+            note = getattr(store, "note_invite_deposit", None)
+            if invite_secret is not None and used and note is not None:
+                inv_id = invite_id_of(used)
+                if inv_id:
+                    note(deployment, inv_id, req["uuid"])
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("mnem.intake").warning("could not record machine/deposit for %s: %s",
+                                                     req["uuid"], type(exc).__name__)
         token = new_token()
         store.put_token(token, deployment, req["uuid"])
         return {"uuid": req["uuid"], "poll_token": token, "status": req["status"]}
@@ -461,13 +603,27 @@ def create_app(store: Store, *, custodian_token: str,
         pending_ = store.list_pending(deployment)
         get_ref = getattr(store, "get_invite_ref", None)
         claim = getattr(store, "claim_invite_use", None)
+        get_machine = getattr(store, "get_machine", None)
+        count = getattr(store, "count_invite_deposits", None)
         invites = {}
         if get_ref is not None:
             for r in pending_:
                 inv_id = get_ref(deployment, r.get("uuid", ""))
+                if not inv_id and get_machine is not None:        # an open dev door: no invite, the fingerprint still lists
+                    fp = get_machine(deployment, r.get("uuid", ""))
+                    if fp:
+                        invites[r["uuid"]] = {"invite_id": None, "first_use": None, "machine": fp,
+                                              "machine_is_hint": True, "deposits": None}
                 if inv_id:
                     first = claim(deployment, inv_id, r["uuid"]) if claim is not None else r["uuid"]
-                    invites[r["uuid"]] = {"invite_id": inv_id, "first_use": first == r["uuid"]}
+                    row = {"invite_id": inv_id, "first_use": first == r["uuid"]}
+                    # PR C2: the fingerprint this request came from (None when the header was absent) and the
+                    # number of join requests the invite has brought (a forwarded link shows more than one)
+                    # a HINT, not proof: the header is the depositor's own claim, and a re-deposit overwrites it
+                    row["machine"] = get_machine(deployment, r["uuid"]) if get_machine is not None else None
+                    row["machine_is_hint"] = True
+                    row["deposits"] = count(deployment, inv_id) if count is not None else None
+                    invites[r["uuid"]] = row
         # `invites`: request uuid → {invite_id, first_use}, BESIDE the packets (a packet is a strict yObj; this
         # is the intake's own bookkeeping). `first_use: false` means the link was used before by someone else —
         # a forwarded or shared link; the console shows it, and the seat applies a prefill only once.
@@ -570,7 +726,100 @@ def create_app(store: Store, *, custodian_token: str,
         store.put_restore_response(deployment, response)
         return {"ok": True, "request_uuid": response.get("request_uuid"), "status": response.get("status")}
 
+    # ---- the ADDRESS-KIND lane (docs/directory.md, "Asking from outside the custodian") --------------
+    # A seated address asks what a few addresses ARE. The intake only takes the signed ask, checks the cheap things
+    # and hands back a poll token: the answer comes from the custodian's loop, which holds the directory. This route
+    # never answers from anything but that: closed (501, a JSON body) when there is no verifier or the lane is off.
+    def _ask_closed():
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+        return JSONResponse({"status": "unavailable", "reason": akp.REFUSALS["unavailable"]}, status_code=501,
+                            headers=_NO_STORE)
+
+    @app.post("/address-kind/{deployment}")
+    async def address_kind_ask(deployment: str, request: Request):
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        genesis = str(_directory[deployment].get("genesis") or "")
+        if verify is None or not genesis or not address_kind:
+            return _ask_closed()
+        raw = await request.body()
+        if len(raw) > _MAX_ASK_BODY:
+            raise HTTPException(status_code=413, detail="request too large")
+        try:
+            packet = json.loads(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="invalid JSON") from e
+        now_ = now()
+        try:
+            req = akp.build_request(deployment, packet, received_at=_restore_iso(now_))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"invalid ask: {e}") from e
+        if req["genesis"].lower() != genesis.lower():
+            raise HTTPException(status_code=400, detail="genesis is not this archive's chain")
+        late = akp.window_refusal(req["created_at"], now=now_)
+        if late:
+            raise HTTPException(status_code=400, detail=late)
+        if not akp.verify_request(req, verify=verify):
+            raise HTTPException(status_code=400, detail="signature does not verify")
+        if not _ask_limit.allow(req["asker"], now_):
+            raise HTTPException(status_code=429, detail=akp.REFUSALS["rate_limited"])
+        if not store.claim_nonce(deployment, req["asker"], f"ak-{req['nonce']}"):
+            raise HTTPException(status_code=409, detail="this ask was already used — sign a fresh one")
+        store.put_ask(deployment, req)
+        token = new_token()
+        store.put_token(token, deployment, f"ask:{req['uuid']}")
+        return _no_store({"uuid": req["uuid"], "poll_token": token, "status": req["status"]})
+
+    @app.get("/address-kind/{deployment}/{uuid}")
+    def address_kind_poll(deployment: str, uuid: str, token: str = Query(...)):
+        """The asker's poll: the token minted at the ask scopes it to its OWN ask (a join's or a restore's token
+        never reads an ask, nor the reverse)."""
+        if store.resolve_token(token) != (deployment, f"ask:{uuid}"):
+            raise HTTPException(status_code=403, detail="invalid poll token for this ask")
+        req = store.get_ask(deployment, uuid)
+        if req is None:
+            raise HTTPException(status_code=404, detail="no such ask")
+        ans = store.get_ask_answer(deployment, uuid) or {}
+        body = {"uuid": uuid, "status": req.get("status")}
+        for k in ("results", "reason", "reason_code"):
+            if k in ans:
+                body[k] = ans[k]
+        return _no_store(body)
+
+    @app.get("/address-kinds/pending/{deployment}")
+    def address_kind_pending(deployment: str, authorization: Optional[str] = Header(None),
+                             x_custodian_token: Optional[str] = Header(None)):
+        """The custodian's loop pulls pending asks (capability-gated). It re-verifies each one."""
+        _require_custodian(authorization, x_custodian_token)
+        return {"pending": store.list_pending_asks(deployment)}
+
+    @app.post("/address-kinds/respond/{deployment}")
+    def address_kind_respond(deployment: str, answer: dict = Body(...),
+                             authorization: Optional[str] = Header(None),
+                             x_custodian_token: Optional[str] = Header(None)):
+        """The custodian posts the answer (or a refusal) for an ask this inbox holds."""
+        _require_custodian(authorization, x_custodian_token)
+        if answer.get("deployment") not in (None, deployment):
+            raise HTTPException(status_code=400, detail="deployment mismatch (path vs body)")
+        if answer.get("status") not in ("answered", "refused"):
+            raise HTTPException(status_code=400, detail="an answer is answered or refused")
+        if store.get_ask(deployment, str(answer.get("uuid") or "")) is None:
+            raise HTTPException(status_code=404, detail="no such ask")
+        if answer["status"] == "answered":
+            body = akp.build_answer(answer["uuid"], deployment, results=answer.get("results"),
+                                    created_at=str(answer.get("created_at") or ""))
+        else:
+            body = akp.build_answer(answer["uuid"], deployment, refusal=str(answer.get("reason_code") or ""),
+                                    created_at=str(answer.get("created_at") or ""))
+        store.put_ask_answer(deployment, body)       # kind + status of each address, and slug + nickname for an active person or machine (build_answer)
+        return {"ok": True, "uuid": body["uuid"], "status": body["status"]}
+
     return app
+
+
+def _no_store(body: dict):
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
+    return JSONResponse(body, headers=_NO_STORE)
 
 
 def directory_from_env(env: Mapping[str, str]) -> dict:
@@ -602,9 +851,10 @@ def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
     """Production wiring: a GCS-backed store + sr25519 self-sig verify, custodian token + INVITE SECRET
     from env. Invite-gating is ALWAYS on in production (INTAKE_INVITE_SECRET required) — no accidental
     open door.
-      INTAKE_BUCKET / INTAKE_PREFIX            deposited-packet store
+      INTAKE_BUCKET / INTAKE_PREFIX            deposited-packet store (or INTAKE_STORE_DIR: a local folder)
       INTAKE_CUSTODIAN_TOKEN (bearer)          gates /invites + /pending + /respond
       INTAKE_DEPLOYMENT / INTAKE_GENESIS / INTAKE_SS58_FORMAT   the discovery info (GET /)
+      INTAKE_ADDRESS_KIND                      `0` closes the address-kind lane (501); default on
       INTAKE_RPC / INTAKE_CODE                 the chain RPC + code channels, served in the same info
                                                (see `directory_from_env`)
     Invite-gating is ALWAYS on in production — the invite-signing key is DERIVED from the custodian
@@ -612,12 +862,14 @@ def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
     bearer token nor the power to mint, and rotating the token invalidates outstanding (short-lived)
     invites. Override with INTAKE_INVITE_SECRET only if you want the two keys fully separated.
     """
-    from .store import GcsStore
-    bucket = os.environ["INTAKE_BUCKET"]
+    from .store import FileStore, GcsStore
     token = os.environ["INTAKE_CUSTODIAN_TOKEN"]
     invite_secret = os.environ.get("INTAKE_INVITE_SECRET") or hmac.new(
         token.encode(), b"mnem-intake-invite-v1", sha256).hexdigest()
-    store = GcsStore(bucket, prefix=os.environ.get("INTAKE_PREFIX", "intake"))
+    # INTAKE_STORE_DIR: a folder on this machine (an arann archive's own intake); else the GCS bucket
+    store = (FileStore(os.environ["INTAKE_STORE_DIR"], prefix=os.environ.get("INTAKE_PREFIX", "intake"))
+             if os.environ.get("INTAKE_STORE_DIR") else
+             GcsStore(os.environ["INTAKE_BUCKET"], prefix=os.environ.get("INTAKE_PREFIX", "intake")))
     directory = directory_from_env(os.environ)
 
     def _sr25519_verify(address: str, msg: bytes, sig: str) -> bool:
@@ -628,4 +880,7 @@ def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
             return False
 
     return create_app(store, custodian_token=token, verify=_sr25519_verify,
-                      invite_secret=invite_secret, directory=directory)
+                      invite_secret=invite_secret, directory=directory,
+                      # the address-kind lane's kill switch: `0` / `false` / `off` / `no` closes it (501)
+                      address_kind=os.environ.get("INTAKE_ADDRESS_KIND", "").strip().lower()
+                      not in ("0", "false", "off", "no"))

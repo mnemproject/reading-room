@@ -12,12 +12,21 @@
     <a class="brand" href="{{ room or '' }}/"><span class="brand-mark">mnem</span><span class="brand-room">Reading Room</span></a>
     <span class="spine-sep"></span>
     {% if not permalink_view %}
+    <!-- environments.js: "you" + every agent environment; choosing one starts its room and opens it -->
+    <button id="env-switch" class="spine-item env-switch" type="button" aria-haspopup="menu">Environments</button>
     <span id="identity-switch" class="spine-item" hidden></span>
     <span id="identity-panel" class="spine-item" hidden></span>
     <span id="chain-panel" class="spine-item">chain · …</span>
+    <!-- updates.js: the build answering (version · line), an offer, a version that failed here, Check now -->
     <span id="update-panel" class="spine-item update-panel" role="status" aria-live="polite" hidden></span>
     {% endif %}
   </div>
+  {% if agent and not permalink_view %}
+  <div class="agent-banner" role="note">
+    <span class="mono">{{ agent.slug }} · {{ agent.department }} · agent environment</span>
+    <a href="{{ home_room_url }}/">back to your room</a>
+  </div>
+  {% endif %}
   <main class="{% block main_class %}surface{% endblock %}">
     {% block content %}{% endblock %}
   </main>
@@ -28,15 +37,19 @@
     <span class="anchor-dot" id="anchor-dot"></span>
     <span class="anchor-text" id="anchor-text">nothing waiting to anchor</span>
     <button class="anchor-now" id="anchor-now" type="button" hidden>anchor now</button>
+    <a class="report-issue" href="https://github.com/mnemproject/reading-room/issues/new/choose"
+       target="_blank" rel="noopener noreferrer" title="Opens GitHub in a new tab. Nothing is sent until you submit it there.">Report an issue</a>
   </div>
   <script src="{{ static('busy.js') }}"></script>
   <script src="{{ static('seal.js') }}"></script>
   <script src="{{ static('chain.js') }}"></script>
+  <script src="{{ static('topup.js') }}"></script>
   <script src="{{ static('wallet.js') }}"></script>
   <script src="{{ static('identities.js') }}"></script>
   <script src="{{ static('signing.js') }}"></script>
   <script src="{{ static('anchor.js') }}"></script>
   <script src="{{ static('updates.js') }}"></script>
+  <script src="{{ static('environments.js') }}"></script>
   {% endif %}
   {% block scripts %}{% endblock %}
 </body>

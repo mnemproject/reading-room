@@ -1,0 +1,97 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "share_link",
+  "label": "Share link",
+  "description": "A magic URL for one media list or one media item (mnembyte-hosting-design §11c): a capability whoever holds the URL may use to open the record in its player, read-only, and (when `rights` names save) to offer Save to my mnembyte, which the item's LICENSE still decides. Kept in the owner's book at /share/links/<2>/<2>/<2>/<link_id>.yobj (an ID shard on the link id). The secret is never stored: the record holds its SHA-256 (token_sha256), and the URL carries the secret, shown once. It works once pushed; `revoked_at` ends it (a staged revoke already refuses on this room), and `expires_at` is optional. Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "link_id",
+      "token_sha256",
+      "target",
+      "rights",
+      "created_at"
+    ],
+    "properties": {
+      "link_id": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{16}$",
+        "description": "The public id the URL names (16 hex)."
+      },
+      "token_sha256": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "SHA-256 (hex) of the secret the URL carries. The secret itself is stored nowhere."
+      },
+      "target": {
+        "type": "object",
+        "required": [
+          "path",
+          "ytype"
+        ],
+        "description": "What the link opens: one media list or one media item in this book.",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^/.+\\.yobj$"
+          },
+          "uri": {
+            "type": "string",
+            "pattern": "^metarium://"
+          },
+          "ytype": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "player": {
+            "type": "string",
+            "enum": [
+              "audio",
+              "video",
+              "gif",
+              "gallery"
+            ]
+          }
+        }
+      },
+      "rights": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string",
+          "enum": [
+            "stream",
+            "save"
+          ]
+        },
+        "description": "What the link offers: stream (always) and, when named, save. The item's license still decides each right."
+      },
+      "created_at": {
+        "type": "string"
+      },
+      "expires_at": {
+        "type": "string",
+        "description": "When the link stops working (UTC, RFC 3339); absent: until revoked."
+      },
+      "revoked_at": {
+        "type": "string",
+        "description": "When the owner revoked it; from then it opens nothing."
+      },
+      "note": {
+        "type": "string",
+        "maxLength": 200
+      }
+    }
+  }
+}

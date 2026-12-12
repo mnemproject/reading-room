@@ -20,6 +20,16 @@ YIP-0033) as it works and drives this script. The person never has to.
                                             what the SAVED records carry, summed: one chain's principal book
                                             with --archive, else every chain this room holds (local only)
     converse.py drafts                      the kept conversations
+    converse.py output <key> --command "<cmd>" [--exit N] [--duration S] [--cwd DIR] < output.txt
+    converse.py output <key> --cast <file.cast>
+                                            attach one terminal output to the draft: the ROOM gates it (refused
+                                            outright if it touched key material, secrets redacted, cut to 200+200
+                                            lines) and prints its id; tag the action `[output <id>]` at the END
+                                            of its outcome. `outputs <key>` lists them, `--drop <id>` drops one
+    converse.py output <key> --from-panel [--prompt REGEX] < tab.txt
+                                            a Terminal-panel tab the PERSON named at save: split by prompt into one
+                                            output per command, each gated by the room; prints only a summary per
+                                            command (never the text). Record a command instead with ops/rec.py
     converse.py stage <key> <path>          on "save" / "archive it": one record per chain, staged ONCE in each
                                             chain's principal book, then show every batch
     converse.py push -m "<their message>"   on their word: push EXACTLY the batches `stage` showed
@@ -47,6 +57,8 @@ from readingroom import usage as U  # noqa: E402 — the repo's own module, foun
 
 REVIEW = ".converse-review.json"
 
+from readingroom.termout import PANEL_PROMPT, scrub_deep, split_panel  # noqa: E402,F401 — the room's own
+
 
 def _cfg() -> dict:
     here = os.getcwd()
@@ -64,13 +76,73 @@ def _cfg() -> dict:
         here = up
 
 
+def _temp_roots() -> list:
+    import tempfile
+    roots = {tempfile.gettempdir(), os.environ.get("TMPDIR") or "", "/tmp", "/private/tmp"}
+    return [os.path.realpath(r) for r in roots if r]
+
+
+def _in_temp(path: str) -> bool:
+    real = os.path.realpath(path)
+    return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in _temp_roots())
+
+
+def _discard(path: str) -> None:
+    """Remove a file the agent handed over, but only a scratch file: its real path is under a temp folder AND so is
+    the folder it sits in (a symlink in home that points into temp is not scratch), and it does not name key material
+    (the same rule `_take` applies before reading). Anything else is left alone: `--delete` is for the agent's own
+    scratch files, never a way to remove a file by name."""
+    from readingroom.termout import _KEY_COMMAND
+    if not path or _KEY_COMMAND.search(path) or _KEY_COMMAND.search(os.path.realpath(path)):
+        return
+    if _in_temp(path) and _in_temp(os.path.dirname(os.path.abspath(path))):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _discard_all(paths: list, delete: bool) -> None:
+    if delete:
+        for p in paths:
+            _discard(p)
+
+
+def _clean(record: dict) -> dict:
+    """The record with lone surrogates replaced, once, AFTER `usage.fill` (which copies strings out of a transcript):
+    the same copy is posted and printed, so nothing after the post can fail to encode either."""
+    try:
+        return scrub_deep(record)
+    except ValueError as e:
+        sys.exit(f"record refused: {e}")
+
+
+def _take(path: str, delete: bool) -> str:
+    """The text of a file the agent wrote, as UTF-8 (bad bytes replaced). Refuses a path that names key material
+    (the vault, a keyring, join-keys.json, key backups, a recovery-words file: the room's own rule, termout's). With
+    `delete` the file is removed as soon as it is read, even if it cannot be read, so a refusal, a crash or a
+    failed request never leaves raw, ungated output lying around. Any problem is a one-line refusal naming the path."""
+    from readingroom.termout import _KEY_COMMAND
+    if _KEY_COMMAND.search(os.path.realpath(path)) or _KEY_COMMAND.search(path):
+        sys.exit(f"refusing to read {path}: it names key material (the vault, a keyring, a key file or backup)")
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", errors="replace")
+    except OSError as e:
+        sys.exit(f"cannot read {path}: {e.strerror or e}")
+    finally:
+        if delete:
+            _discard(path)
+
+
 def _ok(r: httpx.Response) -> dict:
     try:
         body = r.json()
     except ValueError:
         body = {"error": r.text[:300]}
     if r.status_code >= 400 or (isinstance(body, dict) and body.get("error")):
-        sys.exit(f"refused ({r.status_code}): {body.get('error') if isinstance(body, dict) else body}")
+        why = (body.get("error") or body.get("detail")) if isinstance(body, dict) else body
+        sys.exit(f"refused ({r.status_code}): {why}")
     return body
 
 
@@ -126,11 +198,47 @@ def main(argv=None) -> int:
     r_.add_argument("--since", default=""); r_.add_argument("--until", default="")
     r_.add_argument("--json", action="store_true")
     sub.add_parser("drafts")
+    op = sub.add_parser("output"); op.add_argument("key"); op.add_argument("--command", default="")
+    op.add_argument("--exit", type=int); op.add_argument("--duration", type=float); op.add_argument("--cwd", default="")
+    op.add_argument("--cast", help="a recorded asciicast v2 file (ops/rec.py); its timing is kept when the gate allows")
+    op.add_argument("--file", help="the command's output, read from this file instead of stdin")
+    op.add_argument("--command-file", dest="command_file",
+                    help="the command itself, read from a file the agent wrote with a FILE tool (so no shell ever "
+                         "parses it a second time); the same file is what the agent runs with `sh`")
+    op.add_argument("--from-panel-file", dest="from_panel_file",
+                    help="a Terminal-panel tab's text, read from this file (written with a FILE tool, never through a "
+                         "shell: the text is the person's and may contain anything)")
+    op.add_argument("--delete", action="store_true",
+                    help="remove the --file / --from-panel-file / --cast file once it is read, whatever the room answers")
+    op.add_argument("--drop", help="drop this output id instead of adding one")
+    op.add_argument("--from-panel", action="store_true",
+                    help="stdin is a Terminal-panel tab's text: split it by prompt, one output per command")
+    op.add_argument("--prompt", default=PANEL_PROMPT, help="the regex a prompt line matches; group `cmd` is the command")
+    ol = sub.add_parser("outputs"); ol.add_argument("key")
     s = sub.add_parser("stage"); s.add_argument("key"); s.add_argument("path")
     u = sub.add_parser("push"); u.add_argument("-m", "--message", required=True)
     o = sub.add_parser("done"); o.add_argument("key")
     x = sub.add_parser("actions"); x.add_argument("--since", default="")
     a = ap.parse_args(argv)
+    if a.cmd == "output":
+        files = [x for x in (a.file, a.from_panel_file, a.cast, a.command_file) if x]
+
+        def usage(msg: str):
+            if a.delete:                       # a usage error must not leave the agent's scratch files behind
+                for f in files:
+                    _discard(f)
+            sys.exit(msg)
+        modes = [bool(a.drop), bool(a.from_panel or a.from_panel_file), bool(a.cast), bool(a.file)]
+        if sum(modes) > 1:
+            usage("give one of --drop, --from-panel / --from-panel-file, --cast, --file")
+        if a.command_file and (a.command or a.cast or a.drop or a.from_panel or a.from_panel_file):
+            usage("--command-file goes with the command's output (--file or stdin), and not with --command")
+        if a.delete and not files:
+            usage("--delete needs --file, --from-panel-file, --cast or --command-file: it removes what it reads")
+        if a.delete:
+            bad = [f for f in files if not _in_temp(f)]
+            if bad:
+                usage(f"--delete only removes files under a temp folder, not {bad[0]}")
     room = a.room.rstrip("/")
     base = f"{room}/api/conversation"
     c = httpx.Client(timeout=httpx.Timeout(30.0, read=600.0), headers={"Origin": room})
@@ -151,6 +259,7 @@ def main(argv=None) -> int:
                 record = U.fill(record)
             except U.UsageError as e:
                 sys.exit(f"usage not measured: {e}")
+        record = _clean(record)                 # a JSON `\ud83d` escape cannot be encoded: httpx raised before the request left
         out = _ok(c.post(f"{base}/draft", json={"record": record}))
         print(f"kept: {out['key']} · {out['exchanges']} exchange(s) · {out['edges']} edge(s)\n"
               f"{U.summary(record.get('usage'))}\n{_route(out['route'])}")
@@ -179,6 +288,53 @@ def main(argv=None) -> int:
                 cost = f" · ${r[U.COST] / 1e6:,.4f}" if U.COST in r else " · unpriced"
                 print(f"      {r['agent']:12} {r['model']:22} {r['replies']:4} replies · "
                       f"{r['input'] + r['cache_write'] + r['cache_read']:>12,} in · {r['output']:>9,} out{cost}")
+    elif a.cmd == "output" and (a.from_panel or a.from_panel_file):
+        try:
+            text = _take(a.from_panel_file, a.delete) if a.from_panel_file else sys.stdin.buffer.read().decode(
+                "utf-8", errors="replace")
+            r = c.post(f"{base}/outputs/panel",
+                       json={"key": a.key, "text": text, **({"prompt": a.prompt} if a.prompt != PANEL_PROMPT else {})})
+            out = _ok(r)
+            for row in out["outputs"]:
+                if row.get("refused"):
+                    # why, never what: neither the command nor its output is repeated, as either may be the reason
+                    print(f"refused  ({row['refused']})")
+                else:
+                    red = sum((row.get("counts") or {}).values())
+                    print(f"{row['id']}  $ {row['command']}  ·  {row['size']} bytes"
+                          + (f"  ·  {red} redacted" if red else ""))
+            print("tag each kept output on its action as [output <id>]; the panel's text is not repeated here")
+        finally:
+            _discard_all(files, a.delete)       # whatever happened above, no scratch file is left behind
+    elif a.cmd == "output":
+        try:
+            if a.drop:
+                print(json.dumps(_ok(c.delete(f"{base}/outputs/{a.drop}", params={"key": a.key}))))
+            else:
+                command = _take(a.command_file, a.delete).strip("\n") if a.command_file else a.command
+                form = {"key": a.key, "command": command, "cwd": a.cwd}
+                if a.exit is not None:
+                    form["exit"] = a.exit
+                if a.duration is not None:
+                    form["duration_s"] = a.duration
+                if a.cast:
+                    form["cast"] = _take(a.cast, a.delete)
+                elif a.file:
+                    form["text"] = _take(a.file, a.delete)
+                else:
+                    form["text"] = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+                m = _ok(c.post(f"{base}/outputs", json=form))
+                red = sum((m.get("counts") or {}).values())
+                cut = m.get("truncated") or {}
+                print(f"{m['id']}  $ {m['command'] or '(no command)'}  ·  {m['size']} bytes"
+                      + (f"  ·  {red} redacted" if red else "")
+                      + (f"  ·  cut from {cut['lines']} lines" if cut.get("kept_tail") else "")
+                      + f"\ntag the action's outcome with: [output {m['id']}]")
+        finally:
+            _discard_all(files, a.delete)       # e.g. a refused command file must not strand the output file
+    elif a.cmd == "outputs":
+        for m in _ok(c.get(f"{base}/outputs", params={"key": a.key}))["outputs"]:
+            print(f"{m['id']}  $ {m['command'] or ''}  ·  {m['size']} bytes  ·  {m.get('timing')}")
     elif a.cmd == "drafts":
         for x in _ok(c.get(f"{base}/drafts"))["drafts"]:
             print(f"{x.get('key')}  ·  {x.get('exchanges')} exchange(s)  ·  {x.get('label') or ''}"
@@ -200,6 +356,7 @@ def main(argv=None) -> int:
                 record = U.fill(record)
             except U.UsageError as e:
                 sys.exit(f"usage not measured: {e}")
+            record = _clean(record)
             _ok(c.post(f"{base}/draft", json={"record": record}))
             closed_at = record["usage"].get("measured_at")
             print(U.summary(record.get("usage")))
@@ -217,12 +374,25 @@ def main(argv=None) -> int:
             rows = r.json().get("rows", []) if r.status_code == 200 else [{"path": p_} for p_ in s_["staged"]]
             for row in rows:
                 print(f"  {row.get('kind', 'add'):6} {row['path']}")
+            info = out.get("outputs_info") or {}
+            for oid, rel in (out.get("outputs", {}).get(s_["genesis"]) or {}).items():
+                i = info.get(oid) or {}
+                red = sum((i.get("counts") or {}).values())
+                cutn = i.get("truncated") or {}
+                print(f"  output {oid} → {rel}  ·  {i.get('size', '?')} bytes"
+                      + (f"  ·  {red} redacted ({', '.join(f'{k} {v}' for k, v in sorted(i['counts'].items()))})" if red else "")
+                      + (f"  ·  cut from {cutn['lines']} lines" if cutn.get("kept_tail") else "")
+                      + ("  ·  timing dropped" if i.get("timing") == "none" and i.get("from_cast") else ""))
             for w in s_.get("persons_words_name_other_chains") or []:
                 print(f"  NOTE: this record carries your own words in exchange {w['exchange']}, verbatim, and "
                       f"they name another chain ({', '.join(g[:10] + '…' for g in w['names'])}); "
                       "that chain's operator does not see this record, but this one's does")
         for sk in out.get("skip") or []:
             print(f"not saved on {sk['genesis'][:10]}…: {sk['reason']}")
+        if out.get("outputs_dropped"):
+            print(f"outputs not staged (their actions are in no chain's record): {', '.join(out['outputs_dropped'])}")
+        if out.get("outputs_untagged"):
+            print(f"outputs not staged (no action tags them): {', '.join(out['outputs_untagged'])}")
         print("\npush it on the person's word:  ops/converse.py push -m \"<their message>\"")
     elif a.cmd == "push":
         review = os.path.join(a.inbox, REVIEW)
@@ -247,6 +417,12 @@ def main(argv=None) -> int:
                 rv["batches"].remove(b)
                 with open(review, "w") as f:                # a pushed batch is never sent twice
                     json.dump(rv, f, indent=2)
+            elif out.get("needs") == "confirm_unlinked":
+                # the soft graph gate (E3). A conversation record and what it files under /conversations/ are not
+                # intake and never meet it, so this batch holds something else: it goes through its own intake
+                print(f"{b['archive']}: NOT pushed: {(out.get('coverage') or {}).get('line')}; these are not "
+                      f"conversation records and have no edges: {', '.join(out.get('unlinked') or [])}. Push them "
+                      "through their own intake (graph review round, then its push), not with the conversation")
             else:
                 print(f"{b['archive']}: NOT pushed ({r.status_code}): "
                       + json.dumps({k: out.get(k) for k in ("error", "kind", "conflicts", "state_warning")

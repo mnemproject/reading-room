@@ -90,7 +90,21 @@ PUBLIC_KEYS = {
 TEAM_ID = ""
 #: This shell's generation: bumped whenever the shell's native libraries or its contract with a payload change.
 #: A payload names the oldest shell it runs on (`shell_min`).
-SHELL = 1
+#: 2: the shell carries mnem-core (since archivist #1340 the vendored `content` modules are aliases of `mnem_core`,
+#: and the payload cannot carry it: it is an installed wheel, `vendor/mnem-archivist/services/_wheels`). A shell-1
+#: program has no `mnem_core`, so a payload from then on needs shell 2. `build/shell-modules.json` records the
+#: mnem-core version a shell froze, and `ops/release.py` refuses a payload whose vendored pin is another one.
+#: 3: the shell carries mnem-core 0.16.0 (shell 2 froze 0.12.0). The room calls the operator flows as
+#: `mnem_core.ops.<module>` (B11 wave d moved them out of the archivist's ops/ scripts, core 0.15.0), so a payload
+#: from then on cannot run on a shell-2 program's core: a new core is a new shell.
+#: 4: the shell carries mnem-core 0.17.1, the first public release (github.com/mnemproject/mnem-core v0.17.1; shell 3
+#: froze 0.16.0). The vendored archivist (65c88acd) carries Actants PR C, which needs core 0.17, and `ops/release.py`
+#: refuses a payload whose vendored pin differs from the shell's frozen core.
+#: Since R5 (mnem-archivist docs/auto-update-build-plan.md) a payload CARRIES the mnem-core it pins, unpacked from
+#: the vendored wheel at its root and loaded before the shell's own (`selftest` checks it), so a new core is no
+#: longer a new shell: `ops/release.py` refuses one only when core, or a module its code imports, needs a module
+#: this shell does not carry. The notes above say why each generation was cut, before that.
+SHELL = 4
 
 CHECK_EVERY = 6 * 3600
 CHECK_TIMEOUT = 10.0
@@ -139,6 +153,11 @@ class UpdateError(Exception):
 
 class PayloadBroken(UpdateError):
     """The payload itself is wrong (not a failure to fetch it): it is marked bad and never offered again."""
+
+
+class ShellNeeded(UpdateError):
+    """The payload needs a module this program's shell does not carry (for an install from the zip: its `.venv`).
+    Not the payload's fault, so it is never marked bad: the person needs a new program (`./setup.sh` again)."""
 
 
 # ── versions and signatures ────────────────────────────────────────────────────────────────────────────────
@@ -885,6 +904,103 @@ def swap_back(data_dir: str) -> None:
     shutil.rmtree(failed, ignore_errors=True)
 
 
+# ── applying a payload: one sequence for every program that updates (the desktop shell, `readingroom serve`) ──
+
+@dataclass
+class Applied:
+    """What `apply_payload` did. `ok`: `version` runs now and the floor is raised. Otherwise `why` says what
+    stopped it; `broken`: the payload is proven wrong and is marked bad (never offered or run again);
+    `swapped`: it had been swapped in, and was switched back; `quit`: the program is quitting, which says nothing
+    about the payload, so nothing is marked or switched back; `shell`: the self-test found a module the shell does
+    not carry (`ShellNeeded`), so the person needs a new program, and nothing is marked."""
+    ok: bool
+    version: str
+    why: str = ""
+    broken: bool = False
+    swapped: bool = False
+    quit: bool = False
+    shell: bool = False
+
+
+def _no_note(_: str) -> None:
+    pass
+
+
+def apply_payload(offer: Offer, data_dir: str, *, feed: str, keys: dict, selftest, stop, start, healthy,
+                  quitting=lambda: False, note=_no_note, shell: int = SHELL, log=print) -> Applied:
+    """Update to `offer`'s payload: stage it (download, sha256, safe unpack, every file signed: `stage`), self-test
+    it in a child (`selftest(folder)`, raising on failure; `subprocess.TimeoutExpired` and `ShellNeeded` are not the
+    payload's fault),
+    mark it checked on this shell, then `stop()` the room, `swap_in`, `start(swapped)` the room again and wait for
+    `healthy()`. A room that does not come up is switched back (`stop()`, `swap_back`, `start(False)`) and the
+    payload marked bad. On success the line's floor is raised, so nothing older is offered again.
+
+    The caller owns the room: `start(swapped)` runs whatever is current now (`swapped` is False when the swap did not
+    happen or was undone, so a program that restarts by re-exec can skip a pointless restart). `quitting()` is asked
+    between steps; `note(text)` is told each step for the menu or page. A failed download, self-test, swap or
+    health check is an `Applied`, not an exception (the disk work of a switch-back can still raise). `log` is called
+    like `print`, with `flush=True`."""
+    if offer is None or offer.kind != "payload":
+        return Applied(False, getattr(offer, "version", ""), "nothing to swap in")
+    version = offer.version
+
+    def failed(why: str, *, broken: bool, swapped: bool) -> Applied:
+        # Only a payload PROVEN broken (it failed its self-test, or the room did not come up on it) is marked
+        # bad; a download, disk or timing failure keeps the offer for another try.
+        log(f"reading-room: the update to {version} failed: {why}", flush=True)
+        if broken:
+            mark_bad(data_dir, version, offer.line)
+        if swapped and not quitting():
+            stop()
+            swap_back(data_dir)
+            start(False)
+        shutil.rmtree(os.path.join(payload_root(data_dir), "next"), ignore_errors=True)
+        return Applied(False, version, why, broken=broken, swapped=swapped)
+
+    note(f"Downloading {version}…")
+    log(f"reading-room: updating {offer.running or 'built in'} -> {version}", flush=True)
+    try:
+        nxt = stage(offer, data_dir, feed=feed, keys=keys, shell=shell)
+    except PayloadBroken as e:
+        return failed(str(e), broken=True, swapped=False)
+    except Exception as e:  # noqa: BLE001 — the network, the disk: try again later, nothing is marked
+        return failed(str(e), broken=False, swapped=False)
+    note(f"Checking {version}…")
+    try:
+        selftest(nxt)
+    except ShellNeeded as e:
+        done = failed(str(e), broken=False, swapped=False)
+        done.shell = True
+        return done
+    except Exception as e:  # noqa: BLE001
+        import subprocess
+        if isinstance(e, subprocess.TimeoutExpired):
+            return failed("its self-test took too long", broken=False, swapped=False)
+        return failed(str(e), broken=True, swapped=False)
+    mark_checked(nxt, shell)
+    if quitting():
+        return failed("quitting", broken=False, swapped=False)
+    note(f"Starting {version}…")
+    stop()
+    try:
+        swap_in(data_dir)
+    except Exception as e:  # noqa: BLE001 — the room must not be left stopped
+        start(False)
+        return failed(f"the swap failed ({e})", broken=False, swapped=False)
+    start(True)
+    ok = healthy()
+    if quitting():
+        return Applied(False, version, "quitting", quit=True)   # Quit stopped it: that says nothing of the payload
+    if not ok:
+        return failed("the room did not come up on it", broken=True, swapped=True)
+    log(f"reading-room: now running {version}", flush=True)
+    try:
+        raise_floor(data_dir, offer.line, version)              # nothing older is offered again
+    except Exception as e:  # noqa: BLE001 — the swap stands; a floor that cannot be written stops checks
+        log(f"reading-room: recording the update floor: {e}", flush=True)
+    return Applied(True, version)
+
+
 # ── the shell's installer ──────────────────────────────────────────────────────────────────────────────────
 
 def check_installer_signature(path: str, team_id: str = TEAM_ID) -> None:
@@ -907,8 +1023,9 @@ def check_installer_signature(path: str, team_id: str = TEAM_ID) -> None:
 # ── the payload's self-test (run by the shell, in a child, before the swapped-in room serves) ────────────
 
 def selftest(payload: str, data_dir: str) -> dict:
-    """What the shell asks of a payload before trusting it: the room's package and the vendored archivist both
-    load FROM THE PAYLOAD, the archivist's services import, and the data dir can be written. Raises on failure."""
+    """What the shell asks of a payload before trusting it: the room's package, the vendored archivist and (when the
+    payload carries it) mnem-core all load FROM THE PAYLOAD, the archivist's services import, and the data dir can
+    be written. Raises on failure."""
     import importlib
     payload = os.path.realpath(payload)
     rr = importlib.import_module("readingroom")
@@ -923,6 +1040,11 @@ def selftest(payload: str, data_dir: str) -> dict:
         mod = importlib.import_module(name)
         if not os.path.realpath(mod.__file__).startswith(payload + os.sep):
             raise UpdateError(f"{name} loaded from {mod.__file__}, not from the payload")
+    if os.path.isfile(os.path.join(payload, "mnem_core", "__init__.py")):
+        # a payload carries the mnem-core it pins (ops/release.py, R5): that copy, never the shell's, must load
+        core = importlib.import_module("mnem_core")
+        if not os.path.realpath(core.__file__).startswith(payload + os.sep):
+            raise UpdateError(f"mnem_core loaded from {core.__file__}, not from the payload")
     importlib.import_module("readingroom.server")
     os.makedirs(data_dir, mode=0o700, exist_ok=True)
     fd, probe = tempfile.mkstemp(dir=data_dir, prefix=".selftest-")

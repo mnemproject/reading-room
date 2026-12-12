@@ -31,6 +31,17 @@ ENV_DATA_DIR = "MNEM_ROOM_DATA_DIR"
 ENV_ARANN = "MNEM_ARANN"
 #: Where arann keeps its deployments, passed through to the arann CLI when set (arann's own variable).
 ENV_ARANN_HOME = "ARANN_HOME"
+#: Where "Try mnembyte" sends the person (readingroom/mnembyte_offer.py): mnembyte.net unless set, e.g. to a staging
+#: mnembyte. Only scheme, host and path are kept; the room adds a fixed page path and nothing else.
+ENV_MNEMBYTE_URL = "MNEM_MNEMBYTE_URL"
+#: AGENT ENVIRONMENTS (readingroom/environments.py, docs/agent-environments.md): where the agents' folders live
+#: (default ~/.mnem-agents), where Claude keeps scheduled tasks (read only, for the schedule state), the agent folder
+#: THIS room serves when it is an agent's room (set by that folder's bin/env), and the person's own room, which an
+#: agent's room links back to.
+ENV_AGENTS_DIR = "MNEM_AGENTS_DIR"
+ENV_SCHEDULED_TASKS_DIR = "MNEM_SCHEDULED_TASKS_DIR"
+ENV_AGENT_ENV = "MNEM_AGENT_ENV"
+ENV_HOME_ROOM_URL = "MNEM_HOME_ROOM_URL"
 
 
 @dataclass
@@ -44,6 +55,12 @@ class Config:
     port: int = 8377
     arann_cli: Optional[str] = None         # MNEM_ARANN — else `arann` on PATH
     arann_home: Optional[str] = None        # ARANN_HOME — passed through to arann
+    mnembyte_url: Optional[str] = None      # MNEM_MNEMBYTE_URL — else https://mnembyte.net
+    # None (a Config built by hand, as tests do) keeps both under the data dir; from_env gives the real defaults
+    agents_dir: Optional[str] = None        # MNEM_AGENTS_DIR — else ~/.mnem-agents
+    scheduled_tasks_dir: Optional[str] = None   # MNEM_SCHEDULED_TASKS_DIR — else ~/.claude/scheduled-tasks (read only)
+    agent_env: Optional[str] = None         # MNEM_AGENT_ENV — set only in an agent's room
+    home_room_url: Optional[str] = None     # MNEM_HOME_ROOM_URL — the person's room, from an agent's room
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -54,7 +71,12 @@ class Config:
         cfg = cls(chain_id=os.environ.get(ENV_CHAIN_ID) or None,
                   data_dir=os.environ.get(ENV_DATA_DIR) or cls.data_dir,
                 arann_cli=os.environ.get(ENV_ARANN) or None,
-                arann_home=os.environ.get(ENV_ARANN_HOME) or None)
+                arann_home=os.environ.get(ENV_ARANN_HOME) or None,
+                mnembyte_url=os.environ.get(ENV_MNEMBYTE_URL) or None,
+                agents_dir=os.environ.get(ENV_AGENTS_DIR) or "~/.mnem-agents",
+                scheduled_tasks_dir=os.environ.get(ENV_SCHEDULED_TASKS_DIR) or "~/.claude/scheduled-tasks",
+                agent_env=os.environ.get(ENV_AGENT_ENV) or None,
+                home_room_url=os.environ.get(ENV_HOME_ROOM_URL) or None)
         for k, v in overrides.items():
             setattr(cfg, k, v)
         return cfg

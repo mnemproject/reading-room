@@ -67,21 +67,24 @@
   var VID = ['mp4', 'webm', 'mov', 'm4v', 'mkv'], AUD = ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'opus', 'aac'];
   var TXT = ['txt', 'md', 'csv', 'log'], REC = ['yobj', 'json', 'ytype'];
   function kindFromMime(m) {
-    m = (m || '').toLowerCase(); if (!m) return null;
+    m = (m || '').toLowerCase().split(';')[0].trim(); if (!m) return null;
+    // "no type known" says nothing: the extension decides (a `.cast` stored before the room knew its type)
+    if (m === 'application/octet-stream') return null;
     if (m.indexOf('image/') === 0) return 'image'; if (m.indexOf('video/') === 0) return 'video';
     if (m.indexOf('audio/') === 0) return 'audio'; if (m.indexOf('application/pdf') === 0) return 'pdf';
+    if (m.indexOf('application/x-asciicast') === 0) return 'terminal';
     if (m.indexOf('text/') === 0) return 'text'; return 'file';
   }
   function kindOf(e) {
     if (e.is_folder) return 'folder';
     var x = ext(e.path);
     if (IMG_ALL.indexOf(x) >= 0) return 'image'; if (VID.indexOf(x) >= 0) return 'video'; if (AUD.indexOf(x) >= 0) return 'audio';
-    if (x === 'pdf') return 'pdf'; if (REC.indexOf(x) >= 0) return 'record'; if (TXT.indexOf(x) >= 0) return 'text';
+    if (x === 'pdf') return 'pdf'; if (x === 'cast') return 'terminal'; if (REC.indexOf(x) >= 0) return 'record'; if (TXT.indexOf(x) >= 0) return 'text';
     return 'file';
   }
   function inlineOK(kind, mime, path) {
     if (kind === 'image') { var m = (mime || '').split(';')[0]; return m ? ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'].indexOf(m) >= 0 : IMG.indexOf(ext(path)) >= 0; }
-    return kind === 'video' || kind === 'audio' || kind === 'pdf' || kind === 'text';
+    return kind === 'video' || kind === 'audio' || kind === 'pdf' || kind === 'text' || kind === 'terminal';
   }
   function typeLabel(e) {
     if (e.is_folder) return 'folder';
@@ -138,6 +141,7 @@
     else if (kind === 'video') add('path', { d: 'M16 15v13l11-6.5z', fill: 'currentColor' });
     else if (kind === 'audio') { add('path', { d: 'M18 16v11', stroke: 'currentColor', 'stroke-width': 2 }); add('circle', { cx: 15.5, cy: 27.5, r: 2.5, fill: 'currentColor' }); add('path', { d: 'M18 16l8-3v11', fill: 'none', stroke: 'currentColor', 'stroke-width': 2 }); add('circle', { cx: 23.5, cy: 25.5, r: 2.5, fill: 'currentColor' }); }
     else if (kind === 'record') { add('path', { d: 'M17 16c-3 0-3 2-3 4s0 4-3 4c3 0 3 2 3 4s0 4 3 4M23 16c3 0 3 2 3 4s0 4 3 4c-3 0-3 2-3 4s0 4-3 4', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8 }); }
+    else if (kind === 'terminal') { add('path', { d: 'M14 18l5 4-5 4', fill: 'none', stroke: 'currentColor', 'stroke-width': 2 }); add('path', { d: 'M21 28h7', stroke: 'currentColor', 'stroke-width': 2 }); }
     else if (kind === 'pdf' || kind === 'text') { [17, 22, 27].forEach(function (y) { add('path', { d: 'M14 ' + y + 'h12', stroke: 'currentColor', 'stroke-width': 2 }); }); }
     return s;
   }
@@ -390,6 +394,8 @@
       loadRecord(e.path, e.kuri).then(function (c) {
         if (isBookmark(c.rec)) { openBookmark(e, c.rec, norm(e.path)); return; }
         if (isDeck(c.rec) && baseName(e.path) === 'deck.yobj') { location.href = presentUrl(parentOf(norm(e.path))); return; }
+        if (isAiSession(c.rec)) { location.href = playUrl(norm(e.path)); return; }
+        if (mediaPlayerOf(c.rec)) { location.href = mediaPlayerUrl(c.rec, norm(e.path)); return; }
         var content = contentOf(c.rec); if (content) openViewer(e, content, c.rec);
         else if (c.rec) openReading(e, c.rec, norm(e.path));
         else { mark(selectedTile, e); showContext(e); }
@@ -450,7 +456,7 @@
       }
       entries.sort(function (a, b) { if (!!a.is_folder !== !!b.is_folder) return a.is_folder ? -1 : 1; return baseName(a.path).localeCompare(baseName(b.path)); });
       listed = append ? listed.concat(entries) : entries.slice();
-      siteButton(); presentButton();
+      siteButton(); presentButton(); if (!append) listBadge();
       prefetchRecords(entries);                   // one POST for the folder's records; tiles await it
       entries.forEach(function (e) { box.appendChild(icon(e)); });
       scanBadges(entries, folder);                // mnemdrive's safety check, where it has something to say
@@ -496,7 +502,40 @@
     b.hidden = !has;
     if (has) b.href = presentUrl(here);
   }
-  function refresh() { recordCache = {}; recordReads = {}; recordGen++; return go(folder); }
+  // A LIST: a folder whose own entries include `list.yobj` (a /ytypes/room_list/ marker) is a list
+  // (docs/lists-and-feeds-build-plan.md §2). The marker's label shows as a badge beside the folder title, with its
+  // view when that is not the folder view. The folder view is still what renders: listViewFor() is the one hook a
+  // view plugs into. The list.yobj row itself stays visible in the grid.
+  function listViewFor(marker) {
+    // L1 knows only the folder view; L3 adds 'timeline' here (and an unknown view always falls back to folder)
+    return 'folder';
+  }
+  // Known limit, handled in a later PR (N2): this looks for list.yobj in the entries shown so far, which is the
+  // first page of a folder until "Show more" is pressed, so a big folder whose marker sorts past page 1 shows no badge.
+  var listGen = 0;                                     // a newer folder load makes an older badge read stale
+  function listBadge() {
+    var here = norm(folder), at = folder, gen = ++listGen;
+    var box0 = $('crumbs');
+    if (box0) Array.prototype.forEach.call(box0.querySelectorAll('.list-badge'), function (n) { n.remove(); });
+    var has = listed.some(function (e) {
+      return !e.is_folder && !e.removed && norm(e.path) === (here === '/' ? '' : here) + '/list.yobj';
+    });
+    if (!has || here === '/') return;
+    api(base + '/list-marker?folder=' + encodeURIComponent(at)).then(function (r) {
+      if (gen !== listGen || folder !== at) return;    // the person has moved on (or the folder reloaded)
+      if (!r.ok) { console.warn('list-marker read failed for ' + at + ': ' + ((r.j && r.j.error) || r.status)); return; }
+      var m = r.j && r.j.marker;
+      if (!m) return;                                  // a list.yobj that is not a room_list marker
+      var box = $('crumbs'); if (!box) return;
+      Array.prototype.forEach.call(box.querySelectorAll('.list-badge'), function (n) { n.remove(); });
+      var text = 'List · ' + (m.label || baseName(here)) + (m.view && m.view !== 'folder' ? ' · ' + m.view : '');
+      var chip = el('span', 'chip role list-badge', text);
+      chip.title = 'this folder is a list (' + (m.role || 'custom') + ')' + (m.staged ? ' — staged, not pushed' : '');
+      box.appendChild(chip);
+      listViewFor(m);                                  // 'folder' for now: the grid above is the view
+    });
+  }
+  function refresh() { recordCache = {}; recordReads = {}; recordGen++; castRead = null; return go(folder); }
 
   // ------------------------------------------------------------------ context panel
   var EXTRACTED = ['dimensions', 'duration', 'duration_seconds', 'extracted_metadata', 'frame_tags', 'latitude', 'longitude', 'altitude',
@@ -547,6 +586,7 @@
   // load() so the decoder and the range requests are released.
   function stopMedia(root) {
     if (!root) return;
+    if (window.terminal) window.terminal.stopAll(root);   // a replaying terminal output stops its timer too
     root.querySelectorAll('.video-full').forEach(function (f) { if (f._leave) f._leave(); });
     root.querySelectorAll('video,audio').forEach(function (m) {
       try { m.pause(); } catch (x) {}
@@ -687,6 +727,7 @@
       mediaRows.push(kv('type', content.mime || content.kind));
       if (content.size != null) mediaRows.push(kv('size', fmtSize(content.size) + '  (' + content.size + ' bytes)'));
       if (content.kuri) mediaRows.push(kv('kuri', null, { node: window.chainText.kuri(content.kuri) }));
+      if (content.kind === 'terminal') terminalRows(content, mediaRows);
     }
     [section('media', mediaRows), section('subtitles', subRows), section('extracted', ex), section('record', rest), section('provenance', pv)].forEach(function (s) { if (s) body.appendChild(s); });
     var g = Array.isArray(rec.graph) ? rec.graph : [];
@@ -1154,6 +1195,13 @@
                      playable ? '' : 'a deck record plays when it is named deck.yobj, in its deck\'s folder');
           $('act-open').textContent = 'Present';
           body.appendChild(deckPanel(rec, deckDir, playable));
+        } else if (isAiSession(rec)) {
+          setActions(function () { location.href = playUrl(norm(recPath)); }, null, '');
+          $('act-open').textContent = 'Play';
+          body.appendChild(aiSessionPanel(rec, norm(recPath)));
+        } else if (mediaPlayerOf(rec)) {
+          setActions(function () { location.href = mediaPlayerUrl(rec, norm(recPath)); }, null, '');
+          $('act-open').textContent = MEDIA_PLAYERS[rec.ytype][1];
         } else if (content) {
           setActions(content.open ? function () { openViewer(e, content, rec); } : null, contentUrl(content, true), content.open ? '' : "this media type can't be opened here — download is available");
           var pv = contentPreview(content, rec); if (pv) body.appendChild(pv);
@@ -1283,6 +1331,7 @@
     else if (kind === 'video') { node = el('video'); node.src = url; node.controls = true; node.autoplay = true; addSubtitles(node, subtitleSources(e, content, rec)); }
     else if (kind === 'audio') { node = el('audio'); node.src = url; node.controls = true; node.autoplay = true; }
     else if (kind === 'pdf') { node = el('iframe', 'viewer-pdf'); node.src = url; node.title = baseName(e.path); }
+    else if (kind === 'terminal') { node = terminalViewer(url); }
     else {
       // a text leaf is fetched through the media gateway, which can be a remote read: the pane says so,
       // and says so too when the read fails rather than sitting on "loading…" for good
@@ -1296,6 +1345,62 @@
     }
     body.appendChild(node);
     log('Opened ' + baseName(e.path));
+  }
+  // ------------------------------------------------------------------ terminal output
+  // An asciicast `.cast` opens as a terminal (terminal.js: colours, `\r` progress bars collapsed, the exit footer).
+  // Fetched like a text leaf, with the same loading and failure notes; a file that does not parse is shown as plain
+  // text, with one line saying why.
+  // The viewer's read of a cast. ONE entry is kept, so reopening the cast just shown does not fetch it again, and
+  // only when that is safe and cheap: the address names a kuri (content-addressed, so it can never go stale — a
+  // `?path=` address can be re-staged under the same path, so it is never kept, and opening one drops the entry),
+  // and the text is at most CAST_KEEP (above it, the text is let go once the viewer has drawn it). A failed read is
+  // forgotten, so the next open tries again. A refresh drops the entry too.
+  var CAST_KEEP = 2 * 1024 * 1024, castRead = null;   // {url, p}
+  function readCast(url) {
+    if (castRead && castRead.url === url) return castRead.p;
+    var p = fetch(url).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then(function (t) { if (t.length > CAST_KEEP && castRead && castRead.p === p) castRead = null; return t; });
+    castRead = /[?&]kuri=/.test(url) ? { url: url, p: p } : null;
+    p.catch(function () { if (castRead && castRead.p === p) castRead = null; });
+    return p;
+  }
+  // The record panel needs the header only, which is the cast's first line: it asks for the first CAST_HEAD bytes
+  // (a Range read) and keeps the text up to the first newline. A server that ignores Range answers 200 with the
+  // whole file; that is read only when its Content-Length says it is small, else the fields show as unknown.
+  var CAST_HEAD = 65536;
+  function castHead(url) {
+    return fetch(url, { headers: { Range: 'bytes=0-' + (CAST_HEAD - 1) } }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (r.status !== 206) {
+        var cl = r.headers.get('Content-Length'), len = cl == null || cl === '' ? NaN : Number(cl);   // none: not small
+        if (!(len >= 0 && len <= CAST_HEAD)) throw new Error('the server sent the whole cast');
+      }
+      return r.text();
+    }).then(function (t) { t = String(t).slice(0, CAST_HEAD); var nl = t.indexOf('\n'); return nl >= 0 ? t.slice(0, nl) : t; });
+  }
+  // the record panel's media rows for a cast: command, exit and duration, from its header
+  function terminalRows(content, rows) {
+    var cmd = el('span', 'mono', '…'), ex = el('span', 'mono', '…'), du = el('span', 'mono', '…');
+    rows.push(kv('command', null, { node: cmd }), kv('exit', null, { node: ex }), kv('duration', null, { node: du }));
+    castHead(contentUrl(content, false)).then(function (t) {
+      var h = window.terminal.headerFields(t) || {};
+      cmd.textContent = h.command != null ? '$ ' + h.command : '—';
+      ex.textContent = h.exit != null ? (h.exit === 0 ? '✓ ' : '✗ ') + h.exit : '—';
+      du.textContent = h.duration || '—';
+    }, function () { cmd.textContent = ex.textContent = du.textContent = '—'; });
+  }
+  function terminalViewer(url) {
+    var box = el('div', 'viewer-term'); box.appendChild(window.busy.node('loading…'));
+    readCast(url)
+      .then(function (t) {
+        box.textContent = '';
+        var parsed = window.terminal.parse(t), node = parsed.error ? null : window.terminal.render(parsed);
+        if (node) { box.appendChild(node); return; }
+        box.appendChild(el('p', 'faint viewer-term-note', 'Shown as plain text: ' + (parsed.error || 'it could not be drawn as a terminal') + '.'));
+        box.appendChild(el('pre', 'mono viewer-text', t));
+      })
+      .catch(function (er) { box.textContent = ''; box.appendChild(el('pre', 'mono viewer-text', 'Could not read this object: ' + String((er && er.message) || er))); });
+    return box;
   }
   // ------------------------------------------------------------------ markdown
   // A .md file opens RENDERED, with a Raw toggle (the choice is remembered on this browser). markdown.js does the
@@ -1425,6 +1530,23 @@
   // A record with no content of its own (a conversation, a note, a type's own record…) opens as a READING of what
   // it says: reading.js builds it from the record as text, and its links are ones it built (this room's resolver for
   // metarium://, this book for a path, a new tab for https). A staged record says it is not stored yet.
+  // a leaf of this book as text, for the reading view's terminal outputs: by its path through the media route, or a
+  // leaf staged in this room by its pending bytes (kuri). A refusal rejects with `status` and `missing` on the error.
+  // The media route answers a leaf that is not in the tree with 409 {"error": "NotInTree: …"} (every JoinError is a
+  // 409), so `missing` is a 404 or that 409 — not a key refusal, a 5xx or any other 409.
+  function readBookLeaf(p) {
+    var q = norm(inBook(p)), staged = pending.adds[q];
+    var url = staged && staged.kuri ? contentUrl({ kuri: staged.kuri, name: baseName(q) }, false) : leafUrl(q, false);
+    return fetch(url).then(function (r) {
+      if (r.ok) return r.text();
+      return Promise.resolve().then(function () { return r.json(); }).then(null, function () { return {}; }).then(function (j) {
+        var said = String((j && typeof j === 'object' && j.error) || '');
+        var er = new Error('HTTP ' + r.status); er.status = r.status;
+        er.missing = r.status === 404 || (r.status === 409 && /^NotInTree\b/.test(said));
+        throw er;
+      });
+    });
+  }
   function openReading(e, rec, recPath) {
     var body = $('viewer-body'); stopMedia(body); body.textContent = '';
     pauseMedia($('panel-body'));
@@ -1440,6 +1562,9 @@
       bookHref: function (p) { return bookHref(norm(inBook(p))); },   // a full ypath (/<book>/…) names this book too
       openBookPath: function (p) { W.close('viewer'); closeViewer(); openBookPath(norm(inBook(p))); },
       openMetarium: followMetarium,
+      recordPath: norm(inBook(recPath)),
+      // a terminal output beside the record: read by its path in this book (a staged one by its pending bytes)
+      readLeaf: readBookLeaf,
     });
     if (e.staged || pending.adds[norm(recPath)]) page.insertBefore(el('p', 'bm-warn', 'Pending — staged in this room, not yet stored on chain.'), page.firstChild);
     body.appendChild(page);
@@ -1483,6 +1608,45 @@
       a.title = 'play it full screen in this room, on this machine only, with the notes in a presenter window';
       s.appendChild(a);
     }
+    return s;
+  }
+
+  // ------------------------------------------------------------------ AI sessions
+  // an AI SESSION (/ytypes/ai_session/, book-local): a session, one of its versions, or a timeline entry. Each plays
+  // the storyboard it points at in the room's reel player (docs/ai-session-player.md); the player resolves the record.
+  // only the kinds the player plays: any other ai_session record opens as a reading, like any record
+  var AI_SESSION_KINDS = ['session', 'version', 'timeline'];
+  function isAiSession(rec) {
+    return !!(rec && typeof rec === 'object' && (rec.ytype === '/ytypes/ai_session/' || rec.ytype === 'ai_session') &&
+              AI_SESSION_KINDS.indexOf(rec.kind) >= 0);
+  }
+  function playUrl(recPath) {
+    return '/play/' + encodeURIComponent(A) + '/' + encodeURIComponent(B) + norm(recPath).split('/').map(encodeURIComponent).join('/');
+  }
+  // a MEDIA LIST (readingroom/media_lists.py): each kind opens in its ONE player (/player/<player>/…), which refuses
+  // any other record. A custom playlist has no player yet: it opens as a reading.
+  var MEDIA_PLAYERS = {
+    '/ytypes/audio_playlist/': ['audio', 'Play'], '/ytypes/video_playlist/': ['video', 'Play'],
+    '/ytypes/gif_playlist/': ['gif', 'Play GIFs'], '/ytypes/image_gallery/': ['gallery', 'Open gallery']
+  };
+  function mediaPlayerOf(rec) { return !!(rec && typeof rec === 'object' && MEDIA_PLAYERS[rec.ytype]); }
+  function mediaPlayerUrl(rec, recPath) {
+    return '/player/' + MEDIA_PLAYERS[rec.ytype][0] + '/' + encodeURIComponent(A) + '/' + encodeURIComponent(B) +
+      norm(recPath).split('/').map(encodeURIComponent).join('/');
+  }
+  function aiSessionPanel(rec, recPath) {
+    var s = el('section', 'panel-section bm-panel');
+    s.appendChild(el('div', 'eyebrow', 'AI session · ' + (str(rec.kind) || 'record')));
+    s.appendChild(el('div', 'bm-title', str(rec.title) || str(rec.label) || baseName(recPath)));
+    var meta = el('div', 'bm-meta');
+    if (str(rec.at)) meta.appendChild(el('span', 'chip', str(rec.at)));
+    var n = arr(rec.versions).length; if (n) meta.appendChild(el('span', 'mono faint', n + ' version' + (n === 1 ? '' : 's')));
+    s.appendChild(meta);
+    var para = str(rec.description) || str(rec.summary);
+    if (para) s.appendChild(el('p', 'panel-desc', para));
+    var a = el('a', 'bm-open', 'Play'); a.href = playUrl(recPath);
+    a.title = rec.kind === 'session' ? 'play its latest version in this room\'s player' : 'play the storyboard in this room\'s player';
+    s.appendChild(a);
     return s;
   }
 
@@ -2012,6 +2176,9 @@
                        : session.head ? document.createTextNode('— (first commit)') : window.busy.node('reading…'),
       copy: baseRoot || undefined }));
     facts.appendChild(field('Changes', pending.rows.length + ' object' + (pending.rows.length === 1 ? '' : 's') + ' · ' + fmtSize(total) + ' (' + total + ' bytes)'));
+    // graph coverage (E3): "35 items, 112 edges, 0 items with none"; Sign asks twice when it is not 0
+    // (also when only exempt records wait on a target: "push that first" must show even with 0 items)
+    if (pending.coverage && (pending.coverage.items || (pending.coverage.waiting_targets || []).length)) facts.appendChild(field('Graph', pending.coverage.line));
     $('commit-statement').textContent = 'Storing seals ' + (pending.rows.length === 1 ? 'this object' : 'these ' + pending.rows.length + ' objects') +
       ' into book ' + B.slice(0, 8) + '…, signs the commit with your key, and anchors the new root on ' + chainName +
       (chan != null ? ', channel ' + chan : '') + '. An anchored commit is permanent: a later commit can supersede it; nothing removes it.';
@@ -2050,11 +2217,27 @@
     // the acknowledgement is about the rows the sheet DISPLAYED, so tell the server what those were: a
     // second tab (or a refresh after an upload) can move the pending log under an open sheet, and
     // without this the push stores whatever the log holds under "I have reviewed these changes".
-    window.busy.wrap(go, post(base + '/approve', { message: msg, expect_paths: pending.rows.map(function (r) { return r.path; }).join('\n') }),
+    send(null);
+    function send(unlinked) {
+    var body = { message: msg, expect_paths: pending.rows.map(function (r) { return r.path; }).join('\n') };
+    if (unlinked) body.confirm_unlinked = unlinked.join('\n');
+    window.busy.wrap(go, post(base + '/approve', body),
                      { label: 'Signing and anchoring…' }).then(function (r) {
       // off() has already handed Sign back in the state it was clicked in — enabled — so the refusal
       // paths below only have to say what happened.
       $('commit-cancel').disabled = false; prog.hidden = true; prog.textContent = '';
+      // THE SOFT GATE (E3, staging.approve): items with no edges are pushed only on a second confirmation
+      // naming them, for this batch only; the room records it with the push
+      if (!r.ok && r.j.needs === 'confirm_unlinked' && !unlinked) {
+        var names = (r.j.unlinked || []).slice(0, 20).map(function (p) { return '  ' + p; }).join('\n');
+        if (window.confirm(((r.j.coverage && r.j.coverage.line) || '') + '\n\nThese items have no edges:\n' + names +
+                      ((r.j.unlinked || []).length > 20 ? '\n  …' : '') + '\n\nThe graph review round links each item ' +
+                      'before a push. Store them as they are? (A second confirmation, for this batch only.)')) {
+          $('commit-cancel').disabled = true; prog.hidden = false;
+          prog.appendChild(window.busy.node('Signing with your key, anchoring on chain…'));
+          return send(r.j.unlinked);
+        }
+      }
       if (!r.ok) { err.hidden = false; err.textContent = r.j.error || ('store failed: ' + r.status); log('Store failed: ' + err.textContent, 'danger'); return; }
       if (r.j.kind !== 'fast_forward') {
         err.hidden = false;
@@ -2063,6 +2246,7 @@
       }
       renderReceipt(r.j, msg);
     });
+    }
   }
   function pane_note(node) { $('receipt-facts').parentNode.insertBefore(node, $('receipt-facts').nextSibling); }
   function renderReceipt(out, msg) {
@@ -3125,7 +3309,33 @@
     listed.forEach(function (x) { if (norm(x.path) === norm(p)) hit = x; });
     if (hit) activate(hit);
   }
+  // `&mint=1` then opens the Mint as NFT sheet on that record (the /browse#…&mint=1 deep link, R3). The record's
+  // panel is shown straight (not through the tile's delayed click, which would land after the sheet and front the
+  // panel over it), then the sheet opens last. Only a stored record (a .yobj neither staged nor removed) mints.
+  var mintAt = false;
+  try { mintAt = new URLSearchParams(location.search).get('mint') === '1'; } catch (x) {}
+  function mintRefuse(text) { W.open('mint'); window.rrMint.refuse(text); }
   go(startAt).then(function () {
+    if (mintAt) {
+      if (!selectAt) return mintRefuse('The link asked to mint, but names no record.');
+      var want = /\.yobj$/.test(selectAt) ? selectAt : selectAt + '.yobj';      // a content leaf mints through its record
+      var hit = null;
+      listed.forEach(function (x) { if (norm(x.path) === norm(want)) hit = x; });
+      if (hit) {
+        var tile = $('entries').querySelector('[data-path="' + (window.CSS && CSS.escape ? CSS.escape(hit.path) : hit.path) + '"]');
+        if (tile) { mark(tile, hit); tile.scrollIntoView({ block: 'nearest' }); }
+        showContext(hit);
+        if (kindOf(hit) !== 'record' || hit.staged || hit.removed)
+          return mintRefuse(norm(hit.path) + ' cannot be minted: only a stored record (a .yobj that is not staged or removed) can.');
+        window.rrMint.open({ path: norm(hit.path), kuri: hit.kuri || null }); W.open('mint');
+        return;
+      }
+      // not on the listing's first page: its panel straight, and the sheet, which reads the record itself and says
+      // so plainly if it is not one
+      showContext({ path: want, is_folder: false });
+      window.rrMint.open({ path: norm(want), kuri: null }); W.open('mint');
+      return;
+    }
     if (!selectAt) return;
     var at = selectPath(selectAt) ? selectAt : selectPath(selectAt + '.yobj') ? selectAt + '.yobj' : null;
     if (at && openAt) openListed(at);

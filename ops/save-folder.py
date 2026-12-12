@@ -15,6 +15,11 @@ WITHOUT A TERMINAL (an agent driving it) the push is two steps, so the person se
     save-folder.py <inbox> --archive <a> --book <uuid> --to /uploads/me --stage-only   # stage + show; stops
     save-folder.py <inbox> --archive <a> --book <uuid> --push -m "<their message>"     # pushes THAT batch
 
+Between the two, the GRAPH REVIEW ROUND runs on the staged batch (skill mnem-graph-review): labels, descriptions
+and edges, re-staged through the room's `POST …/graph/batch`. The room's soft gate refuses a push holding items
+with no edges unless `--confirm-unlinked <digest>` gives the person's second confirmation of the list they saw
+(the digest is printed beside it).
+
 `--stage-only` records the batch it showed in `.reading-room-review.json`; `--push` uploads nothing and
 pushes only that recorded set — the room's `expect_paths` guard refuses the push if anything was staged
 or unstaged in the book since (a file added to the inbox afterwards, an upload from the browser).
@@ -73,11 +78,35 @@ def _dump(inbox: str, name: str, obj: dict) -> None:
     os.replace(tmp, p)
 
 
+def _list_digest(paths) -> str:
+    """A short name for ONE list of items with no edges. `--confirm-unlinked <digest>` confirms exactly the list that
+    was printed with it: if the list changed since (an item linked, a new one staged), the digests differ and the
+    push stops before anything is sent."""
+    return hashlib.sha256("\n".join(sorted(paths)).encode()).hexdigest()[:12]
+
+
+def _print_unlinked(unlinked: list) -> None:
+    for p in unlinked:
+        print(f"  {p}")
+    print(f"(this list's digest: {_list_digest(unlinked)} — to push these as they are, on the person's word for THIS "
+          f"list: --push --confirm-unlinked {_list_digest(unlinked)})")
+
+
 def _check(r: httpx.Response) -> dict:
     try:
         body = r.json()
     except ValueError:
         body = {"error": r.text[:300]}
+    if isinstance(body, dict) and body.get("needs") == "confirm_unlinked":
+        # the room's soft graph gate (E3): items with no edges are pushed only on a second confirmation
+        unlinked = list(body.get("unlinked") or [])
+        items = "\n".join(f"  {p}" for p in unlinked)
+        raise SystemExit(
+            f"save-folder: NOT pushed. {(body.get('coverage') or {}).get('line', '')}. These items have no edges:\n"
+            f"{items}\nRun the graph review round (skill mnem-graph-review) to label and link them, then --push "
+            "again. If the batch is thin for a good reason and the person, having seen THIS list, says so, push with "
+            f"--confirm-unlinked {_list_digest(unlinked)} (a second confirmation of exactly this list; the room "
+            "records it with the push).")
     if r.status_code >= 400 or (isinstance(body, dict) and body.get("error")):
         raise SystemExit(f"save-folder: the room refused ({r.status_code}): {body.get('error', body)}")
     return body
@@ -89,11 +118,19 @@ def _show_pending(pending: dict) -> list:
         path = row.get("path")
         paths.append(path)
         print(f"  {row.get('change') or row.get('kind') or '':10s} {path}  {row.get('size') or ''}")
+    cov = pending.get("coverage")
+    if cov:
+        print(f"\nGraph coverage: {cov['line']}.")
+        if cov.get("unlinked"):
+            print("No edges yet (the graph review round links these before the push):")
+            _print_unlinked(cov["unlinked"])
     return paths
 
 
-def _approve(c, api: str, paths: list, message, identity=None, target=None) -> dict:
+def _approve(c, api: str, paths: list, message, identity=None, target=None, unlinked=None) -> dict:
     data = {"expect_paths": "\n".join(paths)}
+    if unlinked:
+        data["confirm_unlinked"] = "\n".join(unlinked)   # the person's second confirmation, for these items only
     if identity:
         data["identity"] = identity   # the identity the batch was shown under; the room refuses another
     if message:
@@ -143,7 +180,15 @@ def main(argv=None) -> int:
                     help="the fingerprint of the target card the person confirmed (ops/target-card.py); the room "
                          "refuses every upload and the push if they would land on another chain, book or identity")
     mode.add_argument("--dry-run", action="store_true", help="list what would be uploaded; touch nothing")
+    ap.add_argument("--confirm-unlinked", metavar="DIGEST", default=None,
+                    help="with --push: the person's SECOND confirmation that the items without edges go as they are "
+                         "(the room's soft graph gate). DIGEST is printed beside the list they were shown (at "
+                         "--stage-only, or in a refused --push); it confirms exactly that list, and the push stops "
+                         "if the list has changed since. The room records it with the push. Never a standing "
+                         "answer: one list, on their word")
     a = ap.parse_args(argv)
+    if a.confirm_unlinked and not a.push:
+        raise SystemExit("save-folder: --confirm-unlinked goes with --push, after the person has seen the batch")
 
     inbox = os.path.abspath(os.path.expanduser(a.inbox))
     if not os.path.isdir(inbox):
@@ -171,8 +216,23 @@ def main(argv=None) -> int:
         for p in reviewed["paths"]:
             print(f"  {p}")
         with client as c:
+            unlinked = None
+            if a.confirm_unlinked:
+                cov = _check(c.get(f"{api}/pending")).get("coverage") or {}
+                unlinked = cov.get("unlinked") or []
+                if _list_digest(unlinked) != a.confirm_unlinked.strip():
+                    print(f"The items with no edges now ({cov.get('line')}):")
+                    _print_unlinked(unlinked)
+                    raise SystemExit(
+                        f"save-folder: NOT pushed. --confirm-unlinked {a.confirm_unlinked} confirms a list that is "
+                        "not the one in the batch now (an item was linked, or another was staged). Show the person "
+                        "the list above; on their word, push with its digest.")
+                if unlinked:
+                    print(f"Second confirmation ({cov.get('line')}): these go with no edges, on the person's word:")
+                    for p in unlinked:
+                        print(f"  {p}")
             res = _approve(c, api, reviewed["paths"], a.message, reviewed.get("identity"),
-                           a.target or reviewed.get("target"))
+                           a.target or reviewed.get("target"), unlinked)
         return _record_saved(inbox, a.book, {p: tuple(v) for p, v in reviewed["staged"].items()}, res)
 
     base = "/" + a.to.strip("/")
@@ -241,7 +301,12 @@ def main(argv=None) -> int:
         if input(f"\nPush these {len(paths)} change(s), signed by your key? [y/N] ").strip().lower() != "y":
             print("Not pushed. The batch stays staged; review it in the browser or run again.")
             return 1
-        res = _approve(c, api, paths, a.message, identity)
+        unlinked = (pending.get("coverage") or {}).get("unlinked") or []
+        if unlinked and input(f"{len(unlinked)} item(s) above have no edges (the graph review round links them). "
+                              "Push them as they are? [y/N] ").strip().lower() != "y":
+            print("Not pushed. Link them (skill mnem-graph-review), then run again.")
+            return 1
+        res = _approve(c, api, paths, a.message, identity, None, unlinked)
     return _record_saved(inbox, a.book, staged, res)
 
 

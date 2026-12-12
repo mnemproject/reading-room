@@ -1,0 +1,139 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.1.0",
+  "$role": "type-definition",
+  "name": "media_list",
+  "label": "Media list",
+  "description": "A list of media items of ONE yType, fixed when the list is made (item_ytype): every entry of items[] references an item record of exactly that type, in order, and adding one of another type is refused when it is written, by the room's staging path and by this type (each list kind fixes items[].ytype). A list is one record, not a folder: its items stay where they are. The kinds that inherit it each open in their own player (mnembyte-hosting-design §11b). Book-local first; a YIP to yettagam once the shape has held. The rule is EXACT: an item whose yType merely inherits from the item type (say a book-local podcast_episode that inherits audio_item) is refused, and so is a type spelled any way but /ytypes/<name>/. A book-local type that inherits this one is itself a media list and is held to the same rule.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/list/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "item_ytype",
+      "items"
+    ],
+    "properties": {
+      "item_ytype": {
+        "type": "string",
+        "pattern": "^/ytypes/[a-z0-9_]+/$",
+        "description": "The ONE yType every item is. Fixed at creation: an edit that changes it is refused."
+      },
+      "view": {
+        "type": "object",
+        "description": "How the list is shown: layout, cover, accent colour. Travels with the list.",
+        "properties": {
+          "layout": {
+            "type": "string",
+            "enum": [
+              "list",
+              "sequence",
+              "wall",
+              "grid",
+              "cards",
+              "timeline"
+            ]
+          },
+          "cover": {
+            "type": "string",
+            "description": "A path or metarium:// URI of the list's cover picture."
+          },
+          "accent": {
+            "type": "string",
+            "pattern": "^#[0-9a-fA-F]{6}$"
+          },
+          "shuffle": {
+            "type": "boolean"
+          },
+          "loop": {
+            "type": "boolean"
+          }
+        }
+      },
+      "items": {
+        "type": "array",
+        "description": "The list's items IN ORDER: references to item records, never copies.",
+        "items": {
+          "type": "object",
+          "required": [
+            "yobj",
+            "ytype"
+          ],
+          "properties": {
+            "yobj": {
+              "type": "string",
+              "minLength": 2,
+              "description": "The item record: a tree path in this book (/media/items/…) or a metarium:// URI."
+            },
+            "ytype": {
+              "type": "string",
+              "pattern": "^/ytypes/[a-z0-9_]+/$",
+              "description": "The item's yType, which the list's item_ytype fixes."
+            },
+            "yobj_label": {
+              "type": "string",
+              "description": "The item's title when it was added (for a reader that cannot open the item)."
+            },
+            "order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "created_at": {
+        "type": "string"
+      },
+      "updated_at": {
+        "type": "string"
+      },
+      "copy_of": {
+        "type": "object",
+        "description": "Set when this record is a COPY saved from someone else's share link (mnembyte-hosting-design §11c): where the original is and the license it was saved under. Provenance only: a copy's own fields never decide a right; the license check reads the original from the licensor's book.",
+        "required": [
+          "source_uri",
+          "saved_at"
+        ],
+        "properties": {
+          "source_uri": {
+            "type": "string",
+            "pattern": "^metarium://",
+            "description": "The ORIGINAL record, by metarium:// URI."
+          },
+          "license_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The original's license, by metarium:// URI (null when it had none)."
+          },
+          "content_hash": {
+            "type": "string",
+            "description": "The original's content hash, so a grant on the original still matches the copy."
+          },
+          "saved_at": {
+            "type": "string",
+            "description": "When it was saved (UTC, ISO 8601)."
+          },
+          "allowed_by": {
+            "type": "string",
+            "description": "What allowed the save: license, grant, licensor (the license check's answer)."
+          },
+          "grant": {
+            "type": "string",
+            "description": "The metarium:// URI of the grant that allowed it, when one did."
+          },
+          "share_link": {
+            "type": "string",
+            "description": "The metarium:// URI of the share-link record it was saved through."
+          }
+        }
+      }
+    }
+  }
+}

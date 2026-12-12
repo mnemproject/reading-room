@@ -199,7 +199,11 @@
         }
       });
       batch.textContent = r.j.count + ' change(s) · ' + r.j.total_bytes + ' bytes · CAS base ' +
-        (r.j.base_root || '?');
+        (r.j.base_root || '?') +
+        // graph coverage (E3): "35 items, 112 edges, 0 items with none"; the push asks twice when it is not 0
+        // also when only exempt records wait on a target: "push that first" must show even with 0 items
+        (r.j.coverage && (r.j.coverage.items || (r.j.coverage.waiting_targets || []).length)
+          ? ' · graph: ' + r.j.coverage.line : '');
     });
   }
 
@@ -208,10 +212,21 @@
     var fd = new FormData(); fd.append('message', $('msg').value);
     fetch(base + '/message', { method: 'POST', body: fd });
   });
-  $('approve').addEventListener('click', function () {
+  // THE SOFT GATE (E3, staging.approve): a batch holding items with no edges answers `needs: confirm_unlinked`.
+  // The sheet asks a second time, naming them; a yes covers this batch only and the room records it with the push.
+  function secondConfirmation(j) {
+    var list = (j.unlinked || []).slice(0, 20).map(function (p) { return '  ' + p; }).join('\n') +
+      ((j.unlinked || []).length > 20 ? '\n  …' : '');
+    return window.confirm(((j.coverage && j.coverage.line) || '') + '\n\nThese items have no edges:\n' + list +
+      '\n\nThe graph review round links each item before a push. Push them as they are? ' +
+      '(This is a second confirmation, for this batch only, recorded with the push.)');
+  }
+  $('approve').addEventListener('click', function () { approve(null); });
+  function approve(unlinked) {
     showError('');
     if (!$('msg').value.trim()) { $('msg').focus(); return showError('Write a commit message first — it is saved with the commit.'); }
     var fd = new FormData(); fd.append('message', $('msg').value);
+    if (unlinked) fd.append('confirm_unlinked', unlinked.join('\n'));
     // the identity this sheet was read as: after a switch in another tab the room refuses, rather than
     // pushing the OTHER identity's batch with the other identity's key
     if (shownAs) fd.append('identity', shownAs);
@@ -219,6 +234,10 @@
     // work, and the one act on this page that cannot be taken back
     window.busy.wrap($('approve'), fetch(base + '/approve', { method: 'POST', body: fd }).then(parse),
                      { label: 'signing and anchoring…' }).then(function (r) {
+      if (!r.ok && r.j.needs === 'confirm_unlinked' && !unlinked) {
+        if (secondConfirmation(r.j)) return approve(r.j.unlinked);
+        return showError(r.j.error);
+      }
       if (!r.ok) return showError(r.j.error);
       if (r.j.kind !== 'fast_forward') {
         return showError('push: ' + r.j.kind +
@@ -247,6 +266,6 @@
         tb.appendChild(tr);
       });
     }).catch(function (e) { showError(String((e && e.message) || e)); });
-  });
+  }
   load();
 })();

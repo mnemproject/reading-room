@@ -1,0 +1,172 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "license",
+  "label": "License",
+  "description": "The terms a media item is offered under: which rights anyone may exercise on it (stream, save, port, derive, commercial, resell), where, until when, with what attribution, and at what price for the rights a purchase adds. A media_item points at one by license_ref. Ready-made presets (all-rights-reserved, personal-use, cc-by, cc-by-sa, cc-by-nc, cc-by-nd, cc0) or custom. Filed at /licenses/presets/<preset>.yobj or /licenses/custom/YYYY/MM/<slug>.yobj. Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "preset",
+      "rights"
+    ],
+    "properties": {
+      "preset": {
+        "type": "string",
+        "enum": [
+          "all-rights-reserved",
+          "personal-use",
+          "cc-by",
+          "cc-by-sa",
+          "cc-by-nc",
+          "cc-by-nd",
+          "cc0",
+          "custom"
+        ],
+        "description": "Which ready-made license this is, or custom."
+      },
+      "rights": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "stream",
+            "save",
+            "port",
+            "derive",
+            "commercial",
+            "resell"
+          ]
+        },
+        "description": "The rights anyone holding a copy or a link may exercise without a grant. stream = play from the source; save = keep a copy in their own mnembyte; port = take that copy to storage of their own; derive = remix, edit, cut; commercial = use it in something they sell; resell = sell it on (minted editions)."
+      },
+      "conditions": {
+        "type": "array",
+        "uniqueItems": true,
+        "description": "The Creative Commons conditions that ride with the rights: by (attribute), sa (share derivatives alike), nc (no commercial use), nd (no derivatives).",
+        "items": {
+          "type": "string",
+          "enum": [
+            "by",
+            "sa",
+            "nc",
+            "nd"
+          ]
+        }
+      },
+      "licensor": {
+        "type": "object",
+        "description": "Who grants it: the identity that holds the rights. The licensor is never limited by its own license.",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          }
+        }
+      },
+      "territories": {
+        "type": "object",
+        "description": "Where the license holds. `include` empty or absent means worldwide; `exclude` wins over `include`. ISO 3166-1 alpha-2 codes.",
+        "properties": {
+          "include": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Z]{2}$"
+            }
+          },
+          "exclude": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Z]{2}$"
+            }
+          }
+        }
+      },
+      "expires_at": {
+        "type": "string",
+        "description": "RFC 3339. After it, the license grants nothing (stream-only falls back, as for no license)."
+      },
+      "attribution": {
+        "type": "string",
+        "description": "The attribution text a user must show (CC BY and its kin)."
+      },
+      "legal_code": {
+        "type": "string",
+        "description": "The license's full text by URL (https://creativecommons.org/licenses/by/4.0/legalcode) or by metarium://."
+      },
+      "price_terms": {
+        "type": "object",
+        "description": "What a purchase adds and costs. A purchase makes a license_grant of these rights in the buyer's book.",
+        "required": [
+          "rights",
+          "price"
+        ],
+        "properties": {
+          "rights": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "stream",
+                "save",
+                "port",
+                "derive",
+                "commercial",
+                "resell"
+              ]
+            },
+            "description": "The rights a buyer gets for the price."
+          },
+          "price": {
+            "type": "object",
+            "description": "An amount in the currency's minor units (cents for USD), so no float ever carries money.",
+            "required": [
+              "amount_minor",
+              "currency"
+            ],
+            "properties": {
+              "amount_minor": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "currency": {
+                "type": "string",
+                "pattern": "^[A-Z]{3}$"
+              }
+            }
+          },
+          "duration_days": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How long a purchased grant lasts; absent means for good."
+          }
+        }
+      },
+      "notes": {
+        "type": "string"
+      }
+    }
+  }
+}

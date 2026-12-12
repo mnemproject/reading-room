@@ -1,0 +1,82 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "video_playlist",
+  "label": "Video playlist",
+  "description": "A media list whose items are all video_items (item_ytype is fixed to /ytypes/video_item/). It opens in the video player and nowhere else. The rule is EXACT: an item whose yType merely inherits from the item type (say a book-local podcast_episode that inherits audio_item) is refused, and so is a type spelled any way but /ytypes/<name>/. A book-local type that inherits this one is itself a media list and is held to the same rule.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/media_list/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "properties": {
+      "item_ytype": {
+        "type": "string",
+        "const": "/ytypes/video_item/"
+      },
+      "view": {
+        "type": "object",
+        "description": "How the list is shown: layout, cover, accent colour. Travels with the list.",
+        "properties": {
+          "layout": {
+            "type": "string",
+            "enum": [
+              "list",
+              "grid"
+            ]
+          },
+          "cover": {
+            "type": "string",
+            "description": "A path or metarium:// URI of the list's cover picture."
+          },
+          "accent": {
+            "type": "string",
+            "pattern": "^#[0-9a-fA-F]{6}$"
+          },
+          "shuffle": {
+            "type": "boolean"
+          },
+          "loop": {
+            "type": "boolean"
+          }
+        }
+      },
+      "items": {
+        "type": "array",
+        "description": "The list's items IN ORDER: references to item records, never copies.",
+        "items": {
+          "type": "object",
+          "required": [
+            "yobj",
+            "ytype"
+          ],
+          "properties": {
+            "yobj": {
+              "type": "string",
+              "minLength": 2,
+              "description": "The item record: a tree path in this book (/media/items/…) or a metarium:// URI."
+            },
+            "ytype": {
+              "type": "string",
+              "const": "/ytypes/video_item/",
+              "description": "The item's yType, which the list's item_ytype fixes."
+            },
+            "yobj_label": {
+              "type": "string",
+              "description": "The item's title when it was added (for a reader that cannot open the item)."
+            },
+            "order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

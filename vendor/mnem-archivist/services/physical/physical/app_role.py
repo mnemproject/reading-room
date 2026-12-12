@@ -217,6 +217,9 @@ _OPERATOR_SEAT_UUID_NAMESPACE = UUID("a3b4c5d6-7e8f-4901-b2c3-d4e5f6a7b8c9")
 # per-app). reader ⊂ writer ⊂ custodian in intent, but the tier is a recorded fact, not a lattice here.
 SEAT_TIERS = ("reader", "writer", "custodian")
 
+#: A directory person's handle (content.directory_identity: 8 Crockford base32): what `binds_to` / `machine_of` hold.
+_HANDLE_PATTERN = "^[0-9a-hjkmnp-tv-z]{8}$"
+
 
 def operator_seat_uuid(operator_address: str) -> str:
     """Deterministic per-address seat uuid — ONE seat per operator address, so re-seating supersedes the same
@@ -230,7 +233,8 @@ def build_operator_seat(operator_address: str, tier: str, principal_channel: int
                         rotated_to: Optional[str] = None, reason: Optional[str] = None,
                         console_user_id: Optional[str] = None, enc_key: Optional[str] = None,
                         name: Optional[str] = None, label: Optional[str] = None,
-                        description: Optional[str] = None, uuid: Optional[str] = None) -> dict:
+                        description: Optional[str] = None, uuid: Optional[str] = None,
+                        binds_to: Optional[str] = None, machine_of: Optional[str] = None) -> dict:
     """Build an `/ytypes/operator_seat/` yObj (book-local) — one operator's membership record. Pure; walls are
     `ValueError`. NO `status` field — state lives in the FOLDER (`members/active/…` vs `members/rotated/…`;
     the inventory quartet moves the leaf on rotation). `rotated_at`/`rotated_to`/`reason` appear ONLY on a
@@ -259,6 +263,12 @@ def build_operator_seat(operator_address: str, tier: str, principal_channel: int
         enc_key = str(enc_key).lower()
         if len(enc_key) != 64 or any(c not in "0123456789abcdef" for c in enc_key):
             raise ValueError("operator_seat enc_key must be a 32-byte X25519 public key in hex")
+    import re  # noqa: PLC0415
+    for field, value in (("binds_to", binds_to), ("machine_of", machine_of)):
+        if value is not None and not (isinstance(value, str) and re.fullmatch(_HANDLE_PATTERN, value)):
+            raise ValueError(f"operator_seat {field} must be a directory handle")
+    if machine_of is not None and machine_of != binds_to:
+        raise ValueError("operator_seat machine_of names the person the seat binds to: it equals binds_to")
 
     obj: dict = {
         "ytype": OPERATOR_SEAT_YTYPE,
@@ -287,6 +297,10 @@ def build_operator_seat(operator_address: str, tier: str, principal_channel: int
         obj["console_user_id"] = console_user_id
     if enc_key is not None:
         obj["enc_key"] = enc_key
+    if binds_to is not None:
+        obj["binds_to"] = binds_to
+    if machine_of is not None:
+        obj["machine_of"] = machine_of
     return obj
 
 
@@ -357,7 +371,10 @@ OPERATOR_SEAT_LOCAL_TYPE: dict = {
     # becomes invalid. See the field's own description for why it exists and why it is only an id.
     # 1.2.0 adds the optional `enc_key` — the custodian's record of the X25519 key the operator's verified
     # Packet-1 principal carried at seating (a restore seals only to it). Additive: MINOR.
-    "$version": "1.2.0",
+    # 1.3.0 adds the optional `binds_to` and `machine_of` — the directory person a seat binds this address to
+    # (an `attach_handle` or `machine_of` invite, or the custodian's match), so a retry can tell a deferred
+    # directory step that was binding an EXISTING person from one that creates a new one. Additive: MINOR.
+    "$version": "1.3.0",
     "$role": "type-definition",
     "name": "operator_seat",
     "label": "Operator Seat",
@@ -370,7 +387,8 @@ OPERATOR_SEAT_LOCAL_TYPE: dict = {
         "(enforced in code, no override). console_user_id (1.1.0, optional) links the seat "
         "to a console account so a web decision can be recorded as a chain principal — the stable id "
         "only, never an email. enc_key (1.2.0, optional) is the X25519 public key of the operator's verified "
-        "principal at seating — the only key a restore seals to. Permanent policy infrastructure, book-local "
+        "principal at seating — the only key a restore seals to. binds_to / machine_of (1.3.0, optional) name the "
+        "directory person the seat binds this address to. Permanent policy infrastructure, book-local "
         "(no global schema)."
     ),
     "kind": "concrete",
@@ -429,6 +447,24 @@ OPERATOR_SEAT_LOCAL_TYPE: dict = {
                     "custodian seated them. The custodian's own record of where this operator's book keys may "
                     "be sealed — a restore seals only to it, never to a key read back from a book. Absent on a "
                     "seat that never saw the verified packet (a backfill, a rotation's successor)."),
+            },
+            "binds_to": {
+                "type": "string",
+                "pattern": _HANDLE_PATTERN,
+                "description": (
+                    "The handle of the directory person this seat BINDS the address to: an `attach_handle` or "
+                    "`machine_of` invite, or the custodian's match to an existing person. Written by the seat "
+                    "in ch1, a book apart from the directory, so it stands even when the seat's directory step "
+                    "is deferred; `refile_identity` then refuses to CREATE a person for the address (that "
+                    "would be a second person) and names the seat again as the retry. Absent on a seat that "
+                    "creates a new person, and on records before 1.3.0."),
+            },
+            "machine_of": {
+                "type": "string",
+                "pattern": _HANDLE_PATTERN,
+                "description": (
+                    "Present when the binding is ONE MORE MACHINE of that person (a `machine_of` invite, whose "
+                    "confirmation the seat checks again); equal to `binds_to`."),
             },
         },
         "required": ["operator_address", "tier", "principal_channel", "seated_at"],

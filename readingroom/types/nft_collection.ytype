@@ -1,10 +1,10 @@
 {
   "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
-  "$version": "1.0.0",
+  "$version": "1.1.0",
   "$role": "type-definition",
   "name": "nft_collection",
   "label": "NFT collection",
-  "description": "One pallet_nfts collection, as a record in its issuer's nfts channel at /collections/<collection>/collection.yobj. It holds the collection metadata JSON (name, description, image, external_url) by content address (source), and names that file's exact bytes by IPFS CID. On chain, set_collection_metadata carries a small JSON naming the file by ipfs:// and this record by metarium://.",
+  "description": "One pallet_nfts collection, as a record in its issuer's nfts channel at /collections/<collection>/collection.yobj. It holds the collection metadata JSON (name, description, image, external_url) by content address (source), and names that file's exact bytes by IPFS CID. On chain, set_collection_metadata carries a small JSON naming the file by ipfs:// and this record by metarium://. An edition's collection (1.1.0, additive) also carries edition_size (fixed at create as the collection's max_supply) and license_ref (nullable).",
   "kind": "concrete",
   "final": false,
   "singleton": false,
@@ -133,6 +133,18 @@
             "type": "string"
           }
         }
+      },
+      "edition_size": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "When this collection is ONE edition: how many numbered copies it holds, fixed at create as pallet_nfts max_supply. Added in 1.1.0."
+      },
+      "license_ref": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "The license this edition is offered under: a book path or a metarium:// / ipfs:// / https:// URI of a `license` record, or null when none is named. Added in 1.1.0."
       }
     }
   }

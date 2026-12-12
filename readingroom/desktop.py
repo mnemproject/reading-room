@@ -24,7 +24,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -534,6 +533,8 @@ class Updater:
         threading.Thread(target=self.apply, name="reading-room-update", daemon=True).start()
 
     def apply(self) -> bool:
+        """Press Update: the shared sequence (`updates.apply_payload`), with this program's room as the one stopped,
+        restarted on the new payload, and waited on; the menu follows each step."""
         from . import updates
         if not self.lock.acquire(blocking=False):
             return False
@@ -541,50 +542,25 @@ class Updater:
         try:
             if offer is None or offer.kind != "payload" or d.quitting:
                 return False
-            self.busy, self.note = True, f"Downloading {offer.version}…"
-            d.refresh_menu()
-            print(f"reading-room: updating {offer.running or 'built in'} -> {offer.version}", flush=True)
-            try:
-                nxt = updates.stage(offer, self.data_dir, feed=self.feeds.get(offer.line) or "",
-                                    keys=self.keys)
-            except updates.PayloadBroken as e:
-                return self._failed(offer, str(e), broken=True, swapped=False)
-            except Exception as e:  # noqa: BLE001 — the network, the disk: try again later, nothing is marked
-                return self._failed(offer, str(e), broken=False, swapped=False)
-            self.note = f"Checking {offer.version}…"
-            d.refresh_menu()
-            try:
-                self.selftest(nxt)
-            except subprocess.TimeoutExpired:
-                return self._failed(offer, "its self-test took too long", broken=False, swapped=False)
-            except Exception as e:  # noqa: BLE001
-                return self._failed(offer, str(e), broken=True, swapped=False)
-            updates.mark_checked(nxt)
-            if d.quitting:
-                return self._failed(offer, "quitting", broken=False, swapped=False)
-            self.note = f"Starting {offer.version}…"
-            d.refresh_menu()
-            d.room.stop()
-            try:
-                updates.swap_in(self.data_dir)
-            except Exception as e:  # noqa: BLE001 — the room must not be left stopped
+            self.busy = True
+
+            def note(text: str) -> None:
+                self.note = text
+                d.refresh_menu()
+
+            def start(_swapped: bool) -> None:
                 d.room.cmd = server_command(d.port, d.tls_port, self.current())
                 d.room.start()
-                return self._failed(offer, f"the swap failed ({e})", broken=False, swapped=False)
-            d.room.cmd = server_command(d.port, d.tls_port, self.current())
-            d.room.start()
-            healthy = self.wait_healthy()
-            if d.quitting:
-                return False                           # Quit stopped it: that says nothing about the payload
-            if not healthy:
-                return self._failed(offer, "the room did not come up on it", broken=True, swapped=True)
-            print(f"reading-room: now running {offer.version}", flush=True)
-            try:
-                updates.raise_floor(self.data_dir, offer.line, offer.version)   # nothing older is offered again
-            except Exception as e:  # noqa: BLE001 — the swap stands; a floor that cannot be written stops checks
-                print(f"reading-room: recording the update floor: {e}", flush=True)
-            self.offer, self.note = None, f"Updated to {offer.version}"
-            return True
+
+            done = updates.apply_payload(offer, self.data_dir, feed=self.feeds.get(offer.line) or "",
+                                         keys=self.keys, selftest=self.selftest, stop=d.room.stop, start=start,
+                                         healthy=self.wait_healthy, quitting=lambda: d.quitting, note=note)
+            if done.ok:
+                self.offer, self.note = None, f"Updated to {offer.version}"
+                return True
+            if not done.quit:
+                self._failed(offer, done.why, broken=done.broken)
+            return False
         finally:
             self.busy = False
             self.lock.release()
@@ -612,20 +588,9 @@ class Updater:
             time.sleep(0.5)
         return False
 
-    def _failed(self, offer, why: str, *, broken: bool, swapped: bool) -> bool:
-        """An update that did not happen. Only a payload PROVEN broken (it failed its self-test, or the room did
-        not come up on it) is marked bad; a download, disk or timing failure keeps the offer for another try."""
-        from . import updates
-        d = self.desktop
-        print(f"reading-room: the update to {offer.version} failed: {why}", flush=True)
-        if broken:
-            updates.mark_bad(self.data_dir, offer.version, offer.line)
-        if swapped and not d.quitting:
-            d.room.stop()
-            updates.swap_back(self.data_dir)
-            d.room.cmd = server_command(d.port, d.tls_port, self.current())
-            d.room.start()
-        shutil.rmtree(os.path.join(updates.payload_root(self.data_dir), "next"), ignore_errors=True)
+    def _failed(self, offer, why: str, *, broken: bool) -> bool:
+        """What the menu says about an update that did not happen (`updates.apply_payload` has already marked a
+        broken payload bad and switched back): a broken one is no longer offered; anything else keeps the offer."""
         kept = self.running_version() or "the built-in room"
         if broken:
             self.offer = None

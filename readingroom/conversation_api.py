@@ -11,6 +11,13 @@ The conversation as a whole: kept once, saved to the principal book of every cha
     POST /api/conversation/stage           {key, path, closed_at?} → one record per chain, staged ONCE in each
                                            chain's principal book; refused when it worked on no chain the room holds
     POST /api/conversation/done            {key} → after every push is anchored, retire the drafts
+    POST /api/conversation/outputs         JSON {key, command, text | cast, exit?, duration_s?, cwd?} → one terminal
+                                           output, gated on the server (refused outright if it touched key
+                                           material) and kept for the draft; returns its id, `[output <id>]`
+    POST /api/conversation/outputs/panel   JSON {key, text, prompt?} → a Terminal-panel tab the person named: refused
+                                           WHOLE if any line touched key material, else one output per command
+    GET  /api/conversation/outputs?key=    the outputs kept for a draft (id, gated command, size, redactions)
+    DELETE /api/conversation/outputs/{id}?key=   drop one (refused while the draft is being saved or is staged)
 
 One archive's principal book (what `stage` above uses for each chain):
 
@@ -34,13 +41,63 @@ Token usage the saved records carry (read only, so no same-origin signal is need
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
+from . import termout
 from .conversation import ConversationError, ConversationService, format_uri, propose_path, worked_on
 from .session import JoinError
+
+
+#: A JSON body may carry RAW_CAP characters of output, and JSON escaping can inflate a character sixfold.
+BODY_LIMIT = 6 * termout.RAW_CAP + 64 * 1024
+
+
+async def _capped_body(request: Request, limit: int = 0) -> bytes:
+    limit = limit or BODY_LIMIT
+    n = request.headers.get("content-length")
+    if n is None or not n.isdigit():
+        raise ConversationError("send a Content-Length: the body is read only up to a limit")
+    if int(n) > limit:
+        raise ConversationError(f"the body is larger than {limit // (1024 * 1024)} MB; none of it was read")
+    chunks, total = [], 0
+    async for c in request.stream():
+        total += len(c)
+        if total > limit:
+            raise ConversationError(f"the body is larger than {limit // (1024 * 1024)} MB")
+        chunks.append(c)
+    return b"".join(chunks)
+
+
+def _json_dict(raw: bytes) -> dict:
+    try:
+        b = json.loads(raw)
+    except ValueError:
+        raise ConversationError("the body is not JSON") from None
+    if not isinstance(b, dict):
+        raise ConversationError("the body is a JSON object")
+    return b
+
+
+def _add_output(svc, raw: bytes) -> dict:
+    b = _json_dict(raw)
+    def field(k):                       # only a missing or null field defaults: `[]` or `0` is a wrong type, refused
+        return "" if b.get(k) is None else b[k]
+    return svc.add_output(str(b.get("key") or ""), command=field("command"), text=b.get("text"),
+                          cast=b.get("cast"), exit_code=b.get("exit"), duration_s=b.get("duration_s"),
+                          cwd=field("cwd"))
+
+
+def _add_panel(svc, raw: bytes) -> dict:
+    b = _json_dict(raw)
+    text = b.get("text")
+    if not isinstance(text, str):
+        raise ConversationError("text is the tab's text, a string")
+    return svc.add_panel(str(b.get("key") or ""), text, prompt=b.get("prompt"))
 
 
 def _err(e: Exception) -> JSONResponse:
@@ -49,6 +106,8 @@ def _err(e: Exception) -> JSONResponse:
 
 # Plain `def` routes, never `async def`: the service seals and writes through to origin storage, and FastAPI runs a
 # sync route on its threadpool, where an async one would hold the event loop and stall every other request.
+# The one exception is the terminal-output upload (`POST /api/conversation/outputs`): it is `async` only to check the
+# Content-Length and read the body up to a limit, and then runs the parse and the gate on the threadpool.
 
 
 def _one_chain_only(svc: ConversationService, archive: str, record) -> None:
@@ -121,6 +180,40 @@ def mount_conversation(app: FastAPI, svc: ConversationService) -> None:
     def saved(b: dict = Body(...)):
         try:
             return svc.saved(str(b.get("key") or ""))
+        except (JoinError, ConversationError) as e:
+            return _err(e)
+
+    # JSON bodies, not form fields: Starlette caps every non-file form field at 1 MB, and a test run is often more
+    # than that. The gate reads up to RAW_CAP, refuses on the whole output, and only then cuts to 200+200 lines.
+    # The body is read only up to a limit (checked on Content-Length BEFORE any of it is read), and the parse and the
+    # gate run on the threadpool, so a big output never holds the event loop.
+    @app.post("/api/conversation/outputs")
+    async def add_output(request: Request):
+        try:
+            raw = await _capped_body(request)
+            return await run_in_threadpool(_add_output, svc, raw)
+        except (JoinError, ConversationError) as e:
+            return _err(e)
+
+    @app.post("/api/conversation/outputs/panel")
+    async def add_panel(request: Request):
+        try:
+            raw = await _capped_body(request)
+            return await run_in_threadpool(_add_panel, svc, raw)
+        except (JoinError, ConversationError) as e:
+            return _err(e)
+
+    @app.get("/api/conversation/outputs")
+    def outputs(key: str):
+        try:
+            return {"key": key, "outputs": svc.outputs(key)}
+        except (JoinError, ConversationError) as e:
+            return _err(e)
+
+    @app.delete("/api/conversation/outputs/{oid}")
+    def drop_output(oid: str, key: str):
+        try:
+            return svc.drop_output(key, oid)
         except (JoinError, ConversationError) as e:
             return _err(e)
 

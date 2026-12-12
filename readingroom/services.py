@@ -77,6 +77,27 @@ class ServiceNotFound(ServiceError):
     pass
 
 
+def room_books_phrase(manifest: dict) -> str:
+    """", and it may read …" for a command app that asks for books (the app bridge), said on every consent."""
+    books = (manifest.get("room") or {}).get("books") or []
+    if not books:
+        return ""
+    said = "; ".join(f"{b['archive']} channel {b['channel']} "
+                     + ("(read, and stage its own changes; their bytes are uploaded to the book's store when staged, "
+                         "and nothing is published until you confirm the push)" if b["access"] == "stage"
+                        else "(read)") for b in books)
+    return f", and it may read these books as you (the identity active in each archive): {said}"
+
+
+def room_widens(new: Optional[dict], old: Optional[dict]) -> bool:
+    """Whether `new` (a manifest's `room`) asks for anything `old` did not: a book (archive, channel) it did not
+    list, or more access to one it did. An update that widens needs the person's yes again."""
+    rank = {a: i for i, a in enumerate(("read", "stage"))}
+    had = {(b["archive"], b["channel"]): rank[b["access"]] for b in ((old or {}).get("books") or [])}
+    return any((b["archive"], b["channel"]) not in had or rank[b["access"]] > had[(b["archive"], b["channel"])]
+               for b in ((new or {}).get("books") or []))
+
+
 class ConsentNeeded(ServiceError):
     """An app that runs a program is installed only with the person's yes for that install."""
 
@@ -138,7 +159,10 @@ def parse_manifest(raw: bytes) -> dict:
                            "worker would keep running on whatever answers that name next")
     if kind == "command":
         return {"manifest": FORMAT, "name": name, "title": title.strip(), "kind": kind,
-                "command": _parse_command(m.get("command"))}
+                "command": _parse_command(m.get("command")), "room": _parse_room(m.get("room"))}
+    if m.get("room") is not None:
+        raise ServiceError(f"{MANIFEST}: only a command app may ask for the room (a static app has no program to "
+                           "hand a token to)")
     st = m.get("static") or {}
     if not isinstance(st, dict):
         raise ServiceError(f"{MANIFEST}: static must be an object")
@@ -177,10 +201,107 @@ def _parse_command(c) -> dict:
     py = c.get("python") or {}
     if not isinstance(py, dict):
         raise ServiceError(f"{MANIFEST}: command.python must be an object")
+    unknown = set(py) - {"requirements", "wheelhouse"}
+    if unknown:
+        raise ServiceError(f"{MANIFEST}: command.python has {', '.join(sorted(unknown))}, which the room does not know")
     reqs = py.get("requirements")
     req_segs = _clean_rel(reqs, "command.python.requirements") if reqs else None
     return {"argv": list(argv), "root": "/".join(root_segs), "health": health,
-            "python": {"requirements": "/".join(req_segs) if req_segs else None}}
+            "python": {"requirements": "/".join(req_segs) if req_segs else None,
+                       "wheelhouse": _parse_wheelhouse(py["wheelhouse"]) if "wheelhouse" in py else None}}
+
+
+MAX_WHEELS = 2000
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _parse_wheelhouse(house) -> dict:
+    """`command.python.wheelhouse`: the wheels the app carries, by the computer they are for (R9):
+
+        {"any": [{"file": "wheels/idna-3.10-py3-none-any.whl", "sha256": "<64 hex>"}, …],
+         "macos-arm64": […], "macos-x86_64": […], "windows-x86_64": […], "linux-x86_64": […], …}
+
+    A computer installs the `any` wheels and its own, offline, each checked against its SHA-256 here. Paths are
+    relative to command.root, as the requirements file is. A file name is one wheel: the same name never has two
+    hashes. `any` holds only pure-Python wheels (`-none-any.whl`)."""
+    from .apphost import WHEEL_PLATFORMS, wheel_name, wheel_tags
+    what = "command.python.wheelhouse"
+    if not isinstance(house, dict):
+        raise ServiceError(f"{MANIFEST}: {what} must be an object of computer → wheels")
+    out: dict = {}
+    hashes: dict = {}
+    count = 0
+    for plat, wheels in house.items():
+        if plat not in WHEEL_PLATFORMS:
+            raise ServiceError(f"{MANIFEST}: {what} names {plat!r}; it may name {', '.join(WHEEL_PLATFORMS)}")
+        if not isinstance(wheels, list):
+            raise ServiceError(f"{MANIFEST}: {what}.{plat} must be a list of wheels")
+        files: list = []
+        for w in wheels:
+            count += 1
+            if count > MAX_WHEELS:
+                raise ServiceError(f"{MANIFEST}: {what} lists more than {MAX_WHEELS} wheels")
+            if not isinstance(w, dict) or set(w) != {"file", "sha256"}:
+                raise ServiceError(f"{MANIFEST}: each wheel in {what}.{plat} must be "
+                                   "{\"file\": …, \"sha256\": …} and nothing else")
+            segs = _clean_rel(w["file"], f"{what}.{plat}")
+            if not segs:
+                raise ServiceError(f"{MANIFEST}: {what}.{plat}: a wheel must name a file")
+            name = segs[-1]
+            try:
+                wheel_name(name)
+                _py, abi, tag = wheel_tags(name)
+            except ValueError as e:
+                raise ServiceError(f"{MANIFEST}: {what}.{plat}: {e}") from None
+            if plat == "any" and (abi != "none" or tag != "any"):
+                raise ServiceError(f"{MANIFEST}: {what}.any holds only pure-Python wheels (…-none-any.whl), "
+                                   f"not {name}")
+            sha = w["sha256"]
+            if not isinstance(sha, str) or not _SHA256.fullmatch(sha):
+                raise ServiceError(f"{MANIFEST}: {what}.{plat}: the sha256 of {name} must be 64 lower-case hex digits")
+            if hashes.setdefault(name, sha) != sha:
+                raise ServiceError(f"{MANIFEST}: {what} gives {name} two different SHA-256s")
+            if name in files:
+                raise ServiceError(f"{MANIFEST}: {what}.{plat} lists {name} twice")
+            files.append(name)
+        out[plat] = [{"file": "/".join(_clean_rel(w["file"], what)), "sha256": w["sha256"]} for w in wheels]
+    return out
+
+
+#: what an app may ask of the room's books (docs/app-bridge.md): read them, or also stage changes into them
+ROOM_ACCESS = ("read", "stage")  # stage: put changes into the room's staging; the PERSON confirms each push
+MAX_ROOM_BOOKS = 16
+_ARCHIVE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _parse_room(r) -> Optional[dict]:
+    """`room`: what a command app asks of the room, shown on the install sheet and consented with it (the app
+    bridge, docs/app-bridge.md). `{"books": [{"archive": "mummai", "channel": 21, "access": "read" | "stage"}]}`.
+    A book is named by its ARCHIVE and CHANNEL, the two things an app's author knows and a person can check on the
+    sheet; the room resolves the book from them at each call. Absent: the app gets no token and no room address."""
+    if r is None:
+        return None
+    if not isinstance(r, dict) or set(r) - {"books"}:
+        raise ServiceError(f"{MANIFEST}: room must be an object with only \"books\"")
+    books = r.get("books")
+    if not isinstance(books, list) or not 1 <= len(books) <= MAX_ROOM_BOOKS:
+        raise ServiceError(f"{MANIFEST}: room.books must list 1 to {MAX_ROOM_BOOKS} books")
+    out, seen = [], set()
+    for b in books:
+        if not isinstance(b, dict) or set(b) - {"archive", "channel", "access"}:
+            raise ServiceError(f"{MANIFEST}: each room book is {{archive, channel, access}}")
+        archive, channel, access = b.get("archive"), b.get("channel"), b.get("access", "read")
+        if not isinstance(archive, str) or not _ARCHIVE_NAME.match(archive):
+            raise ServiceError(f"{MANIFEST}: room book archive {archive!r} is not an archive name")
+        if isinstance(channel, bool) or not isinstance(channel, int) or not 0 <= channel < 2 ** 32:
+            raise ServiceError(f"{MANIFEST}: room book channel {channel!r} must be a channel number")
+        if access not in ROOM_ACCESS:
+            raise ServiceError(f"{MANIFEST}: room book access must be one of {', '.join(ROOM_ACCESS)}")
+        if (archive, channel) in seen:
+            raise ServiceError(f"{MANIFEST}: room book {archive} channel {channel} is listed twice")
+        seen.add((archive, channel))
+        out.append({"archive": archive, "channel": channel, "access": access})
+    return {"books": out}
 
 
 def _norm_folder(folder: str) -> str:
@@ -544,7 +665,9 @@ class ServiceService:
             return self._install(src, aid, name, version, consent)
 
     def _install(self, src: Source, aid: str, name: Optional[str], version: Optional[str],
-                 consent: bool = False) -> dict:
+                 consent: bool = False, agreed: Optional[dict] = None) -> dict:
+        """`agreed`: on an update, the manifest the person already agreed to run (the installed version's). Its yes
+        carries over to the new version unless the new one asks the room for more (`room_widens`)."""
         store, kl, folder_kuri = self._open(src)
         if version and version != folder_kuri:
             raise VersionMoved(f"the book changed since you looked (now {folder_kuri[:20]}…); look again")
@@ -552,8 +675,12 @@ class ServiceService:
         if manifest["kind"] == "command":
             # A PROGRAM runs on this computer as the person: only a version the custodian adopted (a statement the
             # custodian signed, readingroom/adoption.py), and only with the person's yes, given for this install
-            if not consent:
-                raise ConsentNeeded("this app runs a program on your computer as you; confirm to install it")
+            if not consent and agreed is not None and agreed.get("kind") == "command":
+                if room_widens(manifest.get("room"), agreed.get("room")):
+                    raise ConsentNeeded("this version asks the room for more than the one you agreed to"
+                                        + room_books_phrase(manifest))
+            elif not consent:
+                raise ConsentNeeded("this app runs a program on your computer as you" + room_books_phrase(manifest))
             ok, why, _until = self._adopted(src, kl, folder_kuri)
             if ok is not True:
                 raise ServiceError(f"this version of the app is not adopted by the archive's custodian: {why}")
@@ -628,7 +755,7 @@ class ServiceService:
         if not os.path.isdir(root):
             raise ServiceError(f"the app's command.root ({cmd['root']}) is not among its files")
         try:
-            self.apphost.ensure_venv(self._dir(aid), os.path.basename(dest), root, manifest)
+            self.apphost.ensure_venv(self._dir(aid), root, manifest)
         except AppHostError as e:
             raise ServiceError(str(e)) from None
 
@@ -781,13 +908,34 @@ class ServiceService:
         return (self.hosts.apps().get(name) or {}).get("app") == aid
 
     def _prune(self, aid: str, keep: set) -> None:
-        for sub in ("versions", "venvs"):                    # a version's virtualenv goes with it
-            folder = os.path.join(self._dir(aid), sub)
-            if not os.path.isdir(folder):
-                continue
+        """Remove the versions not in `keep` (version folders), and every virtualenv no kept version uses. A
+        virtualenv is named by what it is made of (apphost.VenvPlan), so the kept versions' are asked for their
+        names; when one cannot say (no Python for apps here, a file missing), no virtualenv is removed."""
+        from .apphost import AppHostError
+        base = self._dir(aid)
+        folder = os.path.join(base, "versions")
+        if os.path.isdir(folder):
             for v in os.listdir(folder):
                 if v not in keep and ".partial-" not in v:
                     shutil.rmtree(os.path.join(folder, v), ignore_errors=True)
+        venvs = os.path.join(base, "venvs")
+        rec = self._record(aid)
+        if not os.path.isdir(venvs) or rec is None or rec.get("kind") != "command":
+            return
+        used = set()
+        try:
+            for kuri, v in rec["versions"].items():
+                manifest = v.get("manifest") or {}
+                if version_dir(kuri) in keep and manifest.get("kind") == "command":
+                    used.add(self.apphost.venv_key(self._code_root({**rec, "version": kuri}, manifest), manifest))
+        except (AppHostError, OSError) as e:
+            log.warning("services: %s: keeping every virtualenv (%s)", aid, e)
+            return
+        used.add(self.apphost.venv_in_use(aid))          # the program running now keeps its own, whatever changed
+        from .apphost import remove_venv
+        for v in os.listdir(venvs):
+            if v not in used and ".partial-" not in v:
+                remove_venv(os.path.join(venvs, v))
 
     def check_update(self, aid: str) -> dict:
         rec = self._require(aid)
@@ -801,8 +949,10 @@ class ServiceService:
             s = rec["source"]
             src = Source(s["archive"], s["book"], s["folder"], s["ref"])
             # pressing Update on an app the person ALREADY agreed to run (a command app) is their yes for its new
-            # version, whose adoption is still checked; a static app whose new version runs a program needs a yes
-            return self._install(src, aid, rec["name"], version, consent=consent or rec["kind"] == "command")
+            # version, whose adoption is still checked, UNLESS the new version asks the room for more books or more
+            # access (then `_install` asks again); a static app whose new version runs a program needs a yes
+            agreed = (rec.get("versions") or {}).get(rec["version"], {}).get("manifest")
+            return self._install(src, aid, rec["name"], version, consent=consent, agreed=agreed)
 
     def rollback(self, aid: str) -> dict:
         """Switch back to the previous version (its files and its manifest); the current one becomes the previous."""

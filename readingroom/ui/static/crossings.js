@@ -113,16 +113,30 @@
       render();
     });
   });
-  $('cx-commit').addEventListener('click', function () {
-    var btn = this; btn.disabled = true; $('cx-out').textContent = 'committing — one commit per book…';
-    post(api + '/crossings/commit', { message: $('cx-msg').value, include_others: $('cx-others').checked ? '1' : '' }).then(function (r) {
+  $('cx-commit').addEventListener('click', function () { commit(this, null); });
+  function commit(btn, unlinked) {
+    btn.disabled = true; $('cx-out').textContent = 'committing — one commit per book…';
+    var body = { message: $('cx-msg').value, include_others: $('cx-others').checked ? '1' : '' };
+    if (unlinked) body.confirm_unlinked = unlinked.join('\n');
+    post(api + '/crossings/commit', body).then(function (r) {
       btn.disabled = false;
+      // THE SOFT GATE (E3): the crossings themselves are exempt; OTHER staged items with no edges are asked about
+      // a second time, naming them, for this commit only
+      var held = r.ok ? (r.j.results || []).filter(function (x) { return x.needs === 'confirm_unlinked'; }) : [];
+      if (held.length && !unlinked) {
+        var names = [];
+        held.forEach(function (x) { (Array.isArray(x.unlinked) ? x.unlinked : []).forEach(function (p) { names.push(p); }); });
+        if (window.confirm('These other staged items have no edges:\n' + names.slice(0, 20).map(function (p) { return '  ' + p; }).join('\n') +
+            '\n\nThe graph review round links each item before a push. Commit them as they are? (A second confirmation, for this commit only.)')) {
+          return commit(btn, names);
+        }
+      }
       $('cx-out').textContent = r.ok ? (r.j.results.length ? r.j.results.map(function (x) {
         return label(x.book) + ': ' + (x.ok ? 'committed ' + x.commit : 'not committed — ' + (x.error || x.kind));
       }).join('\n') : 'Nothing staged to commit.') : (r.j.error || 'refused');
       render();
     });
-  });
+  }
   $('cx-clear').addEventListener('click', function () { post(api + '/crossings/clear').then(render); });
 
   loadBooks().then(render);

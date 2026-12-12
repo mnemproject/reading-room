@@ -8,12 +8,12 @@ import os
 import re
 import tempfile
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .session import JoinError
-from .staging import CHUNK_THRESHOLD, PLAIN_FILE_MAX, StagingService
+from .staging import CHUNK_THRESHOLD, PLAIN_FILE_MAX, StagingService, UnlinkedItems, WaitingTargets, record_dest
 
 #: Uploads larger than this are streamed to disk and sealed from there (never read into memory).
 STREAM_THRESHOLD = CHUNK_THRESHOLD
@@ -59,7 +59,15 @@ def _remove_spool(path: str) -> None:
 
 
 def _err(e: JoinError) -> JSONResponse:
-    return JSONResponse(status_code=409, content={"error": str(e)})
+    from .inbox_automation import ProcessorRecordRefused
+    return JSONResponse(status_code=403 if isinstance(e, ProcessorRecordRefused) else 409, content={"error": str(e)})
+
+
+def _no_processor_record(request: Request, paths=(), folders=()) -> None:
+    """An inbox processor's call never stages, edits or unstages a processor record (`/agent/inbox-processor.yobj`) or its type doc
+    (readingroom/inbox_automation.py, `refuse_processor_record_write`); the route answers 403."""
+    from .inbox_automation import refuse_processor_record_write
+    refuse_processor_record_write(getattr(request.state, "room_processor", None), paths, folders)
 
 
 def mount_staging(app: FastAPI, svc: StagingService) -> None:
@@ -76,10 +84,19 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
         return app.state.render("review.html", archive=archive, book=book, card=card)
 
     @app.post("/api/archives/{archive}/books/{book}/upload")
-    async def upload(archive: str, book: str, folder: str = Form("/files"),
+    async def upload(archive: str, book: str, request: Request, folder: str = Form("/files"),
                      file: UploadFile = File(...), keep_case: str = Form(""), derivatives: str = Form("")):
         # `derivatives`: newline-separated kuris from POST …/blob — only for a `.yobj` that holds them
         try:
+            # the path the upload WOULD stage (an imported `.yobj` at its own name, any other file's record beside it),
+            # and the raw join of what was sent; never the folder itself, so `/` and `/agent/` stay open
+            dests = [f"{folder}/{file.filename or ''}"]
+            try:
+                dests.append(record_dest(folder, file.filename or "", keep_case.strip().lower() in
+                                         ("1", "true", "yes", "on")))
+            except JoinError:
+                pass                                # the upload refuses that name itself
+            _no_processor_record(request, paths=dests)
             keep = keep_case.strip().lower() in ("1", "true", "yes", "on")
             ders = [k.strip() for k in derivatives.split("\n") if k.strip()]
             name = file.filename or "upload.bin"
@@ -132,8 +149,9 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
             return _err(e)
 
     @app.post("/api/archives/{archive}/books/{book}/edit")
-    def edit(archive: str, book: str, path: str = Form(...), record: str = Form(...)):
+    def edit(archive: str, book: str, request: Request, path: str = Form(...), record: str = Form(...)):
         try:
+            _no_processor_record(request, paths=[path])
             return svc.edit_record(archive, book, path, json.loads(record))
         except json.JSONDecodeError as e:
             return _err(JoinError(f"record is not valid JSON: {e}"))
@@ -166,8 +184,9 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
             return _err(e)
 
     @app.post("/api/archives/{archive}/books/{book}/unstage")
-    def unstage(archive: str, book: str, path: str = Form(...)):
+    def unstage(archive: str, book: str, request: Request, path: str = Form(...)):
         try:
+            _no_processor_record(request, folders=[path])
             return svc.unstage(archive, book, path)
         except JoinError as e:
             return _err(e)
@@ -215,8 +234,16 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
             return _err(e)
 
     @app.post("/api/archives/{archive}/books/{book}/approve")
-    def approve(archive: str, book: str, message: str = Form(""), expect_paths: str = Form(""),
-                identity: str = Form(""), expect_required: str = Form("")):
+    def approve(archive: str, book: str, request: Request, message: str = Form(""), expect_paths: str = Form(""),
+                identity: str = Form(""), expect_required: str = Form(""), confirm_unlinked: str = Form("")):
+        # THE SECOND CONFIRMATION IS THE PERSON'S: a call from an inbox processor (its token, resolved by the room's
+        # guard) never sends it (docs/agent-inbox-processors-design.md §5)
+        if confirm_unlinked.strip() and getattr(request.state, "room_processor", None):
+            return JSONResponse(status_code=403, content={
+                "error": "confirm_unlinked is the person's second confirmation, never an inbox processor's: leave the "
+                         "batch staged and mark the task needs_person"})
+        # `confirm_unlinked` (one path per line): the SECOND confirmation for items with no edges (E3's soft gate,
+        # staging.approve). Without it a batch holding such items answers 409 with `needs: confirm_unlinked`.
         try:
             # a caller that says its review is REQUIRED (ops/converse.py) never has an empty one read as "no
             # review": absent stays the CLI lane's "approve the log as it stands", present-but-empty refuses
@@ -224,7 +251,10 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
                 raise JoinError("an empty review (no paths named) approves nothing — nothing was pushed")
             return svc.approve(archive, book, message or None,
                                expect_paths.split("\n") if expect_paths.strip() else None,
-                               expect_identity=identity or None)
+                               expect_identity=identity or None,
+                               confirm_unlinked=[p for p in confirm_unlinked.split("\n") if p.strip()] or None)
+        except (UnlinkedItems, WaitingTargets) as e:     # `needs: confirm_unlinked` / `needs: waiting_targets`
+            return JSONResponse(status_code=409, content=e.payload())
         except JoinError as e:
             return _err(e)
 

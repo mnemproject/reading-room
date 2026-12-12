@@ -1,0 +1,74 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "market_publish",
+  "label": "Market publish choice",
+  "description": "Which free feeds and which stores ONE market channel publishes to (mnembyte-hosting-design \u00a711h). One record per channel, filed flat at /market/publish/<channel-slug>.yobj (same slug as the channel: bounded by the channel bound, at most 200 per book). Rules: (1) `feeds` and `stores` name feeds and stores of readingroom/market.py, each one a kind of the channel could go to; (2) it only NARROWS: a listing appears where its own destinations AND this choice both say so, never somewhere its license, kind or store price would not allow; (3) a channel with no record publishes everywhere its listings say; (4) a record counts only when the verified writer of the listing's seller wrote it. Staged by the room, pushed on the person's word. Book-local first (governance \u00a79b).",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "channel",
+      "feeds",
+      "stores"
+    ],
+    "properties": {
+      "channel": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The channel's path, /market/channels/<slug>.yobj"
+          }
+        }
+      },
+      "feeds": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "podcasts",
+            "videos",
+            "music",
+            "shorts",
+            "images",
+            "galleries"
+          ]
+        },
+        "description": "The free feeds the channel publishes to."
+      },
+      "stores": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "music",
+            "book",
+            "video",
+            "digital-image",
+            "photography"
+          ]
+        },
+        "description": "The stores the channel publishes to (each sells at the creator's one price for that store)."
+      },
+      "created_at": {
+        "type": "string"
+      },
+      "updated_at": {
+        "type": "string"
+      }
+    }
+  }
+}

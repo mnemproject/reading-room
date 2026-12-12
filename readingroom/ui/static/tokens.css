@@ -1,6 +1,6 @@
 /*
- * Reading Room design tokens — the mnem Studio INSTRUMENT REGISTER (visual language round 3e),
- * the same variables the mnem Studio design tokens use:
+ * Reading Room design tokens — the INSTRUMENT REGISTER (visual language round 3e),
+ * the same variables the mnem design tokens use:
  *   slate desktop ground (the one sanctioned dark surface) · white working windows · ink rules ·
  *   ELECTRIC BLUE accent · FLAT discipline (no radii; separation is drawn with 1px edges, never cast
  *   with blur) · grotesque working voice · mono first-class for every identifier (kuri, ss58,
@@ -73,6 +73,29 @@
   --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-serif: "Iowan Old Style", Palatino, Georgia, serif;
+
+  /* terminal output (terminal.js): a DARK panel in every theme — it reads as a terminal (decision D3,
+     2026-12-05). The 16 base colours are the ones an output's SGR 30–37 / 90–97 name. */
+  --term-bg: #0e1417;
+  --term-fg: #d8e0dc;
+  --term-muted: #8b968f;
+  --term-line: rgba(232, 239, 236, 0.14);
+  --term-0: #1b2326;
+  --term-1: #e06c62;
+  --term-2: #7fbf6a;
+  --term-3: #d9b251;
+  --term-4: #6f8cff;
+  --term-5: #c27fd9;
+  --term-6: #5fbcbf;
+  --term-7: #c9d1cd;
+  --term-8: #5c6863;
+  --term-9: #ff8a80;
+  --term-10: #a3e08f;
+  --term-11: #f2d27a;
+  --term-12: #9aafff;
+  --term-13: #e0a3f2;
+  --term-14: #8ae0e3;
+  --term-15: #ffffff;
 
   /* layout */
   --titlebar-h: 40px;

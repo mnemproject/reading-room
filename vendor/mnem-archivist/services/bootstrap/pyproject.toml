@@ -7,7 +7,11 @@ dependencies = []
 
 [project.optional-dependencies]
 # the Stack-assembly test exercises the real sibling components, so it needs their deps too
-test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "jsonschema>=4.0"]
+# No pytest-xdist here (ops/test-all.sh runs a suite under xdist only when its test extras declare it): in the
+# serial-vs-parallel check one test failed once under xdist on a loaded machine
+# (tests/test_pipelined_lanes.py::test_a_predecessor_whose_FLUSH_fails... picks its thread by ident).
+# Serial, this suite does not set the gate's wall time.
+test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "jsonschema>=4.0", "mnem-core==0.18.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
 # `live` = the full real-chain runtime set: bootstrap is the canonical venv for running the live ops/
 # harnesses (inventory-eval.py, the deployment bootstrap) against a REAL node, so it needs the chain client
 # (substrate-interface) + the content runtime deps (cryptography/blake3/qrcode/jsonschema). `ops/setup.sh`

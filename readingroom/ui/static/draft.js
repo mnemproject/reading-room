@@ -281,6 +281,7 @@
       loadBooks();
     });
   }
+  if (window.rrMnembyteOffer && $('dr-mnembyte-offer')) window.rrMnembyteOffer.load($('dr-mnembyte-offer'), 'save');
   $('dr-conn-arch').addEventListener('change', loadBooks);
   $('dr-conn-book').addEventListener('change', showUri);
   $('dr-conn-form').elements.sub.addEventListener('input', showUri);
@@ -368,6 +369,12 @@
     (s.books || []).forEach(function (b) {
       sheet.appendChild(el('h4', {}, [b.book + ' · ' + b.archive + ' · ' + (b.pending || []).length + ' pending']));
       sheet.appendChild(el('ul', { className: 'dr-list mono' }, (b.pending || []).map(function (x) { return el('li', {}, [itemText(x)]); })));
+      // graph coverage (E3): the graph review round runs before the push; items with none are asked about twice
+      // (also when only exempt records wait on a target: "push that first" must show even with 0 items)
+      var waiting = b.coverage && (b.coverage.waiting_targets || []).length;
+      if (b.coverage && (b.coverage.items || waiting)) {
+        sheet.appendChild(el('p', { className: 'note' + (b.coverage.without_edges || waiting ? ' danger' : '') }, ['Graph: ' + b.coverage.line]));
+      }
     });
     var msg = el('input', { id: 'dr-push-msg', placeholder: 'commit message' });
     sheet.appendChild(el('label', { className: 'dr-form' }, ['Message', msg]));
@@ -375,10 +382,23 @@
       sheetButton('Confirm and push', 'primary', function (ev) {
         var b = ev.currentTarget; b.disabled = true;
         pushNote('pushing: this signs with your key…');
-        D.post(api + '/push/' + encodeURIComponent(plan.plan_id) + '/confirm', { message: msg.value }).then(function (r) {
-          if (!r.ok) { b.disabled = false; pushNote(pushErr(r), true); return; }
-          showPushed(r.j);
-        });
+        var send = function (unlinked) {
+          var body = { message: msg.value };
+          if (unlinked) body.confirm_unlinked = unlinked.join('\n');
+          D.post(api + '/push/' + encodeURIComponent(plan.plan_id) + '/confirm', body).then(function (r) {
+            // THE SOFT GATE (E3): items with no edges go only on a second confirmation naming them, this push only
+            if (!r.ok && r.j && r.j.needs === 'confirm_unlinked' && !unlinked &&
+                window.confirm(((r.j.coverage && r.j.coverage.line) || '') + '\n\nThese items have no edges:\n' +
+                  (r.j.unlinked || []).slice(0, 20).map(function (p) { return '  ' + p; }).join('\n') +
+                  '\n\nThe graph review round links each item before a push. Push them as they are? ' +
+                  '(A second confirmation, for this push only.)')) {
+              return send(r.j.unlinked);
+            }
+            if (!r.ok) { b.disabled = false; pushNote(pushErr(r), true); return; }
+            showPushed(r.j);
+          });
+        };
+        send(null);
       }),
       sheetButton('Cancel', 'secondary', cancelPlan)
     ]));

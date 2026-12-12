@@ -7,6 +7,8 @@
     POST /api/archives/<a>/books/<nfts>/nfts/push               on the person's word: sign the extrinsics, record
                                                                 each in the ledger, push the nfts book
     POST /api/archives/<a>/books/<nfts>/nfts/discard            unstage the staged mint
+    GET|POST /api/archives/<a>/books/<nfts>/nfts/keep-landed    an edition stopped part-way: show / push (on the
+                                                                person's click) only the copies that landed
 
 A mint is two things: chain calls (pallet_nfts: create, mint, set_collection_metadata, set_metadata) and one
 commit to the nfts book (the metadata JSONs, their records, and a ledger entry per call). STAGE is free: it writes
@@ -18,6 +20,12 @@ the ledger entries are staged beside the rest and the book is pushed with exactl
 The NFT records name ids the chain has not issued yet. A new collection's id is `NextCollectionId` at plan time; the
 push re-reads it before `create`, and checks the `Created` event's id after, and stops when another account took it
 (the records would name someone else's collection). An item id is checked free before `mint`.
+
+EDITIONS: `edition: {size, count?, license_ref?}` with `collection: "new"` creates a collection whose max_supply is
+`size` and mints copies 1…count (default all of them, at most `N.MAX_EDITION_BATCH` per signing) in ONE batch: one
+mint + set_metadata per copy, each keyed by its item (`N.call_key`) so a retried push resumes per copy. Minting into
+an existing edition's collection continues its numbering (`edition: {count?}`); past its size is refused before
+anything is signed, and the chain refuses it too (`MaxSupplyReached`).
 
 The book writes go under /api/archives/<a>/books/<nfts book>/…, so a write carrying `X-Mnem-Target` is held to the
 target card of the book it writes (target_api), like every other book write.
@@ -97,6 +105,10 @@ class RelayNftStorage:
         if storage in ("Item", "ItemMetadataOf"):
             got = self._get("/chain/nfts/item", {"collection": int(params[0]), "item": int(params[1])})
             return got.get("details" if storage == "Item" else "metadata")
+        if storage == "ItemConfigOf":
+            raise JoinError("this archive's relay does not serve an item's config (Nfts.ItemConfigOf), so whether "
+                            f"an item can be transferred cannot be checked through it: it comes with "
+                            f"{RELAY_READS_BRANCH} — nothing was signed")
         raise JoinError(f"the relay serves no Nfts.{storage} read")
 
     def query_map(self, module: str, storage: str, params: list):
@@ -136,6 +148,7 @@ class MintService:
         self.books = books
         self.browse = browse
         self.staging = staging
+        self.history = None        # the HistoryService, set by the server: who filed a record (the authorship warning)
         if isinstance(getattr(staging, "approve_guards", None), list):
             staging.approve_guards.append(self._guard_approve)
 
@@ -291,10 +304,52 @@ class MintService:
                     out.insert(0, {"mime": mime, "cid": _cids[kuri]})
         return out
 
+    def authorship(self, archive: str, book: str, path: str) -> dict:
+        """Whether the minting identity filed the record (the verified signer of the commit that added it). The
+        room WARNS when it did not, or when that cannot be told; it never blocks (OAR, 5 Dec 2026). Its own read,
+        apart from `plan`, so a Preview never waits on a history walk; the walk is kept per (book, head, path)."""
+        from content.cascade import normalize_path
+        path = normalize_path(str(path or ""))
+        nb = self.nfts_book(archive)
+        chain_book = (nb or {}).get("book") or book
+        _mb, _signer, address, _rd = self._chain(archive, chain_book)
+        got: dict = {"known": False, "why": "the room cannot read this book's history"}
+        if self.history is not None:
+            try:
+                got = self.history.filed_by(archive, book, path)
+            except Exception as e:  # noqa: BLE001 — a warning that cannot be computed is said, never fatal
+                got = {"known": False, "why": f"the book's history could not be read ({type(e).__name__})"}
+        mine = bool(got.get("known")) and _same_account(got.get("signer"), address)
+        out = {**{k: v for k, v in got.items() if k != "head"}, "path": path, "address": address, "mine": mine}
+        if not mine:
+            out["warning"] = (f"This record was filed by {got.get('signer')}, not by {address} (the identity "
+                              "minting). Mint it only if you have the right to: the NFT will name it as what it "
+                              "stands for." if got.get("known") else
+                              f"Whether {address} filed this record cannot be told ({got.get('why')}). Mint it "
+                              "only if you have the right to.")
+        return out
+
+    def _edition_of(self, archive: str, nfts_book: str, c: int) -> Optional[dict]:
+        """An existing collection's edition, from its record in the nfts book: {size, license_ref, taken} (taken =
+        the copy numbers whose item ids already hold a record), or None when the collection is not an edition."""
+        kl, _ = self.staging._kl(archive, nfts_book)
+        if not _call(kl.leaf_kuri_at, N.collection_record_path(c)):
+            return None
+        rec = self.staging.current_record(archive, nfts_book, N.collection_record_path(c), None)
+        size = rec.get("edition_size") if isinstance(rec, dict) else None
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            return None
+        taken = {i + 1 for i in range(size) if _call(kl.leaf_kuri_at, N.item_record_path(c, i))}
+        return {"size": size, "license_ref": rec.get("license_ref") if isinstance(rec.get("license_ref"), str)
+                else None, "taken": taken}
+
     def plan(self, archive: str, book: str, body: dict) -> dict:
         """Everything the sheet shows, derived and priced, nothing written. `body`: {path, kuri?, collection:
-        "new" | <id>, item?: <id>, edits?: {item: {…}, collection: {…}}}."""
-        path = str(body.get("path") or "")
+        "new" | <id>, item?: <id>, edits?: {item: {…}, collection: {…}}, edition?: {size, count?,
+        license_ref?}}. An edition is planned whole: its collection (new: max_supply = size) and each copy's
+        record and calls; into an existing edition's collection it continues the numbering."""
+        from content.cascade import normalize_path
+        path = normalize_path(str(body.get("path") or "")) if body.get("path") else ""
         if not path.endswith(".yobj"):
             raise JoinError("choose a record (a .yobj) to mint")
         kuri = body.get("kuri") or None
@@ -314,6 +369,12 @@ class MintService:
         mb, _signer, address, rd = self._chain(archive, nb["book"])
         deposits = rd.deposits()
         want = body.get("collection", "new")
+        ed_req = body.get("edition")
+        if ed_req is not None and not isinstance(ed_req, dict):
+            raise JoinError("edition must be {size, count?, license_ref?}")
+        if ed_req is not None and body.get("item") is not None:
+            raise JoinError("an edition's item ids follow its copy numbers (copy n is item n-1) — do not name one")
+        edition = None
         if want == "new":
             new = True
             c = self._read(rd.next_collection_id)
@@ -321,6 +382,10 @@ class MintService:
             coll_meta = N.edited(N.derive_collection(src,
                                                      image=item_meta.get("image")),
                                  edits.get("collection"), allowed=N.COLLECTION_EDITABLE)
+            if ed_req is not None:
+                size = N.check_edition_size(ed_req.get("size"))
+                edition = {"size": size, "license_ref": N.check_license_ref(ed_req.get("license_ref")),
+                           "taken": set()}
         else:
             new = False
             try:
@@ -332,10 +397,43 @@ class MintService:
             mine = {x["collection"]: x for x in self._read(rd.collections_of, address)}
             if c not in mine:
                 raise JoinError(f"collection {c} is not one {address} owns on this chain")
+            edition = self._edition_of(archive, nb["book"], c)
+            if ed_req is not None and edition is None:
+                raise JoinError(f"collection {c} is not an edition — an edition is minted into a new collection, "
+                                "whose size is fixed when it is created")
+            if edition is not None and body.get("item") is not None:
+                raise JoinError(f"collection {c} is an edition: its item ids follow its copy numbers (copy n is "
+                                "item n-1) — do not name one")
+            if edition is not None:
+                if ed_req and ed_req.get("size") not in (None, edition["size"]):
+                    raise JoinError(f"collection {c} is an edition of {edition['size']}; its size was fixed at mint "
+                                    "and cannot change")
+                if ed_req and "license_ref" in ed_req and \
+                        N.check_license_ref(ed_req.get("license_ref")) != edition["license_ref"]:
+                    raise JoinError(f"collection {c}'s license was fixed when it was created "
+                                    f"({edition['license_ref'] or 'none'}); its copies keep it")
+                chain_max = (mine[c].get("config") or {}).get("max_supply")
+                if chain_max is not None and mine[c]["items"] >= chain_max:
+                    raise JoinError(f"this edition is complete: the chain holds {mine[c]['items']} of its "
+                                    f"{chain_max} — an edition is never minted past its size")
             if not (mine[c]["can_mint"] and mine[c]["can_set_metadata"]):
                 raise JoinError(f"{address} holds collection {c} without the Issuer and Admin roles a mint needs")
             coll_meta = None
-        if body.get("item") is not None:
+        if edition is not None:
+            try:
+                count = (ed_req or {}).get("count")
+                numbers = N.edition_numbers(edition["size"], edition["taken"],
+                                            (min(edition["size"], N.MAX_EDITION_BATCH) if count is None and new
+                                             else 1 if count is None else count))
+            except N.NftMintError as e:
+                raise JoinError(str(e)) from None
+            if not new:
+                for n in numbers:
+                    if self._read(rd.item, c, n - 1) is not None:
+                        raise JoinError(f"item {c}/{n - 1} (copy {n} of {edition['size']}) already exists on chain "
+                                        "without a record here — nothing was planned")
+            item = numbers[0] - 1
+        elif body.get("item") is not None:
             try:
                 item = N.check_id(int(body["item"]), "item")
             except (TypeError, ValueError):
@@ -350,19 +448,37 @@ class MintService:
             while _call(kl.leaf_kuri_at, N.item_record_path(c, item)) or \
                     (not new and self._read(rd.item, c, item) is not None):
                 item += 1
-        itf = N.item_files(item_meta, genesis=genesis, nfts_channel=nch, collection=c, item=item)
-        cf = N.collection_files(coll_meta, genesis=genesis, nfts_channel=nch, collection=c) if new else None
+        title = item_meta["name"]
+        if edition is not None:
+            ed = {"size": edition["size"], "license_ref": edition["license_ref"]}
+            copies = [N.item_files(N.edition_copy(item_meta, number=n, size=ed["size"],
+                                                  license_ref=ed["license_ref"]),
+                                   genesis=genesis, nfts_channel=nch, collection=c, item=n - 1,
+                                   edition={**ed, "number": n}) for n in numbers]
+            item_meta = N.edition_copy(item_meta, number=numbers[0], size=ed["size"], license_ref=ed["license_ref"])
+        else:
+            ed, numbers = None, []
+            copies = [N.item_files(item_meta, genesis=genesis, nfts_channel=nch, collection=c, item=item)]
+        itf = copies[0]
+        cf = N.collection_files(coll_meta, genesis=genesis, nfts_channel=nch, collection=c,
+                                edition=ed) if new else None
         calls = N.mint_calls(signer=address, collection=c, item=item, new_collection=new,
                              collection_onchain=cf["onchain"] if cf else None, item_onchain=itf["onchain"],
-                             deposits=deposits)
+                             deposits=deposits, max_supply=ed["size"] if (ed and new) else None,
+                             more_items=[(f["record"]["chain"]["item"], f["onchain"]) for f in copies[1:]])
         total = N.total_deposit(calls)
         total["source"] = rd.deposits_source
         bal = self._balance(mb, address)
-        files = ([cf] if cf else []) + [itf]
+        files = ([cf] if cf else []) + copies
         return {
             "archive": archive, "identity": self.books.join.active_identity(archive), "address": address,
             "genesis": genesis, "subject": subject, "source_book": book,
             "nfts_book": nb, "collection": c, "item": item, "new_collection": new,
+            "items": [f["record"]["chain"]["item"] for f in copies],
+            "edition": None if ed is None else {
+                "size": ed["size"], "license_ref": ed["license_ref"], "numbers": numbers, "title": title,
+                "labels": [N.edition_label(n, ed["size"]) for n in numbers],
+                "minted_before": sorted(edition["taken"])},
             "item_metadata": item_meta, "collection_metadata": coll_meta,
             "files": [{"record_path": f["record_path"], "ipfs": f["record"]["metadata"]["ipfs"],
                        "onchain": f["onchain"].decode("utf-8")} for f in files],
@@ -524,7 +640,8 @@ class MintService:
     def _landed_on_chain(rd, call: dict, plan: dict, address: str) -> Optional[bool]:
         """Whether `call`'s effect is already on chain AS THIS IDENTITY'S: True (it landed, ours), False (absent),
         None (present but someone else's: the id was taken)."""
-        c, item = plan["collection"], plan["item"]
+        c = plan["collection"]
+        item = call["params"].get("item", plan["item"])
         name = call["call"]
         if name == "create":
             col = rd.collection(c)
@@ -594,27 +711,28 @@ class MintService:
         # 1. a call SENT before (its intent persisted with the nonce it went out at) is settled with the chain first:
         #    landed, failed on chain, still in the pool (wait), or dropped (safe to send again). Never re-sent blind.
         st = self._settle_intent(archive, self._state(archive), rd, mb, address, plan)
-        done = {x["call"] for x in st["landed"]}
+        done = {N.call_key(x) for x in st["landed"]}
         if self._dead(st, c):
             raise JoinError(self._dead_message(st, c))
         # 2. what this room did NOT send must not be there: an id taken by another account, or minted as this
         #    identity from somewhere else, is a conflict, never "recovered" (set_metadata would overwrite that NFT)
         for call in plan["calls"]:
-            if call["call"] in done:
+            if N.call_key(call) in done:
                 continue
             seen = self._read(self._landed_on_chain, rd, call, plan, address)
-            mine_earlier = next((f for f in st.get("failed", []) if f.get("settled") and f["call"] == call["call"]),
-                                None)
+            mine_earlier = next((f for f in st.get("failed", []) if f.get("settled")
+                                 and N.call_key(f) == N.call_key(call)), None)
             if seen and mine_earlier is not None:
                 # settled as "not landed", then it landed after all (it sat in the pool under another nonce):
                 # it is this mint's own call, recorded, never re-sent
                 st = self._land(archive, call, None, recovered=True,
                                 created=plan["collection"] if call["call"] == "create" else None,
                                 owned_before=mine_earlier.get("owned_before"))
-                done.add(call["call"])
+                done.add(N.call_key(call))
                 continue
             if seen is None or (seen and call["call"] in ("create", "mint")):
-                what = f"collection {c}" if call["call"] == "create" else f"item {c}/{item}"
+                what = f"collection {c}" if call["call"] == "create" else \
+                    f"item {c}/{call['params'].get('item', item)}"
                 who = "another account" if seen is None else "this identity, but not from this mint"
                 raise JoinError(f"{what} already exists, made by {who} — "
                                 + ("discard this mint and mint again (nothing was signed)" if not done else
@@ -626,7 +744,7 @@ class MintService:
                 break        # the later calls depend on these; their state is read again as each lands
         # deposits come from this identity's own balance (the plan, 2026-11-29): short, or unreadable, refuses here,
         # before anything is signed, rather than letting the chain refuse part-way through the batch
-        left = [x for x in plan["calls"] if x["call"] not in done]
+        left = [x for x in plan["calls"] if N.call_key(x) not in done]
         need = N.total_deposit(left)["needed"]
         bal = self._balance(mb, address)
         if left and bal is None:
@@ -647,17 +765,21 @@ class MintService:
                 # what this identity owned before the create: if the Created event is lost, the new collection is
                 # the one that appears
                 owned_before = [x["collection"] for x in self._read(rd.collections_of, address)]
-            self._mutate(archive, lambda s_: s_.update(intent={"call": call["call"], "at": N.now(), "nonce": nonce,
+            self._mutate(archive, lambda s_: s_.update(intent={"call": call["call"], "key": N.call_key(call),
+                                                                "at": N.now(), "nonce": nonce,
                                                                 "owned_before": owned_before}))
             try:
                 receipt = mb.submit_call(call["module"], call["call"], call["params"], signer=signer)
             except Exception as e:  # noqa: BLE001 — refused, pending or dropped: the chain says which
                 getattr(rd.client, "clear", lambda: None)()
                 st = self._settle_intent(archive, self._state(archive), rd, mb, address, plan, cause=e)
-                if any(x["call"] == call["call"] for x in st["landed"]):
+                if any(N.call_key(x) == N.call_key(call) for x in st["landed"]):
                     if self._dead(st, c):                      # it landed, as ANOTHER collection: sign nothing more
                         raise JoinError(self._dead_message(st, c)) from e
                     continue                                   # it had landed after all (a timeout after inclusion)
+                cp = self._copies(st, plan)
+                if cp and st["landed"]:
+                    raise JoinError(f"{call['what']} was refused: {e} — " + self._copies_said(cp)) from e
                 raise JoinError(f"{call['what']} was refused: {e} — "
                                 + ("no deposit was taken (the fee for the refused call may have been)"
                                    if not st["landed"] else
@@ -675,10 +797,14 @@ class MintService:
         ledger = self._ledger(st, plan, address)
         self._stage_ledger(archive, book, ledger)
         paths = sorted(set(plan["paths"]) | {p for p, _ in ledger})
-        msg = message or (f"NFT {c}/{item}: {plan['item_metadata']['name']}"[:200])
+        ed = plan.get("edition")
+        msg = message or ((f"NFT edition {c}: {ed.get('title') or plan['item_metadata']['name']}, copies "
+                           f"{ed['labels'][0]}" + (f" … {ed['labels'][-1]}" if len(ed["labels"]) > 1 else ""))
+                          if ed else f"NFT {c}/{item}: {plan['item_metadata']['name']}")[:200]
         tok = _mint_approving.set(True)
         try:
-            out = self.staging.approve(archive, book, message=msg, expect_paths=paths, expect_identity=acting)
+            out = self.staging.approve(archive, book, message=msg, expect_paths=paths, expect_identity=acting,
+                                       graph_exempt="NFT mint: ledger entries and the item's own records")
         finally:
             _mint_approving.reset(tok)
         stored = out.get("kind") == "fast_forward"
@@ -690,7 +816,8 @@ class MintService:
         except Exception:  # noqa: BLE001 — the mint is stored; a failed read-back must not turn it into an error
             back = None
         return {"push": out, "stored": stored, "landed": st["landed"], "ledger": [p for p, _ in ledger],
-                "item": back, "collection": c, "item_id": item}
+                "item": back, "collection": c, "item_id": item, "items": plan.get("items") or [item],
+                "edition": ed}
 
     # -- the intent: one call sent, its outcome not yet known
     def _settle_intent(self, archive: str, st: dict, rd, mb, address: str, plan: dict, *, cause=None) -> dict:
@@ -704,7 +831,7 @@ class MintService:
         intent = (st or {}).get("intent")
         if not intent:
             return st
-        call = next(x for x in plan["calls"] if x["call"] == intent["call"])
+        call = next(x for x in plan["calls"] if N.call_key(x) == N.call_key(intent))
         try:
             # NONCES FIRST, then the effect: a block landing between the two reads then shows the effect (landed),
             # never "no effect, nonce moved"
@@ -743,7 +870,7 @@ class MintService:
         if seen is None:
             def lost(s_):
                 s_.pop("intent", None)
-                s_.setdefault("failed", []).append({"call": call["call"], "at": N.now(),
+                s_.setdefault("failed", []).append({"call": call["call"], "key": N.call_key(call), "at": N.now(),
                                                     "error": "the id now belongs to another account"})
             self._mutate(archive, lost)
             raise JoinError(f"{call['what']}: the id now belongs to another account — "
@@ -758,7 +885,7 @@ class MintService:
                             "anything")
         what = "included without effect, or dropped" + (f": {cause}" if cause else "")
         return self._mutate(archive, lambda s_: (s_.pop("intent", None), s_.setdefault("failed", []).append(
-            {"call": call["call"], "error": what, "at": N.now(), "settled": True,
+            {"call": call["call"], "key": N.call_key(call), "error": what, "at": N.now(), "settled": True,
              **({"owned_before": intent["owned_before"]} if intent.get("owned_before") is not None else {})})))
 
     def _new_collection(self, rd, address: str, owned_before) -> int:
@@ -791,16 +918,21 @@ class MintService:
         nch = int(plan["nfts_book"]["channel"])
         item_rec = N.metarium_uri(g, nch, N.item_record_path(c, item))
         coll_rec = N.metarium_uri(g, nch, N.collection_record_path(c))
+        ed = plan.get("edition")
         out = []
         for x in st["landed"]:
             on_item = x["call"] in ("mint", "set_metadata")
+            it = x["params"].get("item", item) if on_item else None
             col = x["created"] if x["call"] == "create" and x.get("created") not in (None, -1) else c
+            rec_uri = (N.metarium_uri(g, nch, N.item_record_path(c, it)) if it != item else item_rec) \
+                if on_item else coll_rec
             path, rec = N.ledger_entry(
-                x["call"], genesis=g, collection=col, item=item if on_item else None, signer=address,
+                x["call"], genesis=g, collection=col, item=it, signer=address,
                 params=x["params"], deposit=x["deposit"],
-                record=(item_rec if on_item else coll_rec) if col == c else None,
+                record=rec_uri if col == c else None,
                 subject=plan["subject"]["uri"], status="landed", extrinsic=x["extrinsic"] or None, at=x["at"],
-                metadata_onchain=x["params"].get("data"), nonce=x["nonce"])
+                metadata_onchain=x["params"].get("data"), nonce=x["nonce"],
+                edition={"number": it + 1, "size": ed["size"]} if (ed and on_item) else None)
             out.append((path, rec))
         return out
 
@@ -814,6 +946,187 @@ class MintService:
                     _call(kl.stage, path, canonical_json(rec).encode(), recorded_at=N.now(),
                           ytype=rec["ytype"], load=N.local_loader())
             self.staging._save(archive, book, kl)
+
+    # -- an edition that stopped part-way: what landed, and keeping only that
+    @staticmethod
+    def _copies(st: dict, plan: dict) -> Optional[dict]:
+        """For an edition's mint: the copy numbers whose mint AND metadata landed, those minted without their
+        metadata yet (`half`), and those not minted. None for a plain mint."""
+        ed = plan.get("edition")
+        if not ed:
+            return None
+        keys = {N.call_key(x) for x in st.get("landed", [])}
+        first = plan["item"]
+        out: dict = {"size": ed["size"], "landed": [], "half": [], "missing": []}
+        for i in plan.get("items") or [first]:
+            m = ("mint" if i == first else f"mint:{i}") in keys
+            sm = ("set_metadata" if i == first else f"set_metadata:{i}") in keys
+            out["landed" if m and sm else "half" if m else "missing"].append(i + 1)
+        return out
+
+    @staticmethod
+    def _copies_said(cp: dict) -> str:
+        def said(ns):
+            return ", ".join(f"{n} of {cp['size']}" for n in ns) or "none"
+        out = f"copies landed: {said(cp['landed'])}"
+        if cp["half"]:
+            out += f"; minted without their metadata yet: {said(cp['half'])}"
+        out += (f"; not minted: {said(cp['missing'])}. Push again to resume, or keep the copies that landed "
+                "(“Keep the copies that landed”: it pushes their records and the ledger, and unstages the rest)")
+        return out
+
+    def _keep_landed_plan(self, archive: str, nfts_book: str) -> tuple[dict, dict, list, list, list]:
+        st = self._state(archive)
+        if not st:
+            raise JoinError("no mint is staged — nothing to keep")
+        plan = st["plan"]
+        cp = self._copies(st, plan)
+        if cp is None:
+            raise JoinError("only an edition's mint keeps the copies that landed; a plain mint is pushed again or "
+                            "discarded")
+        book = plan["nfts_book"]["book"]
+        if nfts_book != book:
+            raise JoinError(f"the staged mint is in {book}, not {nfts_book} — nothing was done")
+        if self._dead(st, plan["collection"]):
+            raise JoinError(self._dead_message(st, plan["collection"]))
+        if st.get("intent"):
+            raise JoinError(f"whether {st['intent']['call']} landed is not known yet — push again (it checks the "
+                            "chain first) before keeping what landed")
+        keys = {N.call_key(x) for x in st["landed"]}
+        if plan.get("new_collection") and not {"create", "set_collection_metadata"} <= keys:
+            raise JoinError("the edition's collection is not fully set up on chain yet (its create or its metadata "
+                            "has not landed) — push again to finish it, or discard if nothing landed")
+        if cp["half"]:
+            raise JoinError("copy " + ", ".join(f"{n} of {cp['size']}" for n in cp["half"]) + " was minted but its "
+                            "metadata is not set yet — push again to finish it before keeping what landed")
+        if not cp["missing"]:
+            raise JoinError("every copy landed — push it to store it")
+        if not cp["landed"] and not plan.get("new_collection"):
+            raise JoinError("no copy landed — discard this mint instead")
+        c = plan["collection"]
+        drop = [N.item_record_path(c, n - 1) for n in cp["missing"]]
+        keep = [p for p in plan["paths"] if p not in drop]
+        ledger = self._ledger(st, plan, plan["address"])
+        return st, cp, keep, drop, ledger
+
+    @staticmethod
+    def _keep_landed_check(kl, st: dict, drop: list, ledger: list) -> None:
+        """The staged batch is still what was staged (the push's own check, `_push`): every kept leaf holds the
+        content it was staged with; a copy to be unstaged holds its staged content or is gone; nothing else is
+        staged but this mint's own ledger entries. Refuses BEFORE anything is changed."""
+        pending = {a.path: a.content_kuri for a in kl.pending_log.actions}
+        ledger_paths = {p for p, _ in ledger}
+        changed = sorted(p for p, k in st["kuris"].items() if p not in drop and pending.get(p) != k)
+        changed += sorted(p for p in drop if p in pending and pending[p] != st["kuris"].get(p))
+        extra = sorted(set(pending) - set(st["kuris"]) - ledger_paths)
+        if changed or extra:
+            raise JoinError("the nfts book's staged batch changed since this mint was staged — "
+                            + (f"changed or gone: {', '.join(changed[:5])}. " if changed else "")
+                            + (f"also staged: {', '.join(extra[:5])}. " if extra else "")
+                            + "Nothing was pushed")
+
+    def keep_landed_preview(self, archive: str, nfts_book: str) -> dict:
+        """What “keep the copies that landed” would push and unstage (no write)."""
+        st, cp, keep, drop, ledger = self._keep_landed_plan(archive, nfts_book)
+        book = st["plan"]["nfts_book"]["book"]
+        with self.staging.stage_lock(archive, book):
+            kl, _ = self.staging._kl(archive, book)
+            self._keep_landed_check(kl, st, drop, ledger)
+        return {"copies": cp, "paths": sorted(set(keep) | {p for p, _ in ledger}), "unstage": drop}
+
+    @staticmethod
+    def _batch_in_book(kl, pinned: list) -> bool:
+        """Whether the book's anchored head, read again from the chain, holds every leaf this batch adds (paths and
+        leaf kuris; its ledger paths carry fresh nonces, so no earlier commit can match). False when it cannot be
+        read: then nothing is claimed stored."""
+        try:
+            from content import navigate
+            root = _call(kl._origin_root)
+            if not root:
+                return False
+            adds = [k for k in pinned if k[0] == "add"]
+            if not adds:
+                return False
+            store, cache = kl._proxy_store(), {}
+            for _kind, path, leaf, _content, _at in adds:
+                kind, kuri, _hit = navigate.classify(store, root, path, cache=cache)
+                if kind != "leaf" or kuri != leaf:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def keep_landed(self, archive: str, nfts_book: str, *, expect_paths: list,
+                    expect_identity: Optional[str] = None) -> dict:
+        """An edition whose batch stopped part-way (a copy refused, again and again): push the collection and the
+        copies that landed, with the ledger of every call that landed, and unstage the records of the copies that
+        were not minted. No chain call: a book commit signed with the person's key, on their click, of exactly the
+        paths they saw. The edition continues later from its next free number."""
+        busy = _busy(archive)
+        if not busy.acquire(blocking=False):
+            raise JoinError("this mint is being signed right now — wait for it to finish")
+        try:
+            st, cp, keep, drop, ledger = self._keep_landed_plan(archive, nfts_book)
+            plan = st["plan"]
+            acting = self.books.join.active_identity(archive)
+            if (expect_identity and expect_identity != acting) or plan.get("identity") != acting:
+                raise JoinError(f"this mint was staged as {plan.get('identity')} and the room now acts as {acting} — "
+                                "nothing was pushed")
+            paths = sorted(set(keep) | {p for p, _ in ledger})
+            if not isinstance(expect_paths, list) or sorted(expect_paths) != paths:
+                raise JoinError("the paths you confirmed are not what keeping the landed copies pushes — nothing was "
+                                "pushed; re-open it")
+            book = plan["nfts_book"]["book"]
+            ed = plan["edition"]
+            labels = ", ".join(f"{n} of {ed['size']}" for n in cp["landed"]) or "none"
+            # ONE hold of the stage lock from the check to the push: nothing can be staged in between. Check first,
+            # then change; a push that does not store puts the pending log back exactly as it was, so the plain
+            # push still resumes
+            with self.staging.stage_lock(archive, book):
+                kl, _ = self.staging._kl(archive, book)
+                self._keep_landed_check(kl, st, drop, ledger)
+                before = list(kl.pending_log.actions)
+                out, pinned, err = None, None, None
+                try:
+                    for p in drop:
+                        self.staging.unstage(archive, book, p)
+                    self._stage_ledger(archive, book, ledger)
+                    kl, _ = self.staging._kl(archive, book)
+                    pinned = [self.staging.action_key(a) for a in kl.pending_log.actions]
+                    tok = _mint_approving.set(True)
+                    try:
+                        out = self.staging.approve(
+                            archive, book, expect_paths=paths, expect_actions=pinned, expect_identity=acting,
+                            message=(f"NFT edition {plan['collection']}: {ed.get('title') or ''}, copies {labels} "
+                                     "(the rest not minted)")[:200],
+                            graph_exempt="NFT mint: ledger entries and the item's own records")
+                    finally:
+                        _mint_approving.reset(tok)
+                except Exception as e:  # noqa: BLE001 — settled below: landed after all, or put back
+                    err = e
+                stored = out is not None and out.get("kind") == "fast_forward"
+                recovered = False
+                kl, _ = self.staging._kl(archive, book)
+                if not stored and pinned is not None and self._batch_in_book(kl, pinned):
+                    # the push failed AFTER the commit landed (a timeout after inclusion): the book holds exactly
+                    # this batch, so it is stored, and putting the old log back would stage records already there
+                    stored = recovered = True
+                    kl.pending_log.actions = [a for a in kl.pending_log.actions
+                                              if self.staging.action_key(a) not in pinned]
+                    self.staging._save(archive, book, kl)
+                elif not stored:
+                    kl.pending_log.actions = before
+                    self.staging._save(archive, book, kl)
+                    if err is not None:
+                        raise err
+            if stored:
+                with _lock:
+                    self._write_state(archive, None)
+            return {"push": out if out is not None else {"kind": "landed_after_error", "error": str(err)},
+                    "stored": stored, "recovered": recovered, "restored": not stored, "copies": cp,
+                    "unstaged": drop if stored else [], "ledger": [p for p, _ in ledger]}
+        finally:
+            busy.release()
 
     def close(self, archive: str, nfts_book: str, *, expect_identity: Optional[str] = None) -> dict:
         """After a create made ANOTHER collection: push only the ledger of what landed (with the NFT types), unstage
@@ -855,7 +1168,8 @@ class MintService:
             try:
                 out = self.staging.approve(archive, book, expect_paths=sorted(keep + [p for p, _ in ledger]),
                                            message=f"NFT mint closed: the create made another collection "
-                                                   f"(not {plan['collection']})", expect_identity=acting)
+                                                   f"(not {plan['collection']})", expect_identity=acting,
+                                           graph_exempt="NFT mint closed: ledger entries only")
             finally:
                 _mint_approving.reset(tok)
             if out.get("kind") == "fast_forward":
@@ -875,7 +1189,8 @@ class MintService:
                 v = getattr(receipt, k, None)
                 if v is not None:
                     ext[{"extrinsic_hash": "hash"}.get(k, k)] = v if k != "block_number" else int(v)
-        entry = {"call": call["call"], "params": call["params"], "deposit": call["deposit"], "extrinsic": ext,
+        entry = {"call": call["call"], "key": N.call_key(call), "params": call["params"], "deposit": call["deposit"],
+                 "extrinsic": ext,
                  "at": N.now(), "nonce": secrets.token_hex(3)}
         if recovered:
             entry["recovered"] = True      # seen on chain after a crash or timeout; its extrinsic hash is not known
@@ -888,6 +1203,19 @@ class MintService:
             s_.pop("intent", None)
             s_["landed"].append(entry)
         return self._mutate(archive, add)
+
+
+def _same_account(a: Any, b: Any) -> bool:
+    """Two ss58 addresses name the same account (the same public key, whatever their network prefix)."""
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    if a == b:
+        return True
+    try:
+        from scalecodec.utils.ss58 import ss58_decode
+        return ss58_decode(a).lower() == ss58_decode(b).lower()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _created_collection(receipt: Any) -> Optional[int]:
@@ -938,6 +1266,13 @@ def mount_nft_mint(app: FastAPI, svc: MintService) -> None:
         except (JoinError, N.NftMintError) as e:
             return _err(e)
 
+    @app.get("/api/archives/{archive}/books/{book}/nft/authorship")
+    def authorship(archive: str, book: str, path: str = ""):
+        try:
+            return svc.authorship(archive, book, path)
+        except (JoinError, N.NftMintError) as e:
+            return _err(e)
+
     @app.post("/api/archives/{archive}/books/{book}/nfts/stage")
     def stage(archive: str, book: str, b: dict = Body(...)):
         try:
@@ -952,6 +1287,23 @@ def mount_nft_mint(app: FastAPI, svc: MintService) -> None:
         try:
             return svc.push(archive, book, expect_paths=b.get("expect_paths"),
                             expect_identity=b.get("expect_identity"), message=b.get("message"))
+        except (JoinError, N.NftMintError) as e:
+            return _err(e)
+
+    @app.get("/api/archives/{archive}/books/{book}/nfts/keep-landed")
+    def keep_landed_preview(archive: str, book: str):
+        try:
+            return svc.keep_landed_preview(archive, book)
+        except (JoinError, N.NftMintError) as e:
+            return _err(e)
+
+    @app.post("/api/archives/{archive}/books/{book}/nfts/keep-landed")
+    def keep_landed(archive: str, book: str, b: dict = Body(default={})):
+        if not isinstance(b.get("expect_paths"), list):
+            return _err(JoinError("name the paths you reviewed (expect_paths) — nothing was pushed"))
+        try:
+            return svc.keep_landed(archive, book, expect_paths=b.get("expect_paths"),
+                                   expect_identity=b.get("expect_identity"))
         except (JoinError, N.NftMintError) as e:
             return _err(e)
 

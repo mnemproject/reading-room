@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}My NFTs{% endblock %}
+{% block content %}
+<h1>My NFTs</h1>
+<p class="sub mono">{{ archive }} · what this identity owns and holds on the chain ·
+  <a href="/">← home</a></p>
+<p class="note">Read from the chain (pallet_nfts) and from your nfts book's ledger. Nothing on this page signs until
+  you confirm a transfer.</p>
+<div id="n-head"></div>
+<div id="n-notes"></div>
+<h3>Collections you own</h3>
+<div id="n-collections" class="nft-grid"><p class="faint mono">reading the chain…</p></div>
+<h3>NFTs you hold</h3>
+<div id="n-items" class="nft-grid"></div>
+<h3>Sent away</h3>
+<div id="n-sent" class="nft-grid"></div>
+<style>
+  .nft-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin: 8px 0 18px; }
+  .nft-card { box-shadow: 0 0 0 1px var(--line-ink); border-radius: 6px; padding: 10px; min-width: 0; }
+  .nft-card h4 { margin: 4px 0; overflow-wrap: anywhere; }
+  .nft-card .pic { width: 100%; aspect-ratio: 1 / 1; object-fit: contain; background: var(--line); border-radius: 4px; }
+  .nft-card .nopic { width: 100%; aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center;
+                     background: var(--line); border-radius: 4px; color: var(--ink-muted); font-size: 12px; }
+  .nft-card .kv th { text-align: left; padding-right: 8px; font-weight: 400; color: var(--ink-muted); white-space: nowrap; vertical-align: top; }
+  .nft-card .kv td { overflow-wrap: anywhere; }
+  .nft-card details { margin-top: 6px; }
+  .nft-card ul { padding-left: 16px; margin: 4px 0; }
+  .nft-card .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .nft-sheet { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: center;
+               justify-content: center; z-index: 50; padding: 16px; }
+  .nft-sheet-box { background: var(--bg, #fff); color: var(--ink); border-radius: 8px; max-width: 560px; width: 100%;
+                   max-height: 90vh; overflow: auto; padding: 14px 16px; box-shadow: 0 0 0 1px var(--line-ink); }
+  .nft-sheet-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .nft-sheet-head h3 { margin: 0; }
+  .nft-sheet .kv th { text-align: left; padding-right: 10px; font-weight: 400; color: var(--ink-muted); vertical-align: top; white-space: nowrap; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.NFTS = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('nft-transfer.js') }}"></script>
+<script src="{{ static('nfts.js') }}"></script>
+{% endblock %}

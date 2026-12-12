@@ -5,7 +5,16 @@ to `<data dir>/update-status.json`. This module only READS that and, when the pe
 same program to press its own Update (`<data dir>/desktop-update`, naming its pid). Nothing here fetches, verifies
 or installs, so a page cannot make the program take anything the signed feed did not offer.
 
-    GET  /api/updates          {state, line, version?, notes?, running?, can_apply, settings}
+An install from the zip has no desktop program: `readingroom serve` itself checks and updates
+(readingroom/update_loop.py) and writes the same status with `program: serve`. Its Update is that loop's, in this
+same process, for exactly the version the person was shown.
+
+    GET  /api/updates          {state, line, version?, notes?, running?, can_apply, can_check, build, failed?,
+                               settings}: `build` is the room answering ({version, line, commit}); `failed` the
+                               last update that failed here and was switched back ({version, why, at}), while it
+                               is newer than what runs
+    POST /api/updates/check    ask `serve`'s updater to read the feed now (an install from the zip; the desktop
+                               program checks from its menu): 202, then GET shows what it found
     POST /api/updates/apply    {version}: asks the desktop program to update to exactly that version (409 when
                                nothing is offered, or the offer is now another version)
     POST /api/updates/settings {line?, auto?}: the release line to follow (`stable`, or `nightly`: builds signed
@@ -18,12 +27,14 @@ or installs, so a page cannot make the program take anything the signed feed did
 
 `line` in the view is the one-line description; the release line is `settings.line`.
 
-`state` is one of `source` (a run from source: update with git), `off`, `current`, `available`, `installer`,
-`updating`, `stale` (the program that wrote the status is gone).
+`state` is one of `source` (a run from source: update with git), `off`, `current`, `available`, `installer`
+(the desktop program needs a new installer), `shell` (an install from the zip needs a new install: download it and
+run ./setup.sh), `updating`, `stale` (the program that wrote the status is gone).
 """
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 
@@ -37,10 +48,18 @@ from . import updates
 CONFIRM_SECONDS = 300
 
 
-def _alive(data_dir: str, pid) -> bool:
+def _serve(status: dict) -> bool:
+    """The status was written by `serve`'s own updater (an install from the zip), not the desktop program."""
+    return status.get("program") == "serve"
+
+
+def _alive(data_dir: str, pid, status: dict = None) -> bool:
     """The program that wrote the status still runs: its pid is alive AND is the one in the desktop program's
-    own run file (a pid reused by another process after a crash is not it)."""
+    own run file (a pid reused by another process after a crash is not it). `serve`'s updater runs in the room's
+    own process: this one (the page), or a live one (`mnem doctor`, asking from beside it)."""
     from .desktop import pid_alive, run_file
+    if _serve(status or {}):
+        return isinstance(pid, int) and (pid == os.getpid() or pid_alive(pid))
     try:
         with open(run_file(data_dir), encoding="utf-8") as f:
             running = int(json.load(f).get("pid", 0))
@@ -50,7 +69,29 @@ def _alive(data_dir: str, pid) -> bool:
 
 
 def view(data_dir: str) -> dict:
-    return {**_view(data_dir), "settings": updates.read_settings(data_dir)}
+    from . import BUILD
+    out = {**_view(data_dir), "settings": updates.read_settings(data_dir),
+           "build": {k: BUILD[k] for k in ("version", "line", "commit")}, "can_check": False}
+    failed = _failed(data_dir, BUILD["version"])
+    if failed:
+        out["failed"] = failed
+    return out
+
+
+def _failed(data_dir: str, running: str) -> dict:
+    """The last update that failed here (written by `serve`'s updater, readingroom/update_loop.py), while it is
+    newer than the build answering (`running`, this process's own BUILD: never a status file another install may
+    have left in a shared data dir). Once a later update has landed it says nothing about this room any more; a run
+    from source (a version that does not parse) is never told about an install's failure."""
+    from .update_loop import read_failed
+    if not updates.parse_version(running):
+        return {}
+    got = read_failed(data_dir)
+    v = got.get("version")
+    if not (isinstance(v, str) and updates.parse_version(v) and updates.newer(v, running)):
+        return {}
+    return {"version": v, "why": str(got.get("why") or "")[:300], "at": got.get("at") if type(got.get("at")) is int
+            else None}
 
 
 def _view(data_dir: str) -> dict:
@@ -59,12 +100,16 @@ def _view(data_dir: str) -> dict:
         return {"state": "source", "line": updates.describe({}), "can_apply": False}
     offer = status.get("offer") if isinstance(status.get("offer"), dict) else None
     out = {"line": updates.describe(status), "running": status.get("running") or "", "can_apply": False}
-    if not _alive(data_dir, status.get("pid")):
-        return {**out, "state": "stale", "line": "the desktop program that checked is not running"}
+    if not _alive(data_dir, status.get("pid"), status):
+        who = "the room that checked" if _serve(status) else "the desktop program that checked"
+        return {**out, "state": "stale", "line": f"{who} is not running"}
     if status.get("busy"):
         return {**out, "state": "updating"}
     if offer:
         out.update(version=str(offer.get("version") or ""), notes=str(offer.get("notes") or "")[:2000])
+        if _serve(status) and (offer.get("kind") != "payload" or status.get("needs_setup") == out["version"]):
+            return {**out, "state": "shell", "line": str(status.get("note") or
+                    f"Reading Room {out['version']} needs a new install: download it and run ./setup.sh")}
         if offer.get("kind") == "payload":
             return {**out, "state": "available", "can_apply": True}
         return {**out, "state": "installer"}
@@ -72,9 +117,22 @@ def _view(data_dir: str) -> dict:
 
 
 def mount_updates(app: FastAPI, data_dir: str) -> None:
+    def loop():
+        return getattr(app.state, "update_loop", None)
+
     @app.get("/api/updates")
     def updates_view():
-        return view(data_dir)
+        v = view(data_dir)
+        return {**v, "can_check": loop() is not None and v["state"] not in ("stale", "updating")}
+
+    @app.post("/api/updates/check")
+    def updates_check():
+        if loop() is None:
+            why = ("the desktop program checks from its menu-bar icon" if updates.read_status(data_dir)
+                   else "a run from source updates with git")
+            return JSONResponse(status_code=409, content={"error": why})
+        loop().check_now()
+        return JSONResponse(status_code=202, content={"asked": True, "line": "checking for updates…"})
 
     @app.post("/api/updates/apply")
     async def updates_apply(request: Request):
@@ -92,7 +150,13 @@ def mount_updates(app: FastAPI, data_dir: str) -> None:
             return JSONResponse(status_code=409, content={
                 "error": f"the offer is now {v['version']}, not {asked}: show it to the person again",
                 "version": v["version"]})
-        updates.request_apply(data_dir, int(updates.read_status(data_dir)["pid"]), asked)
+        if _serve(updates.read_status(data_dir)):
+            loop = getattr(app.state, "update_loop", None)
+            if loop is None:
+                return JSONResponse(status_code=409, content={"error": "this room is not updating itself"})
+            loop.apply_later(asked)
+        else:
+            updates.request_apply(data_dir, int(updates.read_status(data_dir)["pid"]), asked)
         return {"asked": True, "version": v["version"],
                 "line": f"updating to {v['version']}: the room restarts on it shortly"}
 
@@ -112,7 +176,10 @@ def mount_updates(app: FastAPI, data_dir: str) -> None:
             if asked is None or time.monotonic() - asked[1] > CONFIRM_SECONDS:
                 return JSONResponse(status_code=409, content={"error": "that confirmation is unknown, used or "
                                                                        "expired: ask again"})
-            return updates.write_settings(data_dir, **asked[0])
+            got = updates.write_settings(data_dir, **asked[0])
+            if getattr(app.state, "update_loop", None) is not None:
+                app.state.update_loop.settings_changed()
+            return got
         if not isinstance(body, dict) or not set(body) <= {"line", "auto"}:
             return JSONResponse(status_code=400, content={"error": "say {\"line\": \"stable\"|\"nightly\"} and/or "
                                                                    "{\"auto\": true|false}"})
@@ -137,6 +204,9 @@ def mount_updates(app: FastAPI, data_dir: str) -> None:
                 "line": "This would " + " and ".join(what) + ". Ask the person; on their yes, POST "
                         "{\"confirm\": \"<token>\"} within 5 minutes."})
         try:
-            return updates.write_settings(data_dir, **change)
+            got = updates.write_settings(data_dir, **change)
+            if getattr(app.state, "update_loop", None) is not None:
+                app.state.update_loop.settings_changed()
+            return got
         except updates.UpdateError as e:
             return JSONResponse(status_code=400, content={"error": str(e)})

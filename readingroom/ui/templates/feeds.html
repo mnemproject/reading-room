@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}{{ labels[which] ~ (' feed' if kind == 'feed' else '') if which else ('Free feeds' if kind == 'feed' else 'Stores') }}{% endblock %}
+{% block content %}
+<h1>{% if which %}{{ labels[which] }}{% if kind == 'feed' %} feed{% endif %}{% else %}{{ 'Free feeds' if kind == 'feed' else 'Stores' }}{% endif %}</h1>
+<p class="sub">
+  {% if kind == 'feed' %}Free to play: only what its license lets anyone stream.
+  {% else %}For sale at the creator's one price for the store. This page only shows prices; nothing here buys.{% endif %}
+  <a href="/{{ 'stores' if kind == 'feed' else 'feeds' }}">{{ 'Stores' if kind == 'feed' else 'Free feeds' }} →</a>
+</p>
+<nav class="mono">{% for n in names %}<a href="/{{ plural }}/{{ n }}"{% if n == which %} aria-current="page"{% endif %}>{{ labels[n] }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</nav>
+{% if page %}
+  {% if not page['items'] %}<p class="faint">Nothing here{% if page['next_cursor'] %} in the part looked at yet — there is more below{% endif %}.</p>{% endif %}
+  <ul class="feed-items" style="list-style:none;padding:0">
+  {% for it in page['items'] %}
+    <li class="card" style="margin:8px 0;padding:10px">
+      <a href="{{ it.view }}"><strong>{{ it.title }}</strong></a>
+      <span class="faint">· {{ it.channel }} · {{ it.category.kind }}{% if it.category.genre %} · {{ it.category.genre }}{% endif %}</span>
+      {% if it.category.tags %}<div class="mono">{% for t in it.category.tags %}<a href="?tag={{ t | urlencode }}">#{{ t }}</a> {% endfor %}</div>{% endif %}
+      {% if it.offer %}
+        <div class="price"><strong>{{ it.offer.amount }} {{ it.offer.currency }}</strong>
+          · a purchase adds: {{ it.offer.buys | join(', ') or 'nothing' }}
+          {% if it.offer.included %}<span class="faint">(anyone may already: {{ it.offer.included | join(', ') }})</span>{% endif %}
+          {% if it.offer.duration_days %}<span class="faint">· {{ it.offer.duration_days }} days</span>{% endif %}</div>
+      {% endif %}
+    </li>
+  {% endfor %}
+  </ul>
+  {% if page['next_cursor'] %}<p><a rel="next" href="?cursor={{ page['next_cursor'] }}{% for k in ('archive','book','genre','tag') %}{% if query.get(k) %}&{{ k }}={{ query[k] | urlencode }}{% endif %}{% endfor %}">Next →</a></p>{% endif %}
+{% endif %}
+{% endblock %}

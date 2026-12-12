@@ -47,13 +47,17 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 from uuid import UUID, uuid5
 
+# THE VOCABULARY lives in mnem-core (B11 wave b): the tiers, the resource kinds, the FQDN shape and `normalize_host`,
+# which a request that names a host must agree on byte for byte. Imported back, so every importer of these names from
+# here (seven `physical` modules take `normalize_host`) is unchanged; the rules over them stay in this module.
+from .domain_vocab import RESOURCE_KINDS, TIERS, _FQDN_RE, normalize_host  # noqa: F401 — re-exported
+
 DOMAIN_MAPPING_YTYPE = "/ytypes/domain_mapping/"
 DOMAIN_MAPPING_FOLDER = "domain_mappings"
 _UUID_NAMESPACE = UUID("d0a1b2c3-4d5e-4f60-a1b2-c3d4e5f60718")
 
-# tiers — DEFAULT testnet (mutable); mainnet is IMMUTABLE +
+# tiers (`TIERS`, from `domain_vocab`) — DEFAULT testnet (mutable); mainnet is IMMUTABLE +
 # append-only. Promotion testnet→mainnet is one-way; once mainnet, the URL binding is permanent.
-TIERS = ("testnet", "mainnet")
 # lifecycle — a mapping is `active` or `retired` (testnet only; a mainnet mapping can never be retired).
 # Retiring keeps the record (append-only), it never hard-deletes.
 STATUSES = ("active", "retired")
@@ -67,12 +71,8 @@ STATUSES = ("active", "retired")
 # backend, which is exactly what App Engine is.
 MAPPING_KINDS = ("proxied_cname", "domain_mapping", "a_record", "appengine_domain_mapping")
 
-# WHAT `resource_id` IS. It has always been an untyped union of three different things — a
-# `cloudrun_service` `provider_ref`, a book uuid, or a bare service endpoint — with nothing on the record
-# saying which, so every reader guessed from the shape of the string. `resource_kind` is the
-# discriminator. `service` covers both deploy platforms for the same reason ONE `cloudrun_service` record
-# type does (physical.cloudrun): the platform is the service record's business, not the cname's.
-RESOURCE_KINDS = ("service", "book", "endpoint")
+# WHAT `resource_id` IS: `RESOURCE_KINDS` (from `domain_vocab`, where the reasoning is written) is the
+# discriminator of the `resource_id` union.
 # The reading of an ABSENT `resource_kind` — every record filed before the field existed. Deliberately NOT
 # a member of `RESOURCE_KINDS`, so it can never be WRITTEN: it is what a reader concludes, not a claim a
 # record makes. Never inferred from the shape of `resource_id` — a guess that happens to be right is
@@ -341,11 +341,6 @@ def service_hint_of(record: dict) -> str:
     return (record.get("service_yobj") or "").strip()
 
 
-# a syntactically valid FQDN label sequence — labels 1-63 chars, alnum + internal hyphens, dot-joined.
-_FQDN_RE = re.compile(
-    r"^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$")
-
-
 class DomainMappingError(ValueError):
     """The permanence gate rejected a change to a mapping — a MAINNET host is permanently bound to its
     resource (the URL binding is immutable + append-only). A `ValueError` so callers that catch the
@@ -462,12 +457,6 @@ DOMAIN_MAPPING_LOCAL_TYPE: dict = {
         "required": ["host", "resource_id", "root_domain", "tier", "status"],
     },
 }
-
-
-def normalize_host(host: str) -> str:
-    """The canonical form of a host — lowercased + trailing-dot stripped. The uuid5 identity is keyed
-    on this, so `Project-X.Example.ORG` and `project-x.example.org.` are ONE mapping."""
-    return (host or "").strip().rstrip(".").lower()
 
 
 def derive_testnet_host(resource: str, default_domain: str) -> str:

@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}{{ archive }} · Me and my machines{% endblock %}
+{% block content %}
+<h1>Me and my machines <span class="faint">· {{ archive }}</span></h1>
+<p class="sub">This machine, the invite for one more machine of yours, the confirmation of a machine that joined as
+  yours, and the cleanup commands your custodian sent. Nothing is filed until you say yes on a sheet; a cleanup answer
+  is staged in your principal book and reaches the chain when you push it.</p>
+<p class="mono"><a class="hash" href="/me/{{ archive }}">← Directory profile</a> · <a class="hash" href="/profile/{{ archive }}">principal profile</a> · <a class="hash" href="/mailbox/{{ archive }}">mailbox</a></p>
+<p id="mm-error" class="danger" hidden></p>
+
+<section class="card" id="mm-me">
+  <div class="eyebrow">this machine</div>
+  <dl class="fields" id="mm-me-fields"></dl>
+</section>
+
+<section class="card" id="mm-invite">
+  <div class="eyebrow">invite one more machine of mine</div>
+  <p class="note">For one of your OWN machines only, on namespaces where this machine is directly an actant. Your
+    custodian makes the door and seals the link to this machine (it arrives in your mailbox); no seat is made before 24
+    hours when you have another active machine, and any of your machines can cancel in that window.</p>
+  <form id="mm-invite-form">
+    <div id="mm-seats"></div>
+    <label class="prof-field"><span class="k">expires in (hours)</span><input type="number" id="mm-hours" min="1" max="72" value="24"></label>
+    <label class="prof-field"><span class="k">machine</span>
+      <select id="mm-kind"><option value="">an interactive workstation (seated as actant once your custodian ticks it)</option>
+        <option value="cloud_vm">a headless cloud VM (listener)</option><option value="cloud_run">a headless Cloud Run job (listener)</option></select></label>
+    <div class="btn-row"><button type="submit">Show the sheet</button></div>
+  </form>
+  <div id="mm-invite-sheet"></div>
+  <div id="mm-invites"></div>
+</section>
+
+<section class="card" id="mm-confirm">
+  <div class="eyebrow">a machine asks to join as yours</div>
+  <p class="note">When your new machine has joined through your invite, it shows its address. Enter it here, compare the
+    first 8 and last 4 characters on both screens, and confirm from this machine. A link alone seats nobody.</p>
+  <form id="mm-confirm-form">
+    <label class="prof-field"><span class="k">invite id</span><input id="mm-c-invite" class="mono"></label>
+    <label class="prof-field"><span class="k">the new machine's address</span><input id="mm-c-address" class="mono"></label>
+    <div class="btn-row"><button type="submit">Show the card</button></div>
+  </form>
+  <div id="mm-confirm-card"></div>
+</section>
+
+<section class="card" id="mm-notices">
+  <div class="eyebrow">notices about your machine invites</div>
+  <div id="mm-notice-list"></div>
+</section>
+
+<section class="card" id="mm-cleanup">
+  <div class="eyebrow">cleanup commands received</div>
+  <p class="note">Your custodian asks a machine it removed to drop its copy of some books' keys. This machine checks the
+    signer, the address, the expiry, the sequence and, on the chain, that no seat still reaches those books; when it
+    cannot check, it deletes nothing.</p>
+  <div id="mm-cleanup-list"></div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>window.MM = {archive: {{ archive | tojson }}, token: {{ machines_token | tojson }}};</script>
+<script src="{{ static('machines.js') }}"></script>
+{% endblock %}

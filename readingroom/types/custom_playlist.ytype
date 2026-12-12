@@ -1,0 +1,105 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "custom_playlist",
+  "label": "Custom playlist",
+  "description": "A media list the person defines by FILE TYPES (say mp3 and flac only) rather than by one medium: item_ytype is /ytypes/media_item/, and every file of every item must be one of file_types, fixed when the list is made. Its view is the person's own design. The rule is EXACT: an item whose yType merely inherits from the item type (say a book-local podcast_episode that inherits audio_item) is refused, and so is a type spelled any way but /ytypes/<name>/. A book-local type that inherits this one is itself a media list and is held to the same rule.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/media_list/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "file_types"
+    ],
+    "properties": {
+      "item_ytype": {
+        "type": "string",
+        "const": "/ytypes/media_item/"
+      },
+      "file_types": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{1,8}$"
+        },
+        "description": "The file types (extensions, lower case) every item's files must be. Fixed at creation. A file's type is read from its mime type when it has one (a file named x.flac that is video/mp4 is mp4), else from its extension."
+      },
+      "view": {
+        "type": "object",
+        "description": "How the list is shown: layout, cover, accent colour. Travels with the list.",
+        "properties": {
+          "layout": {
+            "type": "string",
+            "enum": [
+              "list",
+              "sequence",
+              "wall",
+              "grid",
+              "cards",
+              "timeline"
+            ]
+          },
+          "cover": {
+            "type": "string",
+            "description": "A path or metarium:// URI of the list's cover picture."
+          },
+          "accent": {
+            "type": "string",
+            "pattern": "^#[0-9a-fA-F]{6}$"
+          },
+          "shuffle": {
+            "type": "boolean"
+          },
+          "loop": {
+            "type": "boolean"
+          }
+        }
+      },
+      "items": {
+        "type": "array",
+        "description": "The list's items IN ORDER: references to item records, never copies.",
+        "items": {
+          "type": "object",
+          "required": [
+            "yobj",
+            "ytype"
+          ],
+          "properties": {
+            "yobj": {
+              "type": "string",
+              "minLength": 2,
+              "description": "The item record: a tree path in this book (/media/items/…) or a metarium:// URI."
+            },
+            "ytype": {
+              "type": "string",
+              "enum": [
+                "/ytypes/audio_item/",
+                "/ytypes/video_item/",
+                "/ytypes/gif_item/",
+                "/ytypes/image_item/",
+                "/ytypes/media_item/"
+              ],
+              "description": "The item's yType, which the list's item_ytype fixes."
+            },
+            "yobj_label": {
+              "type": "string",
+              "description": "The item's title when it was added (for a reader that cannot open the item)."
+            },
+            "order": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

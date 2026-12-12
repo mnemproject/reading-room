@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 MEDIA_ORIGIN = "http://localhost:8066"
 PRINCIPAL_YTYPE = "/ytypes/principal/"
@@ -35,6 +35,7 @@ PRINCIPAL_YTYPE = "/ytypes/principal/"
 # (services/content/content/taxonomies/, refreshed by ops/mirror-taxonomy.py from the upstream taxonomy
 # source, with a drift test). The module-level names below stay as a stable, taxonomy-derived facade so
 # consumers (census, tiers, ops/book.py) and the closed `shard_path` contract are unchanged.
+from content.acting import attributed, restamp
 from content.databook import Databook
 from content.taxonomy import load_taxonomy
 
@@ -129,7 +130,24 @@ NON_INFRA_TOP = frozenset({CONVERSATIONS_FOLDER, AGENTS_FOLDER, REQUESTS_FOLDER,
                            # a MEASURED invariant (per-treepath leaf counts + a sharding write gate). Do not
                            # hand-extend this list further; fold any new sanctioned non-infra
                            # folder into the measured-invariant work instead.
-                           "projects", "held_domains", "email_routes"})
+                           "projects", "held_domains", "email_routes",
+                           # `namespaces/` — the custodian's namespace registrations (plan §12). Added as a
+                           # literal for `book_versions`' reason above, knowing the note: a registration is
+                           # a statement ABOUT a channel, never infra, and without this every one would be
+                           # folded into `_paths` as a phantom asset on the first reload. The upstream
+                           # inventoryBook taxonomy gains the folder separately (it is mirrored, not edited
+                           # here); until then it is an undeclared record area like `book_registrations`.
+                           "namespaces"})
+
+
+# `list_namespace_registrations(parent_channel=…)`'s "every namespace" default. A sentinel, because `None`
+# is a real answer there: the top level (no parent).
+ALL_PARENTS = object()
+
+
+#: Which copy of a book's registration wins when the ledger holds two GROUPED copies (a pooled channel reused
+#: under a new project leaves its old copy retired): active, then pooled, then retired; unknown last.
+_BOOK_STATUS_RANK = {"active": 0, "pooled": 1, "retired": 2}
 
 
 @runtime_checkable
@@ -325,6 +343,13 @@ def shard_path(folder: str, key: str, *, addr_keyed: bool) -> str:
     IS that hash). `addr_keyed` keeps the closed legacy contract (callers pass `folder in ADDRESS_FOLDERS`),
     which matches the folder's taxonomy shard strategy."""
     return _TAXONOMY.shard_path(folder, key, addr_keyed=addr_keyed)
+
+
+class RequestChangedConcurrently(RuntimeError):
+    """A status advance found the request leaf CHANGED by another writer between reading it and anchoring (a
+    custodian's decision landed in the window). Nothing of the advance was written: the other writer's version
+    stands, and the caller decides again from the live leaf. Distinct so a caller can tell "someone decided this
+    first" from a chain fault."""
 
 
 class AlreadyCataloguedError(ValueError):
@@ -898,7 +923,8 @@ class PrincipalBook(Databook):
         from .cloudrun import CLOUDRUN_LOCAL_TYPE
         return self._ensure_record_type(CLOUDRUN_LOCAL_TYPE, signer=signer, committed_at=committed_at)
 
-    def file_cloudrun_service(self, service_yobj: dict, *, signer: Any, committed_at: str) -> tuple:
+    def file_cloudrun_service(self, service_yobj: dict, *, signer: Any, committed_at: str,
+                              anchor: bool = True) -> tuple:
         """Record a `cloudrun_service` yObj — at `deployments/<aa>/<bb>/<project_uuid>/<code_book>/service.yobj`
         when it names BOTH its owning project and the codebook it was deployed from, else at the legacy
         `cloudrun/<aa>/<bb>/<uuid>.yobj`. Either way re-filing supersedes (status flips, tier promotions,
@@ -913,7 +939,7 @@ class PrincipalBook(Databook):
         A record with no `code_book` keeps its old path, unchanged and unmigrated — the missing edge is a
         FINDING for the audit (`physical.app_fleet.fleet`'s `unlinked_services`), never something to invent a
         value for. Returns (kuri, path)."""
-        from .cloudrun import CLOUDRUN_FOLDER, CLOUDRUN_YTYPE, check_cloudrun_record
+        from .cloudrun import CLOUDRUN_YTYPE, check_cloudrun_record
         # THE VOCABULARIES, BEFORE ANY WRITE — including before the type upgrade, which writes a type leaf
         # and an anchor (an earlier lesson: a refused write that has already bumped the book's type falsified
         # the promise that a rejected change never touches the tree). This is the type's OWN checker, the
@@ -924,9 +950,6 @@ class PrincipalBook(Databook):
         # `services` folder, so most of what the audit calls a service is this type.
         check_cloudrun_record(service_yobj)
         self.ensure_cloudrun_type(signer=signer, committed_at=committed_at)
-        project_uuid, code_book = service_yobj.get("project_uuid"), service_yobj.get("code_book")
-        service = service_yobj.get("service")   # 1.8.0: one codebook, several services — `_deployment_path`
-        uuid = service_yobj["uuid"]
         # THE SUPERSEDE SET IS SYMMETRIC, AND IT IS KEYED ON THE RECORD'S IDENTITY, NOT ON A PLACEMENT.
         # A service's uuid is `uuid5(provider_ref)`, but its deployment placement keys on
         # (project_uuid, code_book) — so one identity can address MANY leaves, one per codebook it was
@@ -942,16 +965,35 @@ class PrincipalBook(Databook):
         # miss a service that moved BETWEEN projects, and a stray that the write path cannot see is a
         # wrong answer the audit reports with confidence. This runs on a deploy, which already spends
         # seconds in gcloud — completeness is worth more here than the read.
+        path, supersedes = self._cloudrun_placement(service_yobj)
+        return self._file_superseding(service_yobj, path, CLOUDRUN_YTYPE, supersedes=supersedes,
+                                      signer=signer, committed_at=committed_at, anchor=anchor)
+
+    def _cloudrun_placement(self, service_yobj: dict) -> tuple:
+        """`(path, supersedes)`: where `file_cloudrun_service` files this record, and every other leaf path it may
+        retire in the same commit (its legacy twins and any deployment-placed stray carrying its uuid)."""
+        from .cloudrun import CLOUDRUN_FOLDER
+        project_uuid, code_book = service_yobj.get("project_uuid"), service_yobj.get("code_book")
+        service, uuid = service_yobj.get("service"), service_yobj["uuid"]
         strays = self._deployment_leaves_for(uuid)
         if not (project_uuid and code_book):
-            return self._file_superseding(
-                service_yobj, _uuid_shard(CLOUDRUN_FOLDER, uuid), CLOUDRUN_YTYPE,
-                supersedes=(_flat_path(CLOUDRUN_FOLDER, uuid), *strays),
-                signer=signer, committed_at=committed_at)
-        return self._file_superseding(
-            service_yobj, _deployment_path(project_uuid, code_book, service), CLOUDRUN_YTYPE,
-            supersedes=(_uuid_shard(CLOUDRUN_FOLDER, uuid), _flat_path(CLOUDRUN_FOLDER, uuid), *strays),
-            signer=signer, committed_at=committed_at)
+            return (_uuid_shard(CLOUDRUN_FOLDER, uuid),
+                    (_flat_path(CLOUDRUN_FOLDER, uuid), *strays))
+        return (_deployment_path(project_uuid, code_book, service),
+                (_uuid_shard(CLOUDRUN_FOLDER, uuid), _flat_path(CLOUDRUN_FOLDER, uuid), *strays))
+
+    def plan_cloudrun_filing(self, service_yobj: dict) -> dict:
+        """What `file_cloudrun_service` WOULD do, written nowhere: `{path, retires, occupied_by}`. `retires` are the
+        other leaves of this record that would go in the same commit; `occupied_by` is the uuid of a DIFFERENT record
+        already at `path` (filing would overwrite it), else None."""
+        self._ensure_current()
+        path, supersedes = self._cloudrun_placement(service_yobj)
+        occupied = None
+        if self._tree.has_path(path):
+            other = json.loads(self._tree.retrieve(path, key=self.key)).get("uuid")
+            occupied = other if other != service_yobj["uuid"] else None
+        return {"path": path, "retires": sorted(p for p in supersedes if p != path and self._tree.has_path(p)),
+                "occupied_by": occupied}
 
     def _deployment_leaves_for(self, uuid: str) -> tuple:
         """Every deployment-placed leaf PATH whose record carries `uuid`. The placement path holds the
@@ -1215,6 +1257,27 @@ class PrincipalBook(Databook):
         from .service_health import SERVICE_HEALTH_FOLDER
         return self._list_sharded_records(SERVICE_HEALTH_FOLDER)
 
+    # ---- service install (auto-update S3: what build each service runs, as the running service confirmed it) --
+
+    def ensure_service_install_type(self, *, signer: Any, committed_at: str, anchor: bool = True) -> Optional[str]:
+        """Register-or-upgrade the book-local `service_install` yType (see `_ensure_record_type`)."""
+        from .service_install import SERVICE_INSTALL_LOCAL_TYPE
+        return self._ensure_record_type(SERVICE_INSTALL_LOCAL_TYPE, signer=signer, committed_at=committed_at,
+                                        anchor=anchor)
+
+    def file_service_install(self, yobj: dict, *, signer: Any, committed_at: str, anchor: bool = True) -> tuple:
+        """Record a `service_install` (from `service_install.build_service_install`) at
+        `service_install/<aa>/<bb>/<uuid>.yobj` (uuid on deployment + service: a re-install supersedes). Returns
+        (kuri, path)."""
+        from .service_install import SERVICE_INSTALL_FOLDER, SERVICE_INSTALL_YTYPE
+        return self._file_sharded_record(yobj, SERVICE_INSTALL_FOLDER, SERVICE_INSTALL_YTYPE,
+                                         signer=signer, committed_at=committed_at, anchor=anchor)
+
+    def list_service_install(self) -> list:
+        """Every `service_install` in the book, one per (deployment, service)."""
+        from .service_install import SERVICE_INSTALL_FOLDER
+        return self._list_sharded_records(SERVICE_INSTALL_FOLDER)
+
     # ---- project registry + book ownership (every book has a project) --
 
     def define_project_type(self, *, signer: Any, committed_at: str) -> str:
@@ -1222,6 +1285,15 @@ class PrincipalBook(Databook):
         `application`)."""
         from .app_registry import PROJECT_LOCAL_TYPE
         return self._define_record_type(PROJECT_LOCAL_TYPE, signer=signer, committed_at=committed_at)
+
+    def ensure_project_type(self, *, signer: Any, committed_at: str) -> Optional[str]:
+        """Register-or-UPGRADE the book-local `project` yType — the `ensure_book_registration_type` twin.
+        A ledger provisioned before 1.1.0 holds the 1.0.0 doc and rejects a `namespace_channel` (strict
+        validation against the book's own copy) until this upgrades it in place. Call it before re-filing an
+        EXISTING project with a new field (N2's re-parenting). Returns the type leaf kuri when it wrote one,
+        else None. See `_ensure_record_type`."""
+        from .app_registry import PROJECT_LOCAL_TYPE
+        return self._ensure_record_type(PROJECT_LOCAL_TYPE, signer=signer, committed_at=committed_at)
 
     def file_project(self, project_yobj: dict, *, signer: Any, committed_at: str, anchor: bool = True) -> tuple:
         """Register a project (from `app_registry.build_project`) at `projects/<aa>/<bb>/<uuid>.yobj` (uuid on
@@ -1284,15 +1356,21 @@ class PrincipalBook(Databook):
         list from a single folder (`list_book_registrations(project_uuid=…)`), an O(project) read instead of
         an O(all-books) scan. Both keys must be present (a registration names both its book and its owning
         project); fail loud otherwise rather than misfile. Returns (kuri, path)."""
-        from .app_registry import BOOK_REGISTRATION_FOLDER, BOOK_REGISTRATION_YTYPE
+        from .app_registry import BOOK_REGISTRATION_FOLDER, BOOK_REGISTRATION_YTYPE, namespace_books_group
         project_uuid = reg_yobj.get("project_uuid")
         book_uuid = reg_yobj.get("book_uuid")
-        if not project_uuid or not book_uuid:
+        # A book IN a namespace with NO project (D7, NS2b) is grouped under its namespace instead
+        # (`namespace_books_group`): one folder per namespace's projectless books, as one per project.
+        group = project_uuid
+        if not group and reg_yobj.get("namespace_channel") is not None and not reg_yobj.get("project_id"):
+            group = namespace_books_group(reg_yobj["namespace_channel"])
+        if not group or not book_uuid:
             raise ValueError(
-                "a book_registration must name both project_uuid and book_uuid to be grouped "
-                f"(got project_uuid={project_uuid!r}, book_uuid={book_uuid!r})")
+                "a book_registration must name its book_uuid and either its project_uuid or (with no project) "
+                f"its namespace_channel to be grouped (got project_uuid={project_uuid!r}, "
+                f"namespace_channel={reg_yobj.get('namespace_channel')!r}, book_uuid={book_uuid!r})")
         path = _TAXONOMY.grouped_path(BOOK_REGISTRATION_FOLDER,
-                                      group_key=project_uuid, leaf_key=book_uuid)
+                                      group_key=group, leaf_key=book_uuid)
         return self._file_record(reg_yobj, path, BOOK_REGISTRATION_YTYPE,
                                  signer=signer, committed_at=committed_at, anchor=anchor)
 
@@ -1352,21 +1430,143 @@ class PrincipalBook(Databook):
         return self._split_leaves_by_layout(BOOK_REGISTRATION_FOLDER)
 
     @staticmethod
-    def _dedup_book_registrations(grouped: list, flat: list) -> list:
+    def _dedup_book_registrations(grouped: list, flat: list) -> list:  # noqa: C901
         """Union `grouped` + `flat`, deduped by `book_uuid` (a reg's identity — one owning project per
         book), the GROUPED copy winning. Grouped records go in first; a flat record is added only for a
         book_uuid the grouped side doesn't already cover. A record missing a book_uuid (malformed) is
         kept, keyed by its own object identity so it never silently collapses another."""
         by_book: dict = {}
         order: list = []
-        for rec in (*grouped, *flat):
+        grouped_keys: set = set()
+        for i, rec in enumerate((*grouped, *flat)):
             bk = rec.get("book_uuid")
             key = bk if bk else (id(rec),)   # malformed (no book_uuid) → unique, never deduped away
             if key in by_book:
-                continue                     # grouped listed first, so it wins the book_uuid
+                # TWO GROUPED copies of one book: a channel taken from the POOL is re-filed ACTIVE under its new
+                # project and its old copy RETIRED under the old one (plan §7). The ACTIVE copy wins — then
+                # pooled, then retired — whatever order the tree walk met them in. A flat copy never displaces
+                # a grouped one (grouped listed first, so it still wins the book_uuid).
+                if i < len(grouped) and key in grouped_keys and \
+                        _BOOK_STATUS_RANK.get(rec.get("status"), 9) < \
+                        _BOOK_STATUS_RANK.get(by_book[key].get("status"), 9):
+                    by_book[key] = rec
+                continue
             by_book[key] = rec
             order.append(key)
+            if i < len(grouped):
+                grouped_keys.add(key)
         return [by_book[k] for k in order]
+
+    # ---- namespace registrations (docs/namespaces-and-channel-pool-plan.md §12) ----------------------
+
+    def define_namespace_registration_type(self, *, signer: Any, committed_at: str) -> str:
+        """Define the book-local `namespace_registration` yType (supersede in place, version-blind). Prefer
+        `ensure_namespace_registration_type` on a write path."""
+        from .app_registry import NAMESPACE_REGISTRATION_LOCAL_TYPE
+        return self._define_record_type(NAMESPACE_REGISTRATION_LOCAL_TYPE, signer=signer,
+                                        committed_at=committed_at)
+
+    def ensure_namespace_registration_type(self, *, signer: Any, committed_at: str) -> Optional[str]:
+        """Register-or-UPGRADE the book-local `namespace_registration` yType — the call every namespace
+        registration write makes first. Returns the type leaf kuri when it wrote one, else None. See
+        `_ensure_record_type`."""
+        from .app_registry import NAMESPACE_REGISTRATION_LOCAL_TYPE
+        return self._ensure_record_type(NAMESPACE_REGISTRATION_LOCAL_TYPE, signer=signer,
+                                        committed_at=committed_at)
+
+    def file_namespace_registration(self, reg_yobj: dict, *, signer: Any, committed_at: str,
+                                    anchor: bool = True) -> tuple:
+        """Record a namespace (from `app_registry.build_namespace_registration`) at
+        `namespaces/<aa>/<bb>/<uuid>.yobj` — the uuid-sharded record placement (`_file_sharded_record`,
+        the taxonomy's `shard_path` with the id strategy), keyed by the registration uuid, which is
+        deterministic on the channel, so re-filing a channel supersedes in place. `namespaces/` was born
+        sharded (no flat era), so it is not in `SHARDED_RECORD_FOLDERS`. Returns (kuri, path)."""
+        from .app_registry import NAMESPACE_REGISTRATION_FOLDER, NAMESPACE_REGISTRATION_YTYPE
+        self._check_namespace_tree(reg_yobj)
+        return self._file_sharded_record(reg_yobj, NAMESPACE_REGISTRATION_FOLDER,
+                                         NAMESPACE_REGISTRATION_YTYPE,
+                                         signer=signer, committed_at=committed_at, anchor=anchor)
+
+    def _check_namespace_tree(self, reg: dict) -> None:
+        """The TREE-CONSISTENCY gate `file_namespace_registration` runs before it writes: the ledger alone
+        must be able to rebuild the namespace tree (plan §12), so it never accepts a record that contradicts
+        the registrations already filed. Raises ValueError naming the contradiction.
+
+        Always: the record is well formed (a positive int `channel_id`, the uuid derived from it, a valid
+        path). For an ACTIVE record, against the other ACTIVE registrations:
+          * no parent → the path has exactly ONE segment (it sits directly under the root);
+          * a parent → that parent has an ACTIVE registration, and the path is the parent's path plus one
+            segment;
+          * no other channel holds the same path (one channel per record, by the uuid, so a channel can
+            never be held twice);
+          * re-pathing a channel that still has active children is refused (their paths would stop
+            agreeing with it).
+        Re-filing the SAME channel is a supersede in place and stays allowed; a RETIRED record is checked
+        for form, and refused only while ACTIVE child namespaces still name it as their parent (retiring a
+        namespace is never blocked by its OWN parent having gone first)."""
+        from .app_registry import namespace_registration_uuid, validate_namespace_path
+        channel = reg.get("channel_id")
+        if isinstance(channel, bool) or not isinstance(channel, int) or channel <= 0:
+            raise ValueError(f"a namespace_registration needs a positive integer channel_id (got {channel!r}) "
+                             f"— build it with build_namespace_registration")
+        if reg.get("uuid") != namespace_registration_uuid(channel):
+            raise ValueError(f"a namespace_registration's uuid must be derived from its channel "
+                             f"(ch{channel}) — build it with build_namespace_registration")
+        path = validate_namespace_path(reg.get("path"))
+        if reg.get("status", "active") != "active":
+            # Retiring is checked for form, and for one thing more: a namespace that still has ACTIVE child
+            # namespaces cannot be retired — they would be stranded under a parent the tree no longer has
+            # (the runtime-108 pallet likewise refuses to unmark a namespace with children). Retire or move
+            # the children first. A MISSING parent never blocks retiring.
+            kids = [r for r in self.list_namespace_registrations(parent_channel=channel)
+                    if r.get("channel_id") != channel]
+            if kids:
+                raise ValueError(f"ch{channel} ({path!r}) still has {len(kids)} active child namespace(s) "
+                                 f"({', '.join(k.get('path') or '?' for k in kids)}) — retire or move them first")
+            return
+        active = [r for r in self.list_namespace_registrations() if r.get("channel_id") != channel]
+        segments = path[1:].split("/")
+        parent = reg.get("parent_channel")
+        if parent is None:
+            if len(segments) != 1:
+                raise ValueError(f"namespace {path!r} (ch{channel}) names no parent_channel, so it sits directly "
+                                 f"under the root and its path must have exactly one segment")
+        else:
+            holder = next((r for r in active if r.get("channel_id") == parent), None)
+            if holder is None:
+                raise ValueError(f"namespace {path!r} (ch{channel}) names parent_channel {parent}, which has no "
+                                 f"ACTIVE namespace registration in this ledger — register the parent first")
+            if path != f"{holder.get('path')}/{segments[-1]}":
+                raise ValueError(f"namespace {path!r} (ch{channel}) is under ch{parent} ({holder.get('path')!r}), "
+                                 f"so its path must be {holder.get('path')}/{segments[-1]}")
+        clash = next((r for r in active if r.get("path") == path), None)
+        if clash is not None:
+            raise ValueError(f"namespace path {path!r} is already held by an ACTIVE registration on "
+                             f"ch{clash.get('channel_id')} — two active namespaces cannot share a path")
+        mine = [r for r in self.list_namespace_registrations(include_retired=True)
+                if r.get("channel_id") == channel]
+        if mine and mine[0].get("path") != path and any(r.get("parent_channel") == channel for r in active):
+            raise ValueError(f"ch{channel} still has active child namespaces under {mine[0].get('path')!r}; "
+                             f"moving it to {path!r} would leave their paths disagreeing with it")
+
+    def list_namespace_registrations(self, parent_channel: Any = ALL_PARENTS, *,
+                                     include_retired: bool = False) -> list:
+        """The namespaces this custodian has registered, sorted by path.
+
+        `parent_channel` left at its default (`ALL_PARENTS`) → every namespace; `None` → the top level
+        (directly under the root, i.e. no `parent_channel`); an int → that namespace's direct children.
+        Retired registrations are left out unless `include_retired`."""
+        from .app_registry import NAMESPACE_REGISTRATION_FOLDER
+
+        def keep(r: dict) -> bool:
+            if not include_retired and r.get("status", "active") != "active":
+                return False
+            if parent_channel is ALL_PARENTS:
+                return True
+            return r.get("parent_channel") == parent_channel
+
+        rows = self._list_sharded_records(NAMESPACE_REGISTRATION_FOLDER, where=keep)
+        return sorted(rows, key=lambda r: (str(r.get("path", "")), r.get("channel_id") or 0))
 
     # ---- domain mappings (the host→resource records) --------
 
@@ -1719,6 +1919,14 @@ class PrincipalBook(Databook):
         from .email_route import EMAIL_ROUTE_LOCAL_TYPE
         return self._define_record_type(EMAIL_ROUTE_LOCAL_TYPE, signer=signer, committed_at=committed_at)
 
+    def ensure_email_route_type(self, *, signer: Any, committed_at: str, anchor: bool = True) -> Optional[str]:
+        """Register-or-UPGRADE the book-local `email_route` yType (D2 bumped it to 1.1.0 for namespace routes),
+        so a route carrying `target_kind`/`namespace` files on a book provisioned at 1.0.0. Mirrors
+        `ensure_domain_mapping_type`; a book already current (or ahead) is untouched."""
+        from .email_route import EMAIL_ROUTE_LOCAL_TYPE
+        return self._ensure_record_type(EMAIL_ROUTE_LOCAL_TYPE, signer=signer, committed_at=committed_at,
+                                        anchor=anchor)
+
     def file_email_route(self, route_yobj: dict, *, signer: Any, committed_at: str,
                          held_domains: Any = None) -> tuple:
         """Record an `email_route` yObj (from `physical.email_route.build_email_route`) in the book's
@@ -1726,11 +1934,14 @@ class PrincipalBook(Databook):
         (`email_route.check_route_change`) is re-checked HERE at file time (defense in depth, the x:enum
         discipline — never trusted from the build): it reads the EXISTING record for the same address (the
         deterministic uuid path) and RAISES `EmailRouteError` if re-mapping a LIVE (active) address to a
-        DIFFERENT principal (mail redirection is a visible two-step: retire, then re-issue). `held_domains`
+        DIFFERENT target — another principal, another namespace, or a person↔namespace switch (D2) — (mail
+        redirection is a visible two-step: retire, then re-issue). `held_domains`
         (the custodian's held apexes) scopes the write to a root the custodian actually holds; when omitted
         it DEFAULTS to `self.held_domains()` (the first-class registry) BEFORE the gate runs.
 
-        Strict-validated via the book-local resolver (`define_email_route_type` must have run). Filed at
+        The wall runs FIRST, before anything is staged: only a change it allows then registers-or-upgrades the
+        book-local type (`ensure_email_route_type`, staged into this write's one anchor — so a 1.0.0 book takes a
+        namespace route) and is strict-validated via the book-local resolver. Filed at
         `email_routes/<uuid>.yobj` — the uuid is deterministic on the normalized address, so a re-file of the
         same address SUPERSEDES (append-only history in the version trail). Returns `(kuri, path)`. Lives
         alongside — not inside — the 7 infra folders; the census/reconcile ignore it. Mirrors
@@ -1746,8 +1957,6 @@ class PrincipalBook(Databook):
                                   check_route_change)
 
         self._ensure_current()
-        validate_yobj(route_yobj, strict=True, require_schema=True,
-                      load=book_local_resolver(self._tree, key=self.key))
         # The gate's record + the path the write lands on, from ONE helper — the sharded leaf,
         # falling back to a surviving pre-shard flat leaf so the gate is never blind (the twin is
         # retired by the write below, so the record moves onto the new layout).
@@ -1760,6 +1969,11 @@ class PrincipalBook(Databook):
         # rejected re-map never touches the tree (a live address is re-mapped only after being retired).
         check_route_change(existing, route_yobj,
                            held_domains=set(held_domains) if held_domains is not None else None)
+        # Only now (the wall allowed it) register-or-upgrade the type — staged, it rides this write's one anchor;
+        # a 1.0.0 book would otherwise reject a namespace route's new fields under strict validation.
+        self.ensure_email_route_type(signer=signer, committed_at=committed_at, anchor=False)
+        validate_yobj(route_yobj, strict=True, require_schema=True,
+                      load=book_local_resolver(self._tree, key=self.key))
         change = "modified" if existing is not None else "added"
         kuri = self._tree.file(path, _canon(route_yobj), key=self.key, signer=signer,
                                ytype=route_yobj.get("ytype", EMAIL_ROUTE_YTYPE))
@@ -2209,7 +2423,10 @@ class PrincipalBook(Databook):
         from .requests import REQUEST_LOCAL_TYPE
         return self._ensure_record_type(REQUEST_LOCAL_TYPE, signer=signer, committed_at=committed_at)
 
-    def file_request(self, request_yobj: dict, *, signer: Any, committed_at: str) -> tuple[str, str]:
+    @attributed
+    def file_request(self, request_yobj: dict, *, signer: Any, committed_at: str,
+                     base_root: Optional[str] = None,
+                     rebase: Optional[Callable[[], dict]] = None) -> tuple[str, str]:
         """Record a `request` yObj (from `physical.requests.build_request`) in the book's `requests/` area,
         then anchor. Validates against the book-local resolver (so `define_request_type` must have run first).
         **Date-sharded** at `requests/<YYYY-MM>/<DD>/<uuid>.yobj` (keyed on the request's stable `created_at`,
@@ -2258,8 +2475,19 @@ class PrincipalBook(Databook):
         if fresh_pr:
             self.refresh()
         last_exc: Optional[BaseException] = None
+        # A STATUS ADVANCE (`_advance_request`) passes `base_root` — the anchored root it READ the leaf at — so its
+        # first attempt is pinned to what it decided from, not to whatever the chain holds by now; and `rebase`,
+        # which on a stale base re-reads the leaf from the refreshed tree and rebuilds the advance from IT (or raises
+        # `RequestChangedConcurrently` when another writer changed the leaf's status meanwhile). Without these a
+        # retry re-filed the yObj built from the STALE leaf onto the new root, overwriting a custodian's decision
+        # that landed in the window instead of refusing.
         for _attempt in range(6):
-            base = (read_root(self.channel_id) or "") if read_root else None   # the CAS base we PIN to
+            if _attempt == 0 and base_root is not None:
+                base = base_root
+            else:
+                base = (read_root(self.channel_id) or "") if read_root else None   # the CAS base we PIN to
+            if _attempt > 0 and rebase is not None:
+                request_yobj = restamp(rebase(), signer)  # from the refreshed leaf, or RequestChangedConcurrently
             yobj, path = derive_request_path(self._tree, request_yobj)
             validate_yobj(yobj, strict=True, require_schema=True,
                           load=book_local_resolver(self._tree, key=self.key))
@@ -2388,7 +2616,8 @@ class PrincipalBook(Databook):
     def update_request_status(self, request_uuid: str, new_status: str, *, created_at: str, signer: Any,
                               committed_at: str, result: Any = None,
                               routed_to: Optional[str] = None,
-                              routed_at: Optional[str] = None) -> tuple[str, str]:
+                              routed_at: Optional[str] = None,
+                              expect_status: Optional[str] = None) -> tuple[str, str]:
         """Advance a request's `status` (pending → in_progress → done / rejected) by re-filing it — the same
         (created_at, uuid), a new immutable version at the SAME date-sharded leaf (the version trail is the
         fulfillment audit log; the leaf never moves because the shard key is the immutable `created_at`, not the
@@ -2400,7 +2629,12 @@ class PrincipalBook(Databook):
 
         `routed_to`/`routed_at` annotate a RELAY advance (status → `routed`): the authority records which
         role-holding operator it relayed the request to. They are carried into the rebuilt leaf (and preserved
-        across every LATER advance) — the relay audit survives the status machine, like `response`."""
+        across every LATER advance) — the relay audit survives the status machine, like `response`.
+
+        `expect_status` is the status the CALLER decided on (from its own read of the request). When given, the
+        advance refuses with `RequestChangedConcurrently` — writing nothing — if the LIVE leaf holds a different
+        status: a decision that landed between the caller's read and this call stands, instead of being built over.
+        Omitted, the advance builds from the live leaf whatever its status (the legacy behaviour)."""
         from .requests import REQUEST_STATUSES
 
         if new_status not in REQUEST_STATUSES:
@@ -2408,16 +2642,76 @@ class PrincipalBook(Databook):
         if not created_at or len(created_at) < 10:
             raise ValueError("created_at (the request's creation date) is required to address its shard")
         self._ensure_current()
+        base_root = self._live_base()
         path = self._request_leaf_path(request_uuid, created_at)
         if not self._tree.has_path(path):
             raise KeyError(f"no request {request_uuid!r} at {path} (check created_at={created_at!r})")
         cur = json.loads(self._tree.retrieve(path, key=self.key))
+        self._check_expected_status(cur, expect_status, new_status)
         return self._advance_request(cur, new_status, result=result, signer=signer,
-                                     committed_at=committed_at, routed_to=routed_to, routed_at=routed_at)
+                                     committed_at=committed_at, routed_to=routed_to, routed_at=routed_at,
+                                     base_root=base_root)
+
+    @staticmethod
+    def _check_expected_status(cur: dict, expect_status: Optional[str], new_status: str) -> None:
+        """Refuse a status advance whose caller decided on a status the live leaf no longer holds."""
+        if expect_status is not None and cur.get("status") != expect_status:
+            raise RequestChangedConcurrently(
+                f"request {cur.get('uuid')!r} is {cur.get('status')!r}, not the {expect_status!r} this advance to "
+                f"{new_status!r} was decided from — not written; the other writer's decision stands")
+
+    def file_answer(self, request: dict, answer: Callable[[dict], dict], *, signer: Any, committed_at: str,
+                    expect_status: Optional[str] = None) -> tuple[str, str]:
+        """File the AUTHORITY'S ANSWER to a request (`physical.requests.respond_to_request`, passed as the
+        `answer(base_yobj) -> answered_yobj` builder) with the same protection a status advance has: the answer is
+        built from the leaf as it is at the LIVE anchored root, its first attempt is pinned to that root, a stale-base
+        retry rebuilds from the refreshed leaf, and a leaf whose status CHANGED meanwhile is never overwritten —
+        `RequestChangedConcurrently`, nothing written. Filing the answer straight with `file_request` built it from
+        the caller's copy of the request, so a decision that landed after the caller read it was replaced by it.
+
+        `expect_status` is the status the caller decided from (usually `request["status"]`); the live leaf must
+        still hold it. A leaf not in this book yet is filed as given (nothing to protect). Returns `(kuri, path)`."""
+        from .requests import derive_request_path
+
+        self._ensure_current()
+        base_root = self._live_base()
+
+        def live() -> Optional[dict]:
+            _, path = derive_request_path(self._tree, request)
+            return json.loads(self._tree.retrieve(path, key=self.key)) if self._tree.has_path(path) else None
+
+        cur = live()
+        answered = answer(cur if cur is not None else request)
+        if cur is not None:
+            self._check_expected_status(cur, expect_status, answered.get("status"))
+
+        def rebase() -> dict:
+            now = live()
+            if cur is None and now is not None:         # filed by another writer meanwhile: gate on it too
+                self._check_expected_status(now, expect_status, answered.get("status"))
+            if cur is not None and (now is None or now.get("status") != cur.get("status")):
+                raise RequestChangedConcurrently(
+                    f"request {cur.get('uuid')!r} went from {cur.get('status')!r} to "
+                    f"{(now or {}).get('status')!r} while its answer ({answered.get('status')!r}) was anchoring — "
+                    f"not written; the other writer's decision stands")
+            return answer(now if now is not None else request)
+
+        return self.file_request(answered, signer=signer, committed_at=committed_at, base_root=base_root,
+                                 rebase=rebase)
+
+    def _live_base(self) -> Optional[str]:
+        """Bring the tree to the LIVE anchored root and return it, so a status advance reads the leaf it decides
+        from at exactly the root its anchor will be pinned to. None (no pinning: the legacy live-root read) when the
+        book holds filed-but-unanchored work (a refresh would drop it) or the chain exposes no root."""
+        if self._pending or getattr(self.archiver.mnembook, "channel_custodian_metadata", None) is None:
+            return None
+        self.refresh()
+        root = self.archiver.mnembook.channel_custodian_metadata(self.channel_id) or ""
+        return root if root == (self._tree.root_kuri or "") else None
 
     def _advance_request(self, cur: dict, new_status: str, *, result: Any, signer: Any,
                          committed_at: str, routed_to: Optional[str] = None,
-                         routed_at: Optional[str] = None) -> tuple[str, str]:
+                         routed_at: Optional[str] = None, base_root: Optional[str] = None) -> tuple[str, str]:
         """The shared status-advance core: rebuild the request at the NEW status (params preserved,
         auto-derived label/description regenerated, result merged) and re-file it — `file_request`
         routes it back to its own leaf (the date shard, or a PR's numbered queue slot via
@@ -2431,35 +2725,52 @@ class PrincipalBook(Databook):
         override on a relay advance), and (b) re-apply the answer fields (`response`/`responded_at`,
         which build_request does not take) onto the rebuilt leaf. So an advance preserves the whole
         record, mutating only `status` (+ any merged `result` / new relay annotation)."""
-        from .requests import build_request
+        from .requests import build_request, derive_request_path
 
-        # Regenerate an AUTO-derived label/description for the NEW status (else the version trail would still
-        # read "(pending)" after advancing); preserve any operator-CUSTOM text. `build_request`'s auto defaults
-        # embed the status, so a value match means it was auto-derived → pass None to let it re-derive.
-        old_label_auto = f"{cur['kind']} ({cur.get('status')})"
-        old_desc_auto = (f"{cur['kind']} request by {cur['requester']} targeting {cur['target']} "
-                         f"[{cur.get('status')}]")
-        label = None if cur.get("label") == old_label_auto else cur.get("label")
-        description = None if cur.get("description") == old_desc_auto else cur.get("description")
-        updated = build_request(
-            cur["kind"], cur["target"], cur["requester"],
-            created_at=cur["created_at"], amount=cur.get("amount"),
-            params=cur.get("params"),   # preserve orchestration params across a status advance (else a
-            status=new_status,          # publish_application loses {subdomain,service_kind,…} at in_progress)
-            in_reply_to=cur.get("in_reply_to"),         # preserve the thread link across advances
-            routed_to=routed_to or cur.get("routed_to"),   # carry the relay audit forward; a new relay
-            routed_at=routed_at or cur.get("routed_at"),   # advance may set/override it
-            name=cur.get("name"), label=label, description=description,
-            uuid=cur["uuid"])
-        # Re-apply the answer fields build_request does not take (else an advance past `answered`/`closed`
-        # would wipe a recorded answer) — the load-bearing preservation the correspondence/relay lanes need.
-        for f in ("response", "responded_at"):
-            if cur.get(f) is not None:
-                updated[f] = cur[f]
-        merged_result = {**(cur.get("result") or {}), **(result or {})}
-        if merged_result:
-            updated["result"] = merged_result           # the requester's window: endpoints, ids — never secrets
-        return self.file_request(updated, signer=signer, committed_at=committed_at)
+        def build(cur: dict) -> dict:
+            # Regenerate an AUTO-derived label/description for the NEW status (else the version trail would still
+            # read "(pending)" after advancing); preserve any operator-CUSTOM text. `build_request`'s auto defaults
+            # embed the status, so a value match means it was auto-derived → pass None to let it re-derive.
+            old_label_auto = f"{cur['kind']} ({cur.get('status')})"
+            old_desc_auto = (f"{cur['kind']} request by {cur['requester']} targeting {cur['target']} "
+                             f"[{cur.get('status')}]")
+            label = None if cur.get("label") == old_label_auto else cur.get("label")
+            description = None if cur.get("description") == old_desc_auto else cur.get("description")
+            updated = build_request(
+                cur["kind"], cur["target"], cur["requester"],
+                created_at=cur["created_at"], amount=cur.get("amount"),
+                params=cur.get("params"),   # preserve orchestration params across a status advance (else a
+                status=new_status,          # publish_application loses {subdomain,service_kind,…} at in_progress)
+                in_reply_to=cur.get("in_reply_to"),         # preserve the thread link across advances
+                routed_to=routed_to or cur.get("routed_to"),   # carry the relay audit forward; a new relay
+                routed_at=routed_at or cur.get("routed_at"),   # advance may set/override it
+                name=cur.get("name"), label=label, description=description,
+                uuid=cur["uuid"])
+            # Re-apply the answer fields build_request does not take (else an advance past `answered`/`closed`
+            # would wipe a recorded answer) — the load-bearing preservation the correspondence/relay lanes need.
+            for f in ("response", "responded_at"):
+                if cur.get(f) is not None:
+                    updated[f] = cur[f]
+            merged_result = {**(cur.get("result") or {}), **(result or {})}
+            if merged_result:
+                updated["result"] = merged_result           # the requester's window: endpoints, ids — never secrets
+            return updated
+
+        def rebase() -> dict:
+            # THE CAS RETRY (file_request refreshed to the live root after a stale-base halt): rebuild from the leaf AS
+            # IT IS NOW. If another writer changed its status in the window — a custodian's decision — refuse: their
+            # version stands, nothing of this advance is written.
+            _, path = derive_request_path(self._tree, cur)
+            now = json.loads(self._tree.retrieve(path, key=self.key)) if self._tree.has_path(path) else None
+            if now is None or now.get("status") != cur.get("status"):
+                raise RequestChangedConcurrently(
+                    f"request {cur.get('uuid')!r} went from {cur.get('status')!r} to "
+                    f"{(now or {}).get('status')!r} while this advance to {new_status!r} was anchoring — not "
+                    f"written; the other writer's decision stands")
+            return build(now)
+
+        return self.file_request(build(cur), signer=signer, committed_at=committed_at, base_root=base_root,
+                                 rebase=rebase)
 
     # ---- the per-book pull-request queue -------------------
 
@@ -2484,21 +2795,26 @@ class PrincipalBook(Databook):
 
     def update_pull_request_status(self, target_book: str, number: int, new_status: str, *,
                                    signer: Any, committed_at: str,
-                                   result: Any = None) -> tuple[str, str]:
+                                   result: Any = None,
+                                   expect_status: Optional[str] = None) -> tuple[str, str]:
         """Advance a PR's status by re-filing its numbered leaf (`pending → in_progress →
         done/rejected`; `done` = merged, with the merge outcome in `result`). Same advance core as
-        `update_request_status`; the leaf never moves — the review trail lives at one path."""
+        `update_request_status`; the leaf never moves — the review trail lives at one path. Like it, the advance reads
+        the leaf at the LIVE anchored root and pins its first attempt there (`base_root`), and `expect_status` makes it
+        refuse with `RequestChangedConcurrently` when the live leaf is not at the status the caller decided from."""
         from .requests import REQUEST_STATUSES, pr_shard_path
 
         if new_status not in REQUEST_STATUSES:
             raise ValueError(f"new_status={new_status!r} not in {REQUEST_STATUSES}")
         self._ensure_current()
+        base_root = self._live_base()
         path = pr_shard_path(target_book, number)
         if not self._tree.has_path(path):
             raise KeyError(f"no pull request #{number} for book {target_book!r} at {path}")
         cur = json.loads(self._tree.retrieve(path, key=self.key))
+        self._check_expected_status(cur, expect_status, new_status)
         return self._advance_request(cur, new_status, result=result, signer=signer,
-                                     committed_at=committed_at)
+                                     committed_at=committed_at, base_root=base_root)
 
     def read_pull_request(self, target_book: str, number: int) -> dict:
         """ONE PR by number — the merger's read before reviewing or merging. Raises `KeyError` rather
@@ -2770,6 +3086,14 @@ class PrincipalBook(Databook):
             prior = _kept_console_user_id(json.loads(self._tree.retrieve(active_path, key=self.key)))
             if prior is not None:
                 seat_yobj = {**seat_yobj, "console_user_id": prior}
+        # `binds_to` / `machine_of` (1.3.0) are KEPT the same way: a re-seat that does not restate the binding
+        # (a plain re-run) must not erase the one fact that stops a retry making a second person.
+        if "binds_to" not in seat_yobj and self._tree.has_path(active_path):
+            prior_rec = json.loads(self._tree.retrieve(active_path, key=self.key))
+            if isinstance(prior_rec.get("binds_to"), str):
+                seat_yobj = {**seat_yobj, "binds_to": prior_rec["binds_to"],
+                             **({"machine_of": prior_rec["machine_of"]}
+                                if isinstance(prior_rec.get("machine_of"), str) else {})}
         return self._file_record(seat_yobj, active_path,
                                  OPERATOR_SEAT_YTYPE, signer=signer, committed_at=committed_at)
 

@@ -57,8 +57,17 @@ exposes no `System.Account`, so it degrades to "balance —" while the address s
   on this machine (`arann status --json`, `arann up`, `arann down`); default: `arann` on `PATH`. Only this
   setting names the program: an archive's join response never does.
 - `ARANN_HOME` — arann's own deployments folder, passed through to that CLI when set.
+- `MNEM_MNEMBYTE_URL` — where "Try mnembyte" sends the person (`readingroom/mnembyte_offer.py`); default
+  `https://mnembyte.net`. Only scheme, host and path are kept: the room adds `/` (the waiting list) or `/signup`,
+  and never a query string, a tracking parameter or anything about the person. The "not now" is kept in
+  `<data dir>/mnembyte-offer.json`, never in a book.
+- `MNEM_AGENTS_DIR` — where agent environments live (`docs/agent-environments.md`); default `~/.mnem-agents`.
+- `MNEM_SCHEDULED_TASKS_DIR` — Claude's scheduled-tasks folder, read (never written) for an agent's schedule state;
+  default `~/.claude/scheduled-tasks`.
+- `MNEM_AGENT_ENV`, `MNEM_HOME_ROOM_URL` — set by an agent environment's `bin/env`: the folder this room serves as
+  an agent, and the person's own room its banner links back to. Unset in the person's room.
 
-`MNEM_CHAIN_ID`, `MNEM_ROOM_DATA_DIR`, `MNEM_ARANN` and `ARANN_HOME` are read in exactly one place —
+`MNEM_CHAIN_ID`, `MNEM_ROOM_DATA_DIR`, `MNEM_ARANN`, `ARANN_HOME`, `MNEM_MNEMBYTE_URL` and the agent variables above are read in exactly one place —
 `Config.from_env()` in `readingroom/wiring.py`, which both the server and the `mnem` CLI
 call — so the two surfaces cannot honour them differently. That is what the terminal's
 `whoami` got wrong once by reading a name of its own.

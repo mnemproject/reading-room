@@ -27,7 +27,7 @@ that same API.
 ## Rules
 
 - **Keys are the person's.** Never read, print or copy `~/.mnem-vault`, `join-keys.json`, a keyring, a
-  mnemonic or a grant. Minting an identity shows 12 words that the person must write down: send them to
+  mnemonic or a grant. Minting an identity shows 24 words (an identity minted before 2026-12-05 keeps its 12) that the person must write down: send them to
   the browser for `/join` and do not mint through the API on their behalf.
 - **One identity tree.** The operator vault holds every identity's keys and keyring; a room identity
   folder holds `seat.json` and working state only, and reads keys through `JoinService.keys()` /
@@ -66,4 +66,10 @@ person never does. Keep one draft of the whole conversation through `ops/convers
 exchange. On "save", show the path and where it goes, stage once (`converse.py stage`), show every batch, and
 push on their word (`converse.py push`). See the reading-room skill, "Keep the conversation". Before archiving
 anything, propose its folder path and get a yes.
+
+## Filing an issue
+
+To report a problem or ask for a feature, run `readingroom issue --kind bug|feature|question`, draft the title and body WITH the
+person, show the full text with anything private stripped (keys, recovery words, grants, private content), and let THEM open the
+link and submit it. Never create the issue yourself (`gh issue create`) unless they say so. See the skill, "Filing an issue".
 

@@ -1,0 +1,236 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "market_listing",
+  "label": "Market listing",
+  "description": "One media item offered in a market channel (mnembyte-hosting-design §11f, §11h). Named market_listing, not listing, so it never shadows the yettagam `listing` type the store catalog uses. Rules: (1) `item.uri` names a media_item by metarium:// URI (item.path is the same record in this book); (2) `license_ref` is the item's own license_ref: a buyer's grant is made under it; (3) `category.medium` is the channel's medium and `category.kind` one of the channel's kinds, and the item's yType must fit that kind (a video_item cannot be a track); (4) `destinations` are free feeds and/or stores the kind may go to (readingroom/market.py allowed_destinations: a podcast episode to the Podcasts feed, an audiobook to the Book store, VR and AR only to the Video and Digital image stores); at least one; a mismatch is refused; (5) a listing with any store needs a license under which a buyer may save the item and whose licensor is the seller (licenses.sale_check, through may()); (6) `state` is listed or unlisted; (7) no price field: a store's one price is the store's own. Filed at /market/listings/<channel-slug>/YYYY/MM/DD/<HHMM>-<slug>.yobj. Book-local first (governance §9b).",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "title",
+      "channel",
+      "item",
+      "license_ref",
+      "category",
+      "destinations",
+      "state"
+    ],
+    "properties": {
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "channel": {
+        "type": "object",
+        "required": [
+          "path",
+          "medium"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^/market/channels/[a-z0-9-]+\\.yobj$"
+          },
+          "medium": {
+            "type": "string",
+            "enum": [
+              "video",
+              "shorts",
+              "music",
+              "vr",
+              "ar",
+              "images",
+              "podcasts",
+              "books",
+              "photography"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "description": "The market_channel it is listed in, by path in this book, and that channel's medium."
+      },
+      "item": {
+        "type": "object",
+        "required": [
+          "uri",
+          "path",
+          "ytype"
+        ],
+        "properties": {
+          "uri": {
+            "type": "string",
+            "pattern": "^metarium://"
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^/.+\\.yobj$"
+          },
+          "ytype": {
+            "type": "string"
+          },
+          "content_hash": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "description": "The media_item, by metarium:// URI."
+      },
+      "license_ref": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The path or metarium:// URI of the item's license."
+      },
+      "category": {
+        "type": "object",
+        "required": [
+          "medium",
+          "kind"
+        ],
+        "properties": {
+          "medium": {
+            "type": "string",
+            "enum": [
+              "video",
+              "shorts",
+              "music",
+              "vr",
+              "ar",
+              "images",
+              "podcasts",
+              "books",
+              "photography"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "180-stereo-video",
+              "360-photo",
+              "360-video",
+              "3d-render",
+              "album",
+              "animation",
+              "ar-art",
+              "ar-filter",
+              "ar-object",
+              "ar-scene",
+              "asmr",
+              "audiobook",
+              "beat",
+              "clip",
+              "comic",
+              "comic-page",
+              "concert",
+              "digital-painting",
+              "dj-mix",
+              "documentary",
+              "ebook",
+              "generative-art",
+              "gif",
+              "illustration",
+              "lesson",
+              "loop",
+              "meditation",
+              "meme",
+              "movie",
+              "music-video",
+              "photo",
+              "pixel-art",
+              "podcast-episode",
+              "poster",
+              "radio-show",
+              "reel",
+              "ringtone",
+              "series-episode",
+              "short",
+              "short-film",
+              "sound-effect",
+              "spoken-word",
+              "stems",
+              "sticker",
+              "track",
+              "trailer",
+              "vlog",
+              "volumetric-capture",
+              "vr-experience",
+              "wallpaper"
+            ]
+          },
+          "genre": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 20,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+            }
+          }
+        }
+      },
+      "destinations": {
+        "type": "object",
+        "properties": {
+          "feeds": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "podcasts",
+                "videos",
+                "music",
+                "shorts",
+                "images",
+                "galleries"
+              ]
+            }
+          },
+          "stores": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "music",
+                "book",
+                "video",
+                "digital-image",
+                "photography"
+              ]
+            }
+          }
+        }
+      },
+      "state": {
+        "type": "string",
+        "enum": [
+          "listed",
+          "unlisted"
+        ]
+      },
+      "created_at": {
+        "type": "string"
+      },
+      "updated_at": {
+        "type": "string"
+      }
+    }
+  }
+}

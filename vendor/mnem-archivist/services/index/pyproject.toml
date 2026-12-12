@@ -16,7 +16,7 @@ dependencies = ["fastapi>=0.110", "uvicorn[standard]>=0.30"]  # uvicorn runs bui
 # reports "1 skipped" — everything bar one test never gets to execute. blake3 does not show up there and has
 # to be declared anyway: content.store imports it LAZILY inside _kuri (deliberately, to keep the dep off
 # non-hashing import paths), so its absence passes collection and then fails 28 tests at run time.
-test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.0", "cryptography>=42", "blake3>=0.4"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "httpx>=0.27", "jsonschema>=4.0", "cryptography>=42", "blake3>=0.4", "mnem-core==0.18.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
 # `live` — the index runtime connects to a REAL chain (index.runtime.main -> mnembook.connect) for the
 # read-ACL, so serving against a real node needs the chain client. `ops/setup.sh` installs it.
 live = ["substrate-interface>=1.7"]

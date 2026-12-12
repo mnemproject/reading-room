@@ -1,0 +1,44 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "market_dependents",
+  "label": "Market dependents",
+  "description": "The market's reverse index: the listings that depend on one record (a channel, a media item, a license, an item's file record), so a change to that record re-checks exactly those listings at push (readingroom/market.py check_batch). Rules: (1) filed at /market/deps/<2>/<2>/<h16>.yobj, h16 = the first 16 hex of sha256(target path), pages beyond the first at <h16>-<n>.yobj; (2) it names its `target` and never another; (3) it only GROWS: no write may drop a listing, and it is never deleted; (4) at most 1000 listings per page; `pages` on the head says how many. The market routes stage it with each listing. Book-local first (governance §9b).",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "target",
+      "listings"
+    ],
+    "properties": {
+      "target": {
+        "type": "string",
+        "pattern": "^/",
+        "description": "The record the listings depend on, by path."
+      },
+      "listings": {
+        "type": "array",
+        "maxItems": 1000,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "pattern": "^/market/listings/"
+        },
+        "description": "Listing paths, in the order they were staged."
+      },
+      "pages": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "On the head: how many pages (the head is page 1)."
+      }
+    }
+  }
+}

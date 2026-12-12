@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}{{ archive }} · Room{% endblock %}
+{% block content %}
+<h1>Room</h1>
+<!-- THE PRINCIPAL BOOK AS LISTS (lists plan, L2). Stored lists are folders holding a list.yobj marker; derived
+     lists hold no records and are computed from what home already reads (holdings, the mailbox). Every list
+     opens: a stored list at its folder in browse, a derived list on the page that already shows its data. -->
+<p class="sub mono">{{ archive }} · your principal book, as lists ·
+  <a href="/?archive={{ archive | urlencode }}">← home</a> · <a id="room-review" href="#" hidden>staged, not pushed: review →</a></p>
+<p class="note mono" id="room-note" role="status"></p>
+<h2>Your lists</h2>
+<div id="room-stored" class="room-grid"></div>
+<h2>Start a timeline</h2>
+<p class="note">A timeline is a dated list of ONE yType, at <span class="mono">/timeline/</span> (or <span class="mono">/timelines/&lt;name&gt;/</span>).
+  Starting one stages its marker only: nothing is pushed until you push it from the review sheet.</p>
+<form id="tl-start" class="mono" autocomplete="off">
+  <label>yType <input name="item_ytype" placeholder="/ytypes/conversation/" required size="28"></label>
+  <label>label <input name="label" maxlength="80" size="20"></label>
+  <label>name <input name="name" placeholder="(blank: /timeline/)" size="16"></label>
+  <button type="submit" class="secondary">Stage the timeline</button>
+  <span id="tl-start-note" role="status"></span>
+</form>
+<h2>Derived</h2>
+<p class="note">Computed from your holdings and your mailbox. They hold no records.</p>
+<div id="room-derived" class="room-grid"></div>
+<style>
+  .room-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; margin: 8px 0 20px; }
+  .room-card { padding: 12px; border: 1px solid var(--line-strong); background: var(--bg-surface); min-width: 0; }
+  .room-card h3 { margin: 0 0 4px; font-size: 15px; overflow-wrap: anywhere; }
+  .room-card h3 a { text-decoration: none; }
+  .room-card .meta { font-size: 12px; color: var(--ink-muted); margin-bottom: 6px; }
+  .room-card ul { list-style: none; margin: 6px 0 0; padding: 0; font-size: 13px; }
+  .room-card li { padding: 2px 0; overflow-wrap: anywhere; }
+  .room-card .empty { font-size: 12px; color: var(--ink-faint); }
+  .room-card .err { font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.ROOM = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('room.js') }}"></script>
+{% endblock %}

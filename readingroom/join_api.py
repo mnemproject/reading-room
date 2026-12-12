@@ -83,19 +83,21 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
             return _err(e)
 
     @app.post("/api/join/{dep}/mint")
-    def mint(dep: str, name: str = Form(...), full_name: str = Form(""), email: str = Form(""),
-             new: str = Form(""), expect: str = Form("")):
-        """`new=1` + `expect=<identities you saw>` mints a FURTHER identity and makes it active."""
+    def mint(dep: str, name: str = Form(...), new: str = Form(""), expect: str = Form("")):
+        """The join's ONE field (actants design §6, Q11): `name` is this machine's nickname, which becomes the vault
+        label and the packet's `profile.device`. No full name and no email are sent at the join (the custodian entered
+        the person's details when creating them); a form that still sends them has them ignored.
+        `new=1` + `expect=<identities you saw>` mints a FURTHER identity and makes it active."""
         try:
             want = new.strip().lower() in ("1", "true", "yes")
             try:
                 seen = int(expect) if expect.strip() else None
             except ValueError:
                 raise JoinError("expect is the number of identities you saw") from None
-            out = svc.mint(dep, name, full_name, email, new=want, expect=seen)
+            out = svc.mint(dep, name, new=want, expect=seen)
         except JoinError as e:
             return _err(e)
-        # the answer carries the 12 words: never cached
+        # the answer carries the recovery words: never cached
         return JSONResponse(out, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
     @app.get("/api/join/{dep}/portable")
@@ -164,7 +166,7 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
 
     @app.post("/api/join/{dep}/confirm-words")
     async def confirm_words(dep: str, request: Request, identity: str = Query("")):
-        """The backup is the 12 words on paper: `w<N>=<word>` for the positions the mint asked about. Nothing
+        """The backup is the recovery words (12 or 24) on paper: `w<N>=<word>` for the positions the mint asked about. Nothing
         typed here is echoed back — a mismatch names the position, never a word."""
         form = await request.form()
         checks = {k[1:]: v for k, v in form.items() if k.startswith("w") and k[1:].isdigit()}
@@ -183,7 +185,7 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
     @app.post("/api/join/{dep}/restore")
     def restore(dep: str, words: str = Form(...), enc_private_hex: str = Form(""), intake_url: str = Form(""),
                 label: str = Form(""), join: str = Form("")):
-        """“I have my 12 words” (or my backup file, which the PAGE opens with its password and sends as the words
+        """“I have my recovery words” (or my backup file, which the PAGE opens with its password and sends as the words
         plus `enc_private_hex`): bring a seated identity back on `dep` — or, with `join=1`, file
         an ordinary join request with them when the chain does not seat the address. The words travel from the
         page to this server on 127.0.0.1 and into the vault; no response carries them."""

@@ -1,0 +1,105 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "archived_article",
+  "label": "Archived article",
+  "description": "One article from the open web, captured for INTERNAL research and never republished: where it came from (source and final URL, publisher), when it was fetched, what robots.txt said, every captured file with its size and SHA-256, the tags and the CVE ids it mentions. Filed as <area>/YYYY/MM/DD/<HHMM>-<slug>/article.yobj beside the capture (page.html, page.png, page.pdf or content.<ext>, source.json), e.g. /articles/2026/12/11/0930-example-com-advisory/ in the kilai/security/archives book. The publisher keeps every right; the archive keeps a dated copy so a finding can cite exactly what was read.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": ["/ytypes/base/"],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": ["source_url", "final_url", "fetched_at", "publisher", "artefacts", "robots", "use", "republish", "tags", "cves"],
+    "properties": {
+      "source_url": {
+        "type": "string",
+        "pattern": "^https?://",
+        "description": "The URL as it was asked for."
+      },
+      "final_url": {
+        "type": "string",
+        "pattern": "^https?://",
+        "description": "The URL after redirects (the page the capture shows)."
+      },
+      "title": {
+        "type": "string",
+        "description": "The page's <title>, as served (may be empty)."
+      },
+      "publisher": {
+        "type": "object",
+        "required": ["host"],
+        "properties": {
+          "host": {"type": "string", "description": "The final URL's host, without www."},
+          "name": {"type": "string", "description": "The publication's name, when known (\"Project Zero\", \"CISA\")."}
+        }
+      },
+      "fetched_at": {
+        "type": "string",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "description": "When the capture ran, UTC."
+      },
+      "content_type": {
+        "type": "string",
+        "description": "The Content-Type the server sent."
+      },
+      "artefacts": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["name", "size", "sha256"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*$", "description": "The file beside this record (page.html, page.png, page.pdf, content.<ext>, source.json)."},
+            "size": {"type": "integer", "minimum": 0},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "mime_type": {"type": "string"}
+          }
+        },
+        "description": "Every captured file, fingerprinted at capture time. A reader re-hashes to know the copy is the one that was read."
+      },
+      "failed": {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "description": "What the capture could not do (raw, render, pdf …) and why; never fatal."
+      },
+      "robots": {
+        "type": "object",
+        "required": ["checked", "allowed"],
+        "properties": {
+          "checked": {"type": "boolean"},
+          "allowed": {"type": "boolean"},
+          "robots_url": {"type": "string"},
+          "user_agent": {"type": "string"},
+          "note": {"type": "string"}
+        },
+        "description": "What the site's robots.txt said for the capture's user agent. A disallowed page is never captured, so a filed record always says allowed: true."
+      },
+      "use": {
+        "type": "string",
+        "x:enum": ["internal-research"],
+        "description": "Why the copy exists. Only internal research: a dated copy a finding can cite."
+      },
+      "republish": {
+        "type": "boolean",
+        "const": false,
+        "description": "Always false. The copy is never shown outside the namespace's readers; a public page links to the publisher's URL instead."
+      },
+      "tags": {
+        "type": "array",
+        "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"},
+        "description": "Topic tags, lower case (csp, path-traversal, supply-chain, signing …)."
+      },
+      "cves": {
+        "type": "array",
+        "items": {"type": "string", "pattern": "^CVE-[0-9]{4}-[0-9]{4,7}$"},
+        "description": "Every CVE id the captured text mentions, upper case, sorted, once each."
+      },
+      "archived_by": {
+        "type": "string",
+        "description": "Who ran the capture: the agent or person's address or handle (never a key)."
+      }
+    }
+  }
+}

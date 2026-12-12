@@ -221,8 +221,11 @@ class DraftPushService:
                 staged += self._stage_collections(did, b)
             b["staged"] = list(dict.fromkeys(staged))
             b["results"] = results
-            out.append({"archive": a, "book": bk, "results": results,
-                        "pending": self.staging.pending(a, bk).get("rows") or []})
+            pend = self.staging.pending(a, bk)
+            # graph coverage (E3, C.5): "35 items, 112 edges, 0 items with none" — shown before the confirm
+            b["coverage"] = pend.get("coverage")
+            out.append({"archive": a, "book": bk, "results": results, "coverage": b["coverage"],
+                        "pending": pend.get("rows") or []})
         plan["state"] = "staged"
         plan["staged_at"] = _now()
         self._save(did, plan)
@@ -407,27 +410,63 @@ class DraftPushService:
             return None
 
     # ---------------------------------------------------------------- confirm / cancel
-    def confirm(self, did: str, pid: str, message: str) -> dict:
-        """The push. Signs with the person's key, one commit per book. Call it only on their word."""
+    def confirm(self, did: str, pid: str, message: str, confirm_unlinked: Optional[list] = None) -> dict:
+        """The push. Signs with the person's key, one commit per book. Call it only on their word.
+
+        THE SOFT GATE (E3): every book's coverage is checked BEFORE the first book is pushed, and `confirm_unlinked`
+        must EQUAL the union of every book's items with no edges (a missing, extra or stale path is refused: the
+        person confirmed a list that is not this push). EVERY book's stage lock is held from that check through the
+        last push (taken in one sorted order, the lock is re-entrant so each `approve` takes it again), so no book's
+        batch can change between the check and its signature: a push never lands half because book N moved after
+        book 1 went. `approve` checks each book's list again under that same lock."""
+        import contextlib
+
+        from .staging import UnlinkedItems
         if not (message or "").strip():
             raise DraftError("a push needs a commit message")
         plan = self._load(did, pid)
         if plan["state"] != "staged":
             raise DraftError(f"this plan is {plan['state']}; stage it (and look at the batch) before confirming")
+        named = sorted({p.strip() for p in (confirm_unlinked or []) if p and p.strip()})
+        books = [b for b in plan["books"] if b.get("staged")]
         out = []
-        for b in plan["books"]:
-            if not b.get("staged"):
-                continue
-            res = self.staging.approve(b["archive"], b["book"], message.strip(), expect_paths=b["staged"])
-            if res.get("kind") != "fast_forward":
-                raise DraftError(f"{b.get('label') or b['book']}: the push did not land ({res.get('kind')}); "
-                                 f"nothing more was pushed")
-            try:
-                head = self.books.head(b["archive"], b["book"])
-            except JoinError as e:
-                head = {"error": str(e)}
-            out.append({"archive": b["archive"], "book": b["book"], "commit": res.get("commit_kuri"),
-                        "head": head, "paths": b["staged"]})
+        with contextlib.ExitStack() as held:
+            for key in sorted({(b["archive"], b["book"]) for b in books}):
+                held.enter_context(self.staging.stage_lock(*key))
+            per_book, covs = {}, []
+            for b in books:
+                try:
+                    covs.append(self.staging.check_graph_gate(b["archive"], b["book"])["coverage"])
+                except UnlinkedItems as e:
+                    covs.append(e.coverage)
+                    per_book[(b["archive"], b["book"])] = e.coverage["unlinked"]
+            every = sorted({p for u in per_book.values() for p in u})
+            if named != every:
+                total = {k: sum(c.get(k) or 0 for c in covs) for k in ("items", "edges", "without_edges")}
+                line = f"{total['items']} items, {total['edges']} edges, {total['without_edges']} items with none"
+                extra = sorted(set(named) - set(every))
+                why = (f"{line}: {', '.join(every[:8])}{' …' if len(every) > 8 else ''}. The graph review round "
+                       "links each item before a push; if this batch is thin for a good reason, confirm these items "
+                       "a second time." if every else f"{line}.")
+                if extra:
+                    why += (f" You confirmed {', '.join(extra[:8])}, which is not an item with no edges in this push"
+                            " — confirm exactly the items that have none now.")
+                raise UnlinkedItems(why + " Nothing was pushed.",
+                                    {**total, "with_edges": total["items"] - total["without_edges"],
+                                     "unlinked": every, "exempt": sum(c.get("exempt") or 0 for c in covs),
+                                     "line": line})
+            for b in books:
+                res = self.staging.approve(b["archive"], b["book"], message.strip(), expect_paths=b["staged"],
+                                           confirm_unlinked=per_book.get((b["archive"], b["book"])) or None)
+                if res.get("kind") != "fast_forward":
+                    raise DraftError(f"{b.get('label') or b['book']}: the push did not land ({res.get('kind')}); "
+                                     f"nothing more was pushed")
+                try:
+                    head = self.books.head(b["archive"], b["book"])
+                except JoinError as e:
+                    head = {"error": str(e)}
+                out.append({"archive": b["archive"], "book": b["book"], "commit": res.get("commit_kuri"),
+                            "head": head, "paths": b["staged"], "graph_gate": res.get("graph_gate")})
         plan["state"] = "pushed"
         plan["outcome"] = {"at": _now(), "message": message.strip(), "books": out}
         plan["actions"] = self._actions(did, plan, out)

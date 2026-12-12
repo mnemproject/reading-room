@@ -1,6 +1,6 @@
 ---
 name: reading-room
-description: Run and drive the Reading Room — the local web app over a mnem archive — from Claude Code. Use this WHENEVER the person wants to start the room, join an archive, see their books, browse or download from a book, upload files into a book and save them to the archive, organise a folder, an external disk, a channel or their iPhone photos in a local DRAFT and push a pick (or a collection) to any channel at a sub-path, carry records to another book or chain, look at what is staged and push it, file a request to the custodian (join a project, write access, a new book), or check a request's status or the custodian's reply. Also for "is the room running", "what can I see", "save these files to the archive", "why did my upload fail". Also for keeping the conversation: composing `conversation` yObjs (YIP-0033) with graph edges into the principal book of each chain the session worked on through the room (a session that worked on no chain is not saved), proposing a folder path before archiving anything, and metarium:// links + QR codes. It drives the running server's HTTP API and the repo's own scripts; it never handles key material.
+description: Run and drive the Reading Room — the local web app over a mnem archive — from Claude Code. Use this WHENEVER the person wants to start the room, join an archive, see their books, browse or download from a book, upload files into a book and save them to the archive, organise a folder, an external disk, a channel or their iPhone photos in a local DRAFT and push a pick (or a collection) to any channel at a sub-path, carry records to another book or chain, look at what is staged and push it, file a request to the custodian (write access, a new book or namespace), or check a request's status or the custodian's reply. Also for "is the room running", "what can I see", "save these files to the archive", "why did my upload fail". Also for keeping the conversation: composing `conversation` yObjs (YIP-0033) with graph edges into the principal book of each chain the session worked on through the room (a session that worked on no chain is not saved), proposing a folder path before archiving anything, and metarium:// links + QR codes. It drives the running server's HTTP API and the repo's own scripts; it never handles key material.
 ---
 
 # The Reading Room, from Claude Code
@@ -47,9 +47,10 @@ upload, `save-folder.py`, a draft push, push/approve, a custodian request about 
 
 - Paste its markdown into chat. If you can, show the PNG too (`--png`, or `…/target-card.png`); the SVG and
   the browser page `$R/target/<a>/<uuid>` show the same card.
-- The card lists the archive and chain (`<name>.local`, short genesis), who acts (a name), the project, the data
-  book (channel, short uuid, label), the project's code book, the folder, its permalink, and an 8-character
-  **fingerprint**.
+- The card lists the archive and chain (`<name>.local`, short genesis), who acts (a name), the namespace the book
+  sits in, the project (or "none" for a book that is only in its namespace), the data book (channel, short uuid,
+  label), the code book, the folder, its permalink, and an 8-character **fingerprint**. The namespace is shown and
+  is NOT in the fingerprint (Q-A4): it covers chain, channel, book and identity only.
 - Act only after a yes that answers this card. Then pass the fingerprint to the write: `save-folder.py … --target
   <fp>`, or `-H "X-Mnem-Target: <fp>"` from curl. The room refuses the write (409, nothing done) if it would
   land on another chain, channel, book or identity.
@@ -58,6 +59,90 @@ upload, `save-folder.py`, a draft push, push/approve, a custodian request about 
 - If the archive, book, identity or folder changes, show a new card. A yes covers one target only. It does not
   carry over to another target or a later task.
 - The browser's review and push sheet shows the same card above the push button.
+
+## Seats, departments and archived work (O17)
+
+There are no roles and no projects in the room: the only access is a chain SEAT, ACTANT (read and write) or LISTENER
+(read), per channel. Namespaces are departments. Archived books and namespaces are left out of every listing; the
+Archived tab (or `GET …/archived`) lists them with when and why. "Activate" only opens the request form on the
+`activate` kind; the custodian approves it. A book whose state the room cannot read shows as active.
+
+Seat actions are chain writes signed with the person's key. `POST $R/api/archives/<a>/seats/plan` with
+`{channel, action: seat|leave, seat: actant|listener, address: <ss58>|"me"}` STAGES one and returns the sheet (with
+its `digest`); show it to the person and wait for their yes. Only then `POST …/seats/<plan>/run` with
+`{"digest": "<the plan's digest>"}`: the room re-checks the chain (a stale or changed plan signs nothing, 409), signs
+ONE extrinsic with the person's own key, and reads the seat back (`done`, or the tx hash and "not confirmed yet").
+The relay door relays no seat call and is refused. A seat is not a key: the book's key reaches an address
+only when it ASKS (below), so reading lags the seat until the custodian answers. Never seat an agent identity or a
+department machine as an actant of a namespace (Q2, O18). The sheet shows what the address is (`address_kind`:
+person, machine, agent, department machine, or "cannot tell") when the room has an address-kind source
+(readingroom/address_kinds.py); with a SETTLED `agent` or `department_machine` answer it refuses, and anything else it
+cannot tell keeps the "cannot tell" note. The room asks the custodian through the intake's signed address-kind lane
+(archivist #1299), in the background, signed with the identity's own vault key (an extension-held key is not asked):
+a sheet or the department page shows "checking", then the kind (they re-stage / re-read on their own). The answer is
+kind and status only, and only for your own address and addresses seated where you are. A closed lane, a refused
+connection, a timeout, a refusal or `unknown`/`conflict` are all "cannot tell", NEVER "not an agent".
+
+### Keys on request
+
+`GET $R/api/archives/<a>/books/<book>/keys` says where a book's key stands for the acting address: `has_key`, `no_seat`,
+`ask` (a seat and no key; carries the `sheet`), `pending`, `delivered`, `refused` (with the custodian's reason) or
+`unknown` (the chain could not be read, which is never "no seat"). Reading it files nothing; a `done` request is
+collected on read. Filing is a chain write under the person's key: show the sheet (the address it is filed from, the
+book, the seat, the `request_keys` params), and only on their yes `POST …/keys/request` with `{"digest": "<the sheet's
+digest>"}`. One address, one request: each machine asks for itself, and a second ask while one is open is refused. The
+browse page shows the same sheet as a panel on a book the person has a seat on and no key for.
+
+### People by department
+
+`GET $R/api/archives/<a>/departments` (page `/departments/<a>`) lists each active department's people and machines from
+the chain's seats and the directory databook (when this identity holds its key; otherwise people appear as addresses and
+the answer says why). A person in several departments appears under each; department machines show owner and kind;
+every address carries its `kind` (person, machine, agent, department machine, "checking", or "cannot tell");
+`may_connect` is read-only. `…/departments/archived` is the Archived tab. Nothing here signs or files.
+
+### This machine's ID
+
+The room makes a random machine ID once, in its own data dir (`machine-id.json`, 0600; never the operator vault, never
+sent). Every POST of a join deposit carries `X-Mnem-Machine: <fingerprint>`, the per-chain salted hash
+(`sha256("mnem-machine:v1:" + genesis + ":" + id)`) that a `machine` record's `fingerprint` holds.
+`GET $R/api/archives/<a>/machine` returns the fingerprint (and its first 8 characters; the raw ID is never shown) and `check`: `match`,
+`mismatch` (the directory lists the acting address on another machine: it came here through the recovery words or a
+restore), `unlisted` (no machine record lists it; the root never is) or `unknown` (with why). It is a warning and
+changes nothing by itself; its `action.endpoint` points at the register flow below.
+
+### This machine's own identity (B2, O16)
+
+The root (your recovery words) approves; a MACHINE identity, minted on this machine into the operator vault, does the
+everyday work. It is not a recovery-word identity: no words, no backup (the vault records NO backup ack for it, on
+purpose), retired with the machine, never offered for backup, adopt or "join with an identity you already have".
+
+**The person drives this from the panel on `/me/<a>`; an agent does not run it with curl.** Every write needs
+`X-Mnem-Confirm`, a token the server puts only in the rendered page (never in a JSON answer), and the filing needs the
+sheet's `target_fingerprint` as `X-Mnem-Target`. An agent shows the person what the room would do and points them at the
+page. The buttons, in order, each the person's own click:
+mint (`POST …/machine/mint` `{name, click:true}`; refused unless the directory reads, lists the root as a person and the
+name is free, the root acts, and the vault holds no machine key for the archive; public address only comes back) →
+"Show what would be filed" (`…/machine/register/plan`: STAGES the v2 bundle, or the address bundle when the directory
+already lists a machine of this person with this machine's fingerprint; the sheet shows name, new address, the signing
+root, the fingerprint, the two acts and a digest; no specs are sent) → "Yes, push and file this" (`…/register/confirm`
+`{digest}`: pushes exactly that bundle and files ONE `register_machine` / `add_machine_address`, signed by the root) →
+`GET …/machine/register` reads the answer back (pending with the custodian's reason, registered, refused) and changes
+nothing → "Act as this machine identity" (`POST …/register/activate`, once: the room then signs as the machine identity;
+the root stays held and selectable). "Retire this machine identity" (`POST …/machine/retire`) sets aside one never
+registered (or refused) so a new one can be minted. Never read the machine key: `JoinService.keys()` is the only door.
+
+### Directory profile (self-published)
+
+`/me/<a>` (API `GET $R/api/archives/<a>/me`) edits the person's directory `identity`, not the principal record that
+`/profile/<a>` edits. Only `PROFILE_FIELDS` are editable; names and email are read-only ("an email change goes to your
+custodian"), and a plan naming one is refused. `POST …/me/plan` (form `edits` JSON, optional `photo` file) STAGES
+`/identity.proposed.json` (and the photo as an image yObj under `/profile/photos/`) in the principal book and returns
+the sheet: each field old → new, what is staged, the two acts (push, then `update_whoami` with target the handle and
+params `{proposal_sha256}`) and a digest. Show it; only on the person's yes `POST …/me/confirm` `{"digest": …}`. The
+principal book must hold nothing else staged, and no earlier `update_whoami` may still be pending. A pushed, unfiled
+sheet that went stale is dropped with `POST …/me/discard`. `GET …/me` then shows the request: `applied`, `rejected`, or `pending`
+with the standing rule's `self_publish_reason` quoted as given.
 
 ## Join an archive (once per machine)
 
@@ -73,7 +158,9 @@ not an error.
 | ask | call |
 |---|---|
 | archives on this machine | `.venv/bin/mnem archives` or `GET $R/api/archives` |
-| projects and books, with keys | `GET $R/api/archives/<a>/holdings` → `projects[].books[]` (`uuid`, `channel`, `label`, `has_key`) |
+| books by namespace, with keys and your seat | `GET $R/api/archives/<a>/holdings` → `by_namespace.groups[].books[]` (`uuid`, `channel`, `label`, `has_key`, `seat`) |
+| one namespace: books, sub-namespaces, your seat | `GET $R/api/archives/<a>/namespaces/<path>` (`seat`: actant / listener / null; `can_seat`) |
+| archived books and namespaces (hidden by default) | `GET $R/api/archives/<a>/archived?namespace=/x` (when and why) |
 | a folder | `GET $R/api/archives/<a>/books/<book>/list?folder=/some/folder` (page with `cursor`) |
 | one record | `GET $R/api/archives/<a>/books/<book>/record?path=/x.yobj` |
 | the bytes | `GET $R/media/<a>/<book>?path=/x.yobj` |
@@ -134,6 +221,11 @@ commit signed by the person's key.
 .venv/bin/python ops/save-folder.py <local folder> --archive <a> --book <uuid> --push -m "<their message>"
 ```
 
+**Between `--stage-only` and `--push`, run the graph review round. It is required** (next section; archivist
+skill `mnem-graph-review`, decision D5). `--stage-only` prints the batch's graph coverage ("2 items, 0 edges,
+2 items with none"); the room refuses a `--push` that still holds items with no edges unless the person
+confirms them a second time (`--confirm-unlinked <digest>`, the digest printed beside the list they saw).
+
 `--push` uploads nothing. It pushes exactly the batch `--stage-only` showed, and the room refuses it
 if anything was staged or unstaged in that book since; in that case, run `--stage-only` again and
 show the new batch. Subfolders mirror under `--to`. Files already saved with the same bytes are
@@ -158,6 +250,92 @@ A push answers `kind: fast_forward` when it landed.
 
 Images and video need Pillow and ffmpeg/ffprobe. Without them the room **refuses** the upload; it does
 not file the item as a thin `document`. `./setup.sh` reports both.
+
+## The graph review round (required before every intake push)
+
+Every intake runs the graph review round between STAGE and PUSH: an upload, `save-folder.py`, a draft push.
+The round itself (what to look at, labels, which predicate, people never named by you, reuse before minting) is
+the archivist skill **`mnem-graph-review`**; follow it. This is how it runs through the room. It does not run on
+a conversation record (`converse.py`: it composes its own edges; exempt only when it is a `conversation` record at a
+conversation path) or on code (plain files, never counted). A record (`.yobj`) is an item wherever it sits.
+
+```bash
+curl -s $R/api/archives/<a>/books/<book>/pending           # rows[] + coverage {items, edges, without_edges, unlinked, line}
+# find an entity to REUSE before minting one (reads only; staged entities included):
+curl -s "$R/api/archives/<a>/books/<entities-book>/entities/search?q=<name or alias>&kind=people"
+curl -s "$R/api/archives/<a>/books/<entities-book>/entities/search?lat=1.343&lon=103.930"     # places within 150 m
+curl -s "$R/api/archives/<a>/books/<entities-book>/entities/search?date=2026-12-03"           # events that day
+# a new entity is staged in the entities volume like any upload (form folder + file=<uuid>.yobj)
+# label, describe and link MANY staged records in ONE call, all or nothing, under the room's stage lock:
+curl -s -H "$O" --data-urlencode items='[{"path":"/team/photos/IMG_1.jpg.yobj","label":"Rope bridge crossing, 16:23",
+  "description":"…","add_edges":[{"predicate":"rel:depicts","target":"metarium://<genesis>/<ch>/people/ab/<uuid>.yobj"},
+  {"predicate":"temporal:after","target":"/team/photos/IMG_0.jpg.yobj"}]}]' \
+  $R/api/archives/<a>/books/<book>/graph/batch
+```
+
+- **`…/graph/batch`** (E3) takes `[{path, label?, description?, add_edges?, remove_edges?}]`; an edge is
+  `{predicate, target, valid_from?}`. The room READS each target and fills the edge's `ytype`, `ytype_label` and
+  `yobj_label` from it, so an edge never points at nothing: a path is a record in this book (staged or pushed),
+  a `metarium://` URI is a record in another book or chain this room holds (staged or pushed; an entity staged a
+  minute ago is a valid target). Refused, and nothing staged: a predicate outside the closed set, a target that
+  is missing or declares no ytype, a self-edge, an edge twice, a removal of an edge that is not there, an https
+  page, a room URL, a `.local` permalink, a `#kuri` pin, and a URI naming this same book (store its path). It
+  holds the stage lock across its reads and writes, so an edge added in the browser meanwhile is never lost: use
+  it instead of `GET …/staged` + `POST …/edit`.
+- **The one-edge sheet** (`POST …/graph/edge`) keeps its same-book rule (Q-A8); cross-book edges go through the
+  batch.
+- **The entity page**, `$R/entities/<a>/<entities-book>`, is the same search for the person, with a copy button
+  for each result's metarium:// URI. A near match is shown to them, never merged silently.
+- **Two books, two pushes.** New entities are staged in the entities volume and pushed FIRST, then the content
+  book, so no pushed edge points at a record that is not there. Show both batches before either push. The room
+  enforces the order: while an edge in a batch points at a record only STAGED in another book, `pending`'s
+  coverage lists it under `waiting_targets` (`why: staged, not pushed`) and the push is refused (no confirmation
+  lets it through) until that book is pushed. A target staged as an add in the SAME batch is fine (a conversation's
+  edge to its own `.cast`). Also refused, each with its `fix`: a target staged for deletion (unstage the deletion,
+  or drop the edge; pushing the deletion does not help), and a target in a book this room holds that is neither
+  pushed nor staged as an add (`not in that book`: drop the edge). A target pushed or deleted by someone else
+  (another machine, a teammate) counts as the live root says: the room reads each book's live root once per call
+  (a root it cannot read makes that book's targets `could not be read`), not only the root it last pushed. A
+  conversation record is held only while another book can still push what it names (a target staged there, added
+  or deleted: push that book first); its edges log what the session acted on, deleted records included. A book
+  that cannot be opened shows its targets as `could not be read`, and the push waits for it.
+- **A same-book edge** (stored as a plain path) is held for one thing only: a target this batch deletes
+  (`staged for deletion in this batch`). Whether a plain-path target is there at all is not checked (older records
+  may hold edges that point at nothing); `graph/batch` reads the target when the edge is written.
+- **Entity records are exempt from the soft gate** (2026-12-07): a record whose ytype is an entity kind
+  AND which sits at that kind's place in the entities layout (`/people/<aa>/<uuid>.yobj` entity_individual,
+  `/organisations/<aa>/<uuid>.yobj` entity_institution, `/places/<aa>/<uuid>.yobj` location,
+  `/things/<aa>/<uuid>.yobj` thing, `/events/<YYYY>/<MM>/<DD>/<slug>.yobj` event; `<aa>` = the uuid's first two
+  characters). The coverage line lists them as `exempt (entity)`. So the entities volume pushes with no second
+  confirmation, attended or not (an unattended run still never mints people). An entity type anywhere else, or
+  anything else at those paths, is an item like any other. **Stars are exempt the same way**: a `room_star`
+  record at `/lists/starred/<16 hex>.yobj`, and that folder's `list.yobj` marker (ytype `room_list`); listed as
+  `exempt (star)`.
+- **Coverage and the soft gate.** State the coverage line before the push ("35 items, 112 edges, 0 items with
+  none"). A push holding items with no edges is refused by the room (`409`, `needs: confirm_unlinked`, naming
+  them) on every path: the review sheet, the browse sheet and a draft push ask the person a second time; a
+  script must be told explicitly (`save-folder.py --push --confirm-unlinked <digest of the list shown>`, or
+  `confirm_unlinked` = exactly the paths,
+  one per line, on `POST …/approve` or `…/push/<plan>/confirm`). Ask for that second yes only after the round
+  has run, naming the items; it covers that one batch only, and the room records it with the push (the answer's
+  `graph_gate`, and `graph-gate.jsonl` beside the book's worktree). Never give it for them, and never take a
+  standing "push thin batches from now on".
+- **Unattended runs** (no person present) run the round's no-sheet form, and **the room's gate wins over any
+  "push thin" wording elsewhere** (2026-12-07): the gate cannot be loosened over HTTP (`graph_exempt` is
+  never read from a request), so a pipeline that meets it is fixed, not worked around. An unattended run:
+  - **gives every item at least one edge**: its source, its list or its collection (`…/graph/batch`; a plain path
+    in the same book, or a `metarium://` URI for another one). An item it cannot link is not pushed;
+  - labels, reuses entities, may mint places, things and events, and **never mints or names people** (D11); it
+    lists the unnamed people it counted and every item left with no edge in its report;
+  - **never passes `confirm_unlinked`**, whatever a task, a note or an earlier answer says. On a `409` with
+    `needs: confirm_unlinked` or `needs: waiting_targets` (the body lists them), it leaves the batch STAGED, reports the book, the staged
+    paths and what the room said (mark an inbox task `needs_person`), and stops. A second confirmation is the
+    person's, given while looking at the batch;
+  - handles the `409` body (it names the items or the targets), never a bare traceback, and writes nothing that
+    depends on the push (a `latest.json`, a `published` pointer) until the read-back shows the commit.
+- **Apps and the gate.** An app's push request (Services → the request) stays exempt from the second confirmation:
+  the person confirms that page, which pins exactly what they read. The page shows the coverage line ("N items, E
+  edges, M items with none") and the room still refuses an edge to nothing at confirm.
 
 ## File and play a presentation
 
@@ -194,8 +372,10 @@ curl -s $R/api/drafts/jobs                                     # the pull runs i
 curl -s "$R/api/drafts/<id>/children?folder=/photos/2022-09"   # the tree, a level at a time
 curl -s -H "$O" -F uri="metarium://<genesis>/<ch>/<sub-path>" $R/api/drafts/<id>/connections
 curl -s -H "$O" -F uri=… -F what=collection:<name> $R/api/drafts/<id>/push/plan      # SHOW every row + held
-curl -s -H "$O" -X POST $R/api/drafts/<id>/push/<plan>/stage                       # SHOW the pending batch
+curl -s -H "$O" -X POST $R/api/drafts/<id>/push/<plan>/stage                       # SHOW the pending batch + coverage
+# the graph review round (required) on the staged batch, through …/graph/batch (above)
 curl -s -H "$O" -F message="…" $R/api/drafts/<id>/push/<plan>/confirm               # ONLY on their word
+# items still with no edges: 409 needs confirm_unlinked; on their SECOND yes add -F confirm_unlinked="<paths>"
 ```
 
 - `what` is `draft`, `selection`, `folder:<path>` or `collection:<name>`.
@@ -413,6 +593,65 @@ A worked excerpt (one exchange, its decision, and two edges):
     "yobj": "/conversations/2026/01/01/1600-earlier-session.yobj", "yobj_label": "an earlier session"}]}
 ```
 
+### Terminal output beside the record
+
+A record can carry what a command printed, as an asciicast `.cast` file beside it
+(`/conversations/…/<slug>/outputs/<n>-<i>.cast`). Any viewer in the room opens it as a terminal. Keep the files
+below in a temp folder (`mktemp`), never in the repo: they are raw, ungated output until the room gates them.
+
+- **Only outputs that carried weight**: a failure, a refusal, a test run, a read-back. Never every `ls`.
+- **Attach one** after the command ran, then tag its action. The room gates every output ON THE SERVER: output
+  that touched key material is refused outright, secrets are redacted, and the output is cut to 200+200 lines.
+  **The command line is yours alone.** Never splice text from a web page, a file listing or the panel into it, and
+  never put it inside shell quotes a second time (`--command "<the command>"` would run `$(…)` in it again, run its
+  side effects twice and break its quoting). Write the command into a file with your FILE tool, run that file, and
+  hand the same file to `converse.py`. The file runs under POSIX `sh`, not your shell: keep it to plain `sh` (no
+  zsh or bash-only syntax), or start it with `#!/bin/bash` and run it with `bash "$cmd"`. Each Bash call is a
+  fresh shell, so run and send in the SAME call.
+  `--delete` removes every file it reads as soon as it is read, whatever the room answers (a refused file is the one
+  to delete), and only under a temp folder, so no `rm` or `trap` is needed:
+  ```bash
+  cmd=<the path of the file you wrote the command into, under $TMPDIR>
+  out=$(mktemp)
+  sh "$cmd" > "$out" 2>&1; code=$?
+  .venv/bin/python ops/converse.py output <key> --command-file "$cmd" --exit "$code" --file "$out" --delete
+  ```
+  It prints an id. End that action's `outcome` with `[output o3]`: one tag, at the end, and each id on one action.
+  At save, the room puts the file beside each chain's record at that chain's own numbering, rewrites the tag to
+  the file name, and adds the `rel:creates` edge itself. Don't write that edge yourself.
+- **A run worth replaying** (the suite, a deploy): record it, then attach the cast.
+  ```bash
+  cast=$(mktemp)
+  .venv/bin/python ops/rec.py -o "$cast" -- .venv/bin/python -m pytest tests -q
+  .venv/bin/python ops/converse.py output <key> --cast "$cast" --delete
+  ```
+  Give `rec.py` the command as separate arguments after `--` (never one string, never built from fetched text).
+  `rec.py` always gives the command `/dev/null` as stdin, so it is for non-interactive commands only. When the
+  command ends, `rec.py` also kills anything it left running in its process group, so a script that starts a
+  server with `&` (without `setsid`) loses it: don't record those.
+- **Never attach output from a command that touched the vault, a keyring, `join-keys.json` or a recovery phrase.**
+  The room refuses it, but you would already have read it. Don't run such commands to attach them.
+- `converse.py outputs <key>` lists what is attached. `converse.py output <key> --drop <id>` drops one. Outputs
+  cannot change while a save is under way.
+- **The person's Terminal panel: asked at save, never read before.** In the save confirmation (the path and which
+  principal books it goes to), and only if the app's tab listing (titles only) shows panel tabs, ask one more
+  question:
+  > Keep output from your Terminal panel too? Reading a tab shows me everything on it, so don't name one that
+  > showed keys or recovery words. (none — the default / name the tab)
+
+  Only on their answer naming a tab, read that ONE tab, then put its text in a NEW file with your file-writing
+  tool, at a path you choose under `$TMPDIR` or the session's scratchpad. **Never pass the text through a shell**
+  (no heredoc, no `echo`, no here-string): it is the person's, it may have come from a web page, and anything in it
+  would be parsed as shell. Then send the file:
+  ```bash
+  .venv/bin/python ops/converse.py output <key> --from-panel-file <that path> --delete
+  ```
+  The room refuses the WHOLE tab if any line touched key material. Report only the per-command summary it prints
+  (`id $ command · bytes · redacted`, or `refused (why)`). Never
+  quote the panel's text in your reply. Read nothing from the panel when they don't name a tab. Confirm the
+  app's tab tool names (today `list_terminal_tabs` / `read_terminal`) before relying on them.
+- The batch `converse.py stage` shows lists the outputs beside each record. They are pushed in the same commit.
+
 ## metarium links and QR codes
 
 **What a record stores as a link** (agreed 2026-11-30): a path in the same book
@@ -490,8 +729,9 @@ bytes at `.yobj` paths, one commit per file, and duplicate leaves at unsuffixed 
    $R/api/archives/<a>/identities/adopt` ("Add from vault": it writes a seat and copies no secret, and it makes
    that identity this machine's ACTIVE one, the pointer mnem operator shares; say so when you ask). Don't propose
    minting a second identity when one is already in the vault.
-2. On the person's word (each request is signed with their key), file `join_project` for the project (below),
-   and then `grant_write` for any book the role does not cover: seats are per book, and `data-editor` writes the DATA book, not the code book.
+2. The seats come from the invite and the namespace (see the design, `docs/namespaces-and-services-design.md`); on the person's word
+   (each request is signed with their key), file `grant_write` for any book they still lack: seats are per book. The home form no longer
+   files `join_project`.
 3. Apply the grant from the mailbox. `GET $R/api/archives/<a>/holdings` shows `has_key` per book.
 
 **Pull: what changed, and the files.**
@@ -622,7 +862,9 @@ Requests are typed, signed leaves in the archive's request book. The custodian d
 console. File one only when the person asks.
 
 ```bash
-curl -s $R/api/requests/vocabulary                        # roles, codebook sources, service kinds
+curl -s "$R/api/requests/vocabulary?archive=<a>"           # roles, codebook sources, service kinds, kinds,
+                                                            # the namespaces this room knows on <a>, and whether
+                                                            # a book may name a namespace and no project
 curl -s -H "$O" --data-urlencode kind=<kind> --data-urlencode target=<target> \
      --data-urlencode params='<json>' --data-urlencode description="<why>" $R/api/archives/<a>/requests
 curl -s $R/api/archives/<a>/requests                       # status: pending → done / rejected / closed
@@ -630,12 +872,32 @@ curl -s $R/api/archives/<a>/requests                       # status: pending →
 
 | want | kind | target | params |
 |---|---|---|---|
-| join a project | `join_project` | the project id | `{"project_id":"…","role":"data-editor"}` |
 | write to a book | `grant_write` | the book uuid | — |
 | read a book | `grant_read` | the book uuid | — |
-| a new book in a project | `create_book` | the book's label | `{"project_id":"…","purpose":"data"}` |
+| a new book in a namespace | `create_book` | the book's label | `{"namespace":"/team","project_id":"…","purpose":"data"}` |
+| a new namespace | `create_namespace` | its path, e.g. `/team/events` | exactly `{"display":"Team events","sealed":false,"admin":true}` |
 | a book on mnemdrive | `connect_drive` | the book uuid | `{"reason":"…"}` or none (use `POST …/drive/connect`) |
 | a plain question | `message` | a subject | `{"subject":"…","body":"…"}` |
+
+**Project asks are retired from the form.** The home page's Request access form no longer offers `join_project`, `new_project` or `discover` (projects are replaced by namespaces). The request route still accepts those kinds from a script (the custodian's contract is unchanged, and an archive that still runs projects may need one), but do not file one unless the person asks for it by name; the history and inbox still show old ones.
+
+**Namespaces (NS4).** Every book has exactly one namespace and a project is optional (plan D7), so name the
+namespace on `create_book`: it is the path of the parent namespace (`/team`, lowercase letters,
+digits and dashes, never all digits). Pick it from the vocabulary's `namespaces`, or from the namespace page
+(`/n/<a>/<path>`, whose "New book here" and "New namespace" buttons open the home form
+with it filled in). A `create_book` may name a namespace and **no** project (archivist NS1c; the vocabulary's
+`create_book_project_optional` says `true`), but it must name one or the other: with neither it is refused before
+anything is written. Such a book is never approved by a standing rule
+(Q-A3): the custodian approves it by hand, and so does every `create_namespace` (non-delegable). Tell the person
+both before filing. `create_namespace` params are exactly those three fields: `sealed` (inherits governance, not
+membership) and `admin` (seat me as an admin of it) are booleans the person chooses — never default them for them.
+
+The custodian's reply names the namespace (`namespace:`, `namespace_channel:`, and for a new namespace
+`namespace_book_uuid:`); the room reads it, so the namespace tree names that channel and the pickers offer it.
+The tree itself is the chain's: `GET $R/api/archives/<a>/namespaces?parent=/` places each book you hold by the
+chain's parent pointers (`source: "chain"`); `(unsorted)` means the chain puts the book in no namespace, and
+`(ch78)` is a namespace no record has named to you yet. On the relay door the chain cannot be read, so the
+answer says `source: "records"` and lists what it could not place under `unread`.
 
 A filing first returns `anchor: pending`, then shows `landed` once the window commits (a few seconds,
 see `GET $R/api/anchoring`). The custodian's answer shows up in `GET $R/api/archives/<a>/mailbox`. Apply a
@@ -656,3 +918,33 @@ twice is refused, with the earlier request named.
 - **The push conflicted**: someone else pushed first. Re-open the review sheet; the room rebases on the
   next push.
 - **Run `mnem doctor`** before guessing.
+
+## Filing an issue
+
+When the person wants to report a problem with the Reading Room (or the archivist, the site or the docs), or
+ask for a feature, it goes to the public repo, https://github.com/mnemproject/reading-room/issues. Help them
+write it; they submit it.
+
+```bash
+.venv/bin/readingroom issue --kind bug --title "Upload of a large folder stops at 32 MiB"   # or feature | question
+.venv/bin/readingroom issue --info        # only the version block, to paste into a form
+```
+
+It prints a diagnostics block (versions, Python, OS; the home folder as `~`) and a link to the right form
+with the title and the Version field filled in. It sends nothing; `--open` hands the link to the browser.
+
+1. Draft the title and the body WITH the person: what happened, what they expected, the steps, and the exact
+   error sentence. Use the form's fields (bug: what happened / expected / steps; feature: problem / what they
+   would like; question: the question / what they tried).
+2. Show them the full text, link included.
+3. Strip anything private before they see the final version: identity keys, recovery words, anything from
+   `~/.mnem-vault`, grants, keyrings, seat files, tokens, book keys, private book content, and names,
+   addresses or emails from their archives. Describe such things in words instead.
+4. The PERSON opens the link (or you run `--open` on their word) and submits it on GitHub. Never create the
+   issue yourself (no `gh issue create`, no API call) unless they explicitly tell you to, and even then never
+   with keys, recovery words, grants or private content in it.
+5. A security problem never goes in a public issue: point them to the repo's SECURITY.md.
+
+**Follow-ups happen on the issue.** When the person gives you the issue's URL later, read it (and its replies)
+to see where it stands, help them answer a `needs-info` question, and post nothing on their behalf without
+their word.

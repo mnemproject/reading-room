@@ -103,9 +103,9 @@
     var nw = node('a', 'id-action', 'New identity…');
     nw.href = '/join?archive=' + encodeURIComponent(a) + '&new=1&expect=' + data.identities.length;
     pop.appendChild(nw);
-    var rw = node('a', 'id-action', 'I have my 12 words or backup file…');
+    var rw = node('a', 'id-action', 'I have my recovery words or backup file…');
     rw.href = '/join?archive=' + encodeURIComponent(a) + '&new=1&expect=' + data.identities.length + '&restore=1';
-    rw.title = 'bring back an identity you hold on this archive, from your 12 words or your encrypted backup file';
+    rw.title = 'bring back an identity you hold on this archive, from your recovery words (12 or 24) or your encrypted backup file';
     pop.appendChild(rw);
     var ex = node('button', 'id-action', 'Use a browser extension (mnempass)…');
     ex.type = 'button';

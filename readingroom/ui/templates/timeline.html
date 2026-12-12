@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}{% if info %}{{ info.label }}{% else %}Timeline{% endif %}{% endblock %}
+{% block content %}
+<!-- The room's plain timeline player (design §4.3, level 5): a dated, one-yType folder list, newest first, a page at a
+     time. Each entry opens in the viewer it already has (browse, open on the record). The fancy mnem-timeline app is A3. -->
+<h1>{% if info %}{{ info.label }}{% else %}Timeline{% endif %}</h1>
+<p class="sub mono">{{ archive }} · {{ folder }} ·
+  <a href="/browse/{{ archive | urlencode }}/{{ book | urlencode }}?folder={{ folder | urlencode }}">folder</a> ·
+  <a href="/room/{{ archive | urlencode }}">← room</a></p>
+{% if error %}
+<p class="note mono danger" id="tl-error">{{ error }}</p>
+{% else %}
+<p class="mono faint">holds {{ info.item_ytype }} · newest first{% if cursor %} · <a href="?folder={{ folder | urlencode }}">back to the newest</a>{% endif %}</p>
+{% if info.staged %}<p class="note mono">{{ info.staged }} staged, not pushed:
+  <a href="/review/{{ archive | urlencode }}/{{ book | urlencode }}">review →</a></p>{% endif %}
+{% if not info.entries %}<p class="empty mono faint">{% if cursor %}nothing older{% else %}nothing here yet: entries are filed at {{ folder }}YYYY/MM/DD/<name>.yobj{% endif %}</p>{% endif %}
+<ol class="tl-list" id="tl-list">
+{% set ns = namespace(day="") %}
+{% for e in info.entries %}
+  {% if e.date != ns.day %}{% set ns.day = e.date %}<li class="tl-day mono">{{ e.date }}</li>{% endif %}
+  <li class="tl-entry"><span class="mono faint">{{ e.time }}</span> <a href="{{ e.href }}">{{ e.label }}</a></li>
+{% endfor %}
+</ol>
+{% if info.next_cursor %}<p><a class="button secondary" id="tl-older" rel="next"
+  href="?folder={{ folder | urlencode }}&cursor={{ info.next_cursor | urlencode }}">older ›</a></p>{% endif %}
+{% endif %}
+<style>
+  .tl-list { list-style: none; margin: 12px 0; padding: 0; }
+  .tl-day { margin: 18px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+            border-top: 2px solid var(--accent); padding-top: 6px; color: var(--accent); }
+  .tl-entry { padding: 4px 0; overflow-wrap: anywhere; }
+</style>
+{% endblock %}

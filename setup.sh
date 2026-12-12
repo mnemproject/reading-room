@@ -42,8 +42,18 @@ else
 fi
 
 V=vendor/mnem-archivist/services
-say "Installing the archivist packages (vendored) and the Reading Room"
+W="$V/_wheels"
+say "Installing mnem-core (the vendored wheel, by hash), the archivist packages (vendored) and the Reading Room"
 .venv/bin/python -m pip install --quiet --upgrade pip
+# mnem-core FIRST, from the vendored wheel only, checked against the sha256 in mnem-core.txt: content and
+# mnembook declare mnem-core==<version>, which is on no public index. --no-deps: its three dependencies
+# (blake3, cryptography, certifi) come with content, below.
+if [ ! -f "$W/mnem-core.txt" ]; then
+  echo "$W/mnem-core.txt is missing — this does not look like a full clone of the Reading Room." >&2
+  exit 1
+fi
+.venv/bin/python -m pip install --quiet --no-index --find-links "$W" --no-deps --require-hashes \
+  -r "$W/mnem-core.txt"
 .venv/bin/python -m pip install --quiet \
   -e "$V/content[media]" \
   -e "$V/mnembook" \

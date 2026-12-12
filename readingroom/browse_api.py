@@ -2,15 +2,15 @@
 (Range-capable)."""
 from __future__ import annotations
 
-import os
 import re
 
 from typing import Optional
 
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
-from .browse import BrowseService, ChunkedMedia, parse_range
+from .browse import BrowseService
+from .channel_viewer.media import media_response
 from .session import JoinError
 
 # the whole grammar of a content address, and the only thing the yobj route reads
@@ -22,6 +22,13 @@ def _err(e: JoinError) -> JSONResponse:
 
 
 def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
+    @app.get("/browse", response_class=HTMLResponse)
+    def browse_link() -> HTMLResponse:
+        """The archive browser's DEEP LINK (R3): `/browse#archive=…&book=…&path=…[&mint=1]`. The fragment never
+        reaches the server, so the page reads it, checks this identity can read the record, and goes to the
+        book's browse page at it (with the Mint sheet open for `mint=1`), or says plainly why it cannot."""
+        return app.state.render("browse_link.html")
+
     @app.get("/browse/{archive}/{book}", response_class=HTMLResponse)
     def browse_page(archive: str, book: str, view: str = "") -> HTMLResponse:
         """One page, TWO views. A CODEBOOK (a book carrying kilai's `/repo/meta/repo.yobj`) opens
@@ -100,16 +107,6 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
         except JoinError as e:
             return _err(e)
 
-    # Only types a browser can render without executing book-authored code. html/svg/xml
-    # are DELIBERATELY absent: a staged .html served inline would run same-origin with the
-    # signing API (a co-writer's page could push a commit with YOUR key). They download.
-    # text/vtt is inert cue text; it must come back typed (not octet-stream + nosniff) or the
-    # viewer's <track> refuses it, so a video's sibling subtitles could never show.
-    _INLINE_OK = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
-                  "application/pdf", "text/plain", "application/json", "text/vtt"}
-
-    _MIME_HINT = re.compile(r"^[a-z0-9.+-]+/[a-z0-9.+-]+(;[a-z0-9=.+-]+)*$")
-
     @app.get("/media/{archive}/{book}")
     def media(archive: str, book: str, request: Request, path: str = "", kuri: str = "",
               download: int = 0, type_hint: str = ""):
@@ -120,8 +117,7 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
         `type_hint` — a yObj's `source.mime_type`. The media a record points at lives under a
         content-addressed, opaque name (`files/blake3/…/<hash>.ydata`), so a guess from the path
         is always octet-stream; the record knows what it is. The hint feeds the SAME inline gate
-        below, so a hinted `text/html` still ships as an octet-stream download."""
-        from urllib.parse import quote
+        in `channel_viewer.media`, so a hinted `text/html` still ships as an octet-stream download."""
         # `kuri=` reads the media a record points at by content address (its `source.ypath` is the
         # store's object name, not a tree path); `path=` reads a tree leaf. One or the other.
         try:
@@ -135,47 +131,8 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
             return _err(e)
         if not path:
             path = kuri.replace("blake3://", "") or "download.bin"
-        hint = (type_hint or "").strip().lower()
-        if hint and len(hint) < 120 and _MIME_HINT.match(hint):
-            ctype = hint
-        inline = ctype.split(";")[0] in _INLINE_OK or ctype.startswith(("video/", "audio/"))
-        if not inline:
-            ctype, download = "application/octet-stream", 1
-        headers = {"Accept-Ranges": "bytes",
-                   "X-Content-Type-Options": "nosniff",
-                   "Content-Security-Policy":
-                       "default-src 'none'; sandbox; base-uri 'none'; form-action 'none'",
-                   "Cross-Origin-Resource-Policy": "same-origin",
-                   "Cache-Control": "no-store"}
-        if download:
-            name = os.path.basename(path.replace("\\", "/")) or "download.bin"
-            safe = (name.encode("ascii", "ignore").decode() or "download.bin"
-                    ).replace('"', "").replace("\\", "")
-            headers["Content-Disposition"] = (
-                f'attachment; filename="{safe}"; filename*=UTF-8\'\'{quote(name, safe="")}')
-        if isinstance(data, ChunkedMedia):
-            # a CHUNKED blob (a large upload): streamed one chunk at a time, never one buffer — the
-            # same headers, the same inline gate, the same Range grammar as the buffered path below
-            size = data.size
-            rng = parse_range(request.headers.get("range"), size)
-            if rng == "unsatisfiable":
-                headers["Content-Range"] = f"bytes */{size}"
-                return Response(content=b"", status_code=416, headers=headers)
-            if rng:
-                start, end = rng
-                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-                headers["Content-Length"] = str(end + 1 - start)
-                return StreamingResponse(data.iter_span(start, end + 1), status_code=206,
-                                         media_type=ctype, headers=headers)
-            headers["Content-Length"] = str(size)
-            return StreamingResponse(data.iter_all(), media_type=ctype, headers=headers)
-        rng = parse_range(request.headers.get("range"), len(data))
-        if rng == "unsatisfiable":
-            headers["Content-Range"] = f"bytes */{len(data)}"
-            return Response(content=b"", status_code=416, headers=headers)
-        if rng:
-            start, end = rng
-            headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
-            return Response(content=data[start:end + 1], status_code=206,
-                            media_type=ctype, headers=headers)
-        return Response(content=data, media_type=ctype, headers=headers)
+        # the gate, the type, Range and the headers: the shared channel viewer's response (one code base, §6b)
+        return media_response(data, ctype, name=path, download=download, type_hint=type_hint,
+                              range_header=request.headers.get("range"))
+
+    app.state.serve_media = media      # a share link serves its files through this same gate (share_links_api)

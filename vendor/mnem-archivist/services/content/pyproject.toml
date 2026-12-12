@@ -7,22 +7,26 @@ name = "mnem-content"
 version = "0.0.1"
 description = "Content layer: content-addressed store (blake3 kuri) + pluggable backends"
 requires-python = ">=3.11"
-dependencies = ["blake3>=0.4", "cryptography>=42", "certifi>=2024"]
+dependencies = ["blake3>=0.4", "cryptography>=50", "certifi>=2024",
+  "mnem-core==0.18.0"]  # >=50: ML-KEM (keywrap v2). mnem-core: the moved modules (B10); resolved from services/_wheels (PIP_FIND_LINKS), see services/_wheels/README.md
 
 [tool.setuptools.packages.find]
 include = ["content*"]
 
 # Runtime-loaded bundled DATA — NOT importable modules, so `pip install` drops them unless declared here.
-# `content/schemas/yettagam/*.ytype` (the yType snapshot resolve_schema reads — `schema._BUNDLE`) and
+# (The yType snapshot `schema._BUNDLE` reads moved to mnem-core with `schema`: `mnem_core/schemas/yettagam/`, in the wheel.)
 # `content/taxonomies/*.json` (`taxonomy._BUNDLE`), `content/wordlists/bip39_english.txt` (`chain_sleep`). Missing these = FileNotFoundError on base.ytype the
 # moment an installed copy (e.g. the intake image) validates a yObj. Keep in sync with those `_BUNDLE`s.
 [tool.setuptools.package-data]
-content = ["schemas/*", "schemas/**/*", "taxonomies/*", "taxonomies/**/*", "wordlists/*"]
+content = ["taxonomies/*", "taxonomies/**/*", "wordlists/*", "BUILD.json"]  # BUILD.json: staged by an image build only (content.build_info)
 
 [project.optional-dependencies]
 # jsonschema: Phase 2d's address/credential tests validate the demo yObjs against the resolved
 # (base ⊕ type) yettagam schema when a local checkout is present (see tests/_yschema.py).
-test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "qrcode[pil]>=7", "jsonschema>=4"]
+# No pytest-xdist here (ops/test-all.sh runs a suite under xdist only when its test extras declare it): in the
+# serial-vs-parallel check one test failed once under xdist on a loaded machine (tests/test_chunked_blobs.py::test_IN_FLIGHT_IS_FASTER_WHEN_EACH_WRITE_WAITS_ON_A_ROUND_TRIP times a speed-up).
+# Serial, this suite does not set the gate's wall time.
+test = ["pytest>=8", "blake3>=0.4", "cryptography>=50", "qrcode[pil]>=7", "jsonschema>=4"]
 # media: the RICH still-image extractors media_meta uses when present — EXIF/GPS/camera facts flat on the
 # record and HEIC/HEIF (every iPhone photo) dimensions + thumbnails where ffprobe cannot read them. Optional
 # by design: without it media_meta is the ffprobe-only baseline, and the require-an-extractor gate is unchanged.

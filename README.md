@@ -41,8 +41,9 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 .venv\Scripts\readingroom.exe serve
 ```
 
-Setup creates `.venv`, installs the six vendored service packages editable plus the room itself, and
-ends with a checks table (`python -m readingroom.preflight`): every service imports, Pillow and
+Setup creates `.venv`, installs mnem-core from the vendored wheel (by its sha256, with no package index),
+then the six vendored service packages editable plus the room itself, and ends with a checks table
+(`python -m readingroom.preflight`): mnem-core and the yettagam schema it carries, every service imports, Pillow and
 pillow-heif import, `ffmpeg`/`ffprobe` answer, kubo's `ipfs version` answers, and the archivist root
 is the vendored copy. Safe to run again.
 

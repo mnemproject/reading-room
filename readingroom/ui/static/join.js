@@ -11,7 +11,7 @@
   var ident = params.get('identity') || null;
   var fresh = params.get('new') === '1';
   var expect = params.get('expect') || '';
-  // THE 12 WORDS live in this variable only — from the mint's answer until the person has typed some of them
+  // THE WORDS (24 for a mint since 2026-12-05; an older identity has 12) live in this variable only — from the mint's answer until the person has typed some of them
   // back. Never in storage, never in the URL, never sent anywhere but back to this room for the check.
   var shown = null;
   // `again`: the person asked for another backup file after the gate was passed; `pendingNow`: the last state read
@@ -95,7 +95,7 @@
   // NOT FIVE EQUAL BUTTONS (2026-11-29: the page and the flow were confusing). The
   // identities on other archives are ONE card — “Use an identity from another archive” — and only once it is chosen
   // does the page list them, nested, in which exactly one is picked. For an archive never joined the screen opens on
-  // Mint (selected), that card, and “From my 12 words…”.
+  // Mint (selected), that card, and “From my recovery words…”.
   // SET ASIDE (2026-11-29): an identity minted here and never sent holds no seat. One click (and a confirm naming
   // it) retires it in the vault — its keys are KEPT — moves its room folder to .set-aside/, and clears the active
   // pointer if it named it. “Add from vault” in the identity switcher takes it back.
@@ -191,11 +191,11 @@
       else if (row.active) { if (NEVER_SENT[row.step]) defaultIsMint = true; else pre = r; }
     });
     var m = option('mint', null, 'Mint a new identity on ' + dep,
-                   'new keys, a new address · 12 words shown once on this page for you to write down');
+                   'new keys, a new address · 24 words shown once on this page for you to write down');
     option('wallet', null, 'Use my browser wallet',
            'the chain key stays in mnempass, polkadot.js or another Polkadot-style extension · the room never sees it');
     // FOUR PEERS (2026-11-29): the identities held here, Mint,
-    // an identity from ANOTHER archive (same address — its rows nest under it, and only under it), and the 12 words /
+    // an identity from ANOTHER archive (same address — its rows nest under it, and only under it), and the recovery words /
     // backup file. One selection at a time across all of them.
     var sub = $('have-list');
     sub.textContent = '';
@@ -210,7 +210,7 @@
                (row.backed_up ? ' · backed up' : ' · backup not recorded'), null, sub);
       });
     }
-    var words = option('words', null, 'From my 12 words, or my encrypted backup file',
+    var words = option('words', null, 'From my recovery words, or my encrypted backup file',
                        'brings back an identity you wrote down or saved; the room checks the chain seats it');
     if (fresh || (!w.held && !ident) || (defaultIsMint && !pre)) pre = m;
     if (params.get('restore') === '1' && !ident) pre = words;      // the switcher's “restore…” link
@@ -262,7 +262,7 @@
     } else if (c.kind === 'mint') {
       var n = (whoData.identities || []).length;
       will.textContent = 'A NEW identity will be minted for ' + dep + ' on this machine: new keys and a new address. ' +
-                         'Its 12 words are shown once on this page for you to write down; its keys go only to your ' +
+                         'Its 24 words are shown once on this page for you to write down; its keys go only to your ' +
                          'operator vault.' + (n ? ' This room already holds ' + n + ' here; this makes another, with a label of its own.' : '');
       go.textContent = 'Continue — mint a new identity';
     } else if (c.kind === 'wallet') {
@@ -272,7 +272,7 @@
                          'the wallet (two more approvals).';
       go.textContent = 'Continue — use my browser wallet';
     } else if (c.kind === 'words') {
-      will.textContent = 'Nothing new is minted. Continue opens a form for your 12 words (or your backup file, opened here ' +
+      will.textContent = 'Nothing new is minted. Continue opens a form for your recovery words — 12 or 24 (or your backup file, opened here ' +
                          'in your browser); the room checks that ' + dep + '’s chain seats that address before anything is kept.';
       go.textContent = 'Continue — bring back my identity';
     } else {
@@ -341,19 +341,29 @@
     if (p && p.catch) p.catch(function (e) { showError(String(e)); });
   });
 
-  // the check: a few of the words, each by its number. Positions come from the mint; after a reload (the words
-  // are gone from the page by then) the page picks its own — the server checks whichever positions it is sent.
-  var picked = null;     // chosen once per page, so a refresh never wipes words already typed
-  function pickPositions() {
-    if (picked) return picked;
-    var all = [];
-    for (var i = 1; i <= 12; i++) all.push(i);
-    for (var j = all.length - 1; j > 0; j--) {
-      var k = Math.floor(Math.random() * (j + 1)); var t = all[j]; all[j] = all[k]; all[k] = t;
+  // the check: a few of the words, each by its number. Positions come from the mint; after a reload (the words are
+  // gone from the page) the page picks its own across the phrase's count, which /state reports (`backup_words_n`).
+  // A phrase longer than 12 gets one position from each half, as the server requires — the second half of the paper
+  // is part of the backup too.
+  var FIRST_HALF = 12;
+  // chosen once per identity and count, so a refresh never wipes words already typed — and switching to an identity
+  // with another count (12 ↔ 24) picks afresh instead of asking for a word that phrase does not have
+  var picked = null, pickedFor = null;
+  function rand(lo, hi) { return lo + Math.floor(Math.random() * (hi - lo + 1)); }
+  function pickPositions(n, who) {
+    n = n || FIRST_HALF;
+    var key = (who || '') + '#' + n;
+    if (picked && pickedFor === key) return picked;
+    pickedFor = key;
+    var chosen = n > FIRST_HALF ? [rand(1, FIRST_HALF), rand(FIRST_HALF + 1, n)] : [];
+    while (chosen.length < 3) {
+      var p = rand(1, n);
+      if (chosen.indexOf(p) < 0) chosen.push(p);
     }
-    picked = all.slice(0, 3).sort(function (a, b) { return a - b; });
+    picked = chosen.sort(function (a, b) { return a - b; });
     return picked;
   }
+  var wordsN = null;     // the pending backup's word count, from /state — known after a reload too
   function renderChecks(positions) {
     var box = $('words-checks');
     if (!box) return;
@@ -376,7 +386,7 @@
   // down”, the backup-file alternative) into page 2 (the words gone from the page, a few asked for by number). After
   // a reload the words are no longer in this page at all, so only page 2 (and the file) can be shown.
   var written = false;
-  // THE TWO WAYS, EQUALS: the 12 words on paper, or the encrypted file. The radio says which panel is shown; the
+  // THE TWO WAYS, EQUALS: the words on paper, or the encrypted file. The radio says which panel is shown; the
   // words stay in memory either way until the backup is recorded, so switching back and forth loses nothing.
   function backupWay() { var r = document.querySelector('input[name=backup-way]:checked'); return r ? r.value : 'words'; }
   Array.prototype.forEach.call(document.querySelectorAll('input[name=backup-way]'), function (r) {
@@ -397,6 +407,14 @@
         var li = document.createElement('li'); li.textContent = w; list.appendChild(li);
       });
     }
+    // the count said on the page is the phrase's own (24 for a new mint, 12 for an older identity); unknown → no number
+    var n = shown ? shown.words.length : wordsN;
+    Array.prototype.forEach.call(document.querySelectorAll('.words-n'), function (el) {
+      el.textContent = n ? String(n) : '';
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.words-way'), function (el) {
+      el.textContent = n ? 'the ' + n : 'your recovery';
+    });
     once.hidden = !page1;
     check.hidden = page1;
     $('words-back').hidden = !shown;                     // only while the words are still in this page's memory
@@ -477,7 +495,7 @@
         $('backup-again-text').textContent = s.signer === 'extension'
           ? 'Your chain key is in your browser wallet. Optional: keep a copy of this room’s encryption key for it.'
           : 'This identity is backed up.';
-        // A WALLET IDENTITY has no 12 words here (the wallet holds its chain key): its backup is the file alone
+        // A WALLET IDENTITY has no recovery words here (the wallet holds its chain key): its backup is the file alone
         var wallet = s.signer === 'extension';
         if (wallet && backupWay() !== 'file') {
           var fr = document.querySelector('input[name=backup-way][value=file]');
@@ -490,8 +508,9 @@
         $('backup-again-cancel').hidden = !extra;
         if (extra) renderWords();
         if (s.minted && s.backup_pending) {
+          wordsN = s.backup_words_n || null;
           renderWords();
-          renderChecks(shown && shown.positions.length ? shown.positions : pickPositions());
+          renderChecks(shown && shown.positions.length ? shown.positions : pickPositions(wordsN, dep + '/' + ident));
         } else if (shown) {
           forgetWords();
         }
@@ -582,6 +601,58 @@
     return out;
   }
 
+  // WHAT THE INVITE BRINGS, BEFORE THE DEPOSIT (archivist A1; OAR room-layer plan R3): the lookup's `brings`, from
+  // the custodian's preview at the intake. One plain line per grant. Pure, so it is tested under node; the DOM is
+  // built with textContent only, since every word came from the intake.
+  function bringsLines(brings) {
+    var ACCESS = { write: 'write', read: 'read' };
+    var out = [];
+    if (!brings || typeof brings !== 'object') return out;
+    (Array.isArray(brings.projects) ? brings.projects : []).forEach(function (p) {
+      if (p && typeof p.project_id === 'string' && p.project_id) {
+        out.push('project ' + p.project_id + (typeof p.role === 'string' && p.role ? ' as ' + p.role : ''));
+      }
+    });
+    (Array.isArray(brings.books) ? brings.books : []).forEach(function (b) {
+      if (!b || typeof b.label !== 'string' || !b.label || !ACCESS[b.access]) return;
+      var ch = typeof b.channel === 'number' && b.channel > 0 ? ' (channel ' + b.channel + ')' : '';
+      out.push(b.label + ch + ' — ' + ACCESS[b.access]);
+    });
+    return out;
+  }
+
+  function showBrings(brings) {
+    var box = $('invite-brings');
+    if (!box) return;
+    box.textContent = '';
+    var lines = bringsLines(brings);
+    box.hidden = !lines.length;
+    if (!lines.length) return;
+    var head = document.createElement('p'); head.className = 'sub'; head.textContent = 'This invite brings:';
+    box.appendChild(head);
+    var ul = document.createElement('ul');
+    lines.forEach(function (l) { var li = document.createElement('li'); li.textContent = l; ul.appendChild(li); });
+    box.appendChild(ul);
+    var after = document.createElement('p'); after.className = 'note';
+    after.textContent = 'Your custodian still approves the request; once they do, these come with it.';
+    box.appendChild(after);
+  }
+
+  // A FRAGMENT INVITE LINK (D2): `/join#invite=<the intake link>`. A fragment is never sent to a server, so the
+  // token reaches no log and no URL the room serves. Pure: the intake link, or null when the fragment names none.
+  function inviteFromHash(hash) {
+    var h = String(hash || '').replace(/^#/, '');
+    if (h.indexOf('invite=') !== 0) return null;
+    var v = h.slice('invite='.length);
+    // an encoded link (`https%3A%2F%2F…`) is decoded; one put in as it is (`https://…`) is taken as it is, so a
+    // token's own percent-escapes are never decoded twice
+    if (v.indexOf('://') < 0) {
+      try { v = decodeURIComponent(v); } catch (e) { /* not percent-encoded: taken as it is */ }
+    }
+    v = v.trim();
+    return v || null;
+  }
+
   function showGrants(grants) {
     var box = $('grants');
     if (!box) return;
@@ -654,6 +725,7 @@
   function resetView() {
     gen += 1;
     dep = null; ident = null; fresh = false; whoData = null; choice = null; linkInfo = null;
+    picked = null; pickedFor = null; wordsN = null;
     again = false;            // a backup-file panel opened for one identity never opens itself for the next
     var wr = document.querySelector('input[name=backup-way][value=words]');   // the next identity starts on the words
     if (wr && !wr.checked) { wr.checked = true; wr.dispatchEvent(new Event('change')); }
@@ -661,6 +733,8 @@
     $('who').hidden = true; rescueSub(); $('who-list').textContent = '';
     $('dep-name').textContent = ''; $('dep-host').textContent = ''; $('dep-held').textContent = '';
     $('will-happen').textContent = '';
+    showBrings(null);
+    $('invite-ready').hidden = true;
     $('reuse-extra').hidden = true; $('reuse-ok').checked = false;
     $('have-list').hidden = true; $('have-list').textContent = ''; $('restore').hidden = true;
     $('file-saved').hidden = true;
@@ -726,12 +800,14 @@
         form.deployment.value = r.j.intake_name;      // the intake's own name, so an alias still files to it
       }
       linkInfo = r.j;
+      showBrings(r.j.brings);
       // never carried on: the archive opens with its default selected and waits for Continue
       return loadArchive(name);
     });
   }
-  $('load').addEventListener('click', function () {
-    var link = $('link').value.trim();
+  // one Load, whoever starts it: the button, or a fragment link the person confirmed. Not a `.click()` on the
+  // button, which does nothing while an earlier lookup still holds it disabled (that link would be dropped)
+  function loadLink(link) {
     resetView();
     if (!link) { showError('paste the archive\'s link, or pick an archive this room holds'); return; }
     // the URL named another archive (a resumed join): this link is a different choice
@@ -740,7 +816,8 @@
     history.replaceState(null, '', u.toString());
     window.busy.wrap($('load'), fromLink(link), { label: 'asking the intake…' })
       .catch(function (e) { showError(String(e)); });
-  });
+  }
+  $('load').addEventListener('click', function () { loadLink($('link').value.trim()); });
   function pickHeld(name, opts) {
     $('link').value = '';
     $('alias-row').hidden = true;
@@ -877,7 +954,7 @@
     });
   })();
 
-  // “I have my 12 words”: restore a seated identity, or — when the archive does not seat it — file an ordinary
+  // “I have my recovery words”: restore a seated identity, or — when the archive does not seat it — file an ordinary
   // join request with the same words. The typed words stay in the textarea only until the answer comes back.
   (function () {
     var form = $('restore-form');
@@ -894,7 +971,7 @@
     function keysToSend() {
       if (!fromFile()) {
         var w = form.words.value.trim();
-        if (!w) return Promise.reject(new Error('type your 12 words'));
+        if (!w) return Promise.reject(new Error('type your recovery words (12 or 24)'));
         return Promise.resolve({ words: w });
       }
       var f = form.file.files && form.file.files[0];
@@ -963,7 +1040,27 @@
   // a link from the switcher (“New identity…”) or a resumed join names its archive — and, when it names the
   // identity or asks for a new one, that choice too: shown selected and carried on. A bare `?archive=` only opens
   // the archive with its default selected, and waits for Continue.
-  if (params.get('archive')) {
+  // `/join#invite=<intake link>`: the fragment is read and CLEARED from the address bar at once, so a reload, a
+  // bookmark or a copied address never carries the token and never looks it up again. The link is put in the box
+  // and the page says WHICH HOST it would ask; the person presses "Look up this invite". It is never looked up on
+  // its own: any web page can open this room's /join with a fragment of its choosing, and an automatic lookup
+  // would make the room call a host that page chose. It wins over a `?archive=` in the same address.
+  function takeHash() {
+    var link = inviteFromHash(location.hash);
+    if (!link) return false;
+    history.replaceState(null, '', location.pathname + location.search);
+    resetView();
+    $('link').value = link;
+    var host = '';
+    try { host = new URL(link.indexOf('://') < 0 ? 'https://' + link : link).host; } catch (e) { host = ''; }
+    $('invite-host').textContent = host || 'the host in the link';
+    $('invite-ready').hidden = false;
+    $('invite-go').focus();
+    return true;
+  }
+  $('invite-go').addEventListener('click', function () { loadLink($('link').value.trim()); });
+  window.addEventListener('hashchange', takeHash);
+  if (!takeHash() && params.get('archive')) {
     pickHeld(params.get('archive'), { identity: ident, fresh: fresh });
   }
   press('register', '/register', 'unwrapping…');

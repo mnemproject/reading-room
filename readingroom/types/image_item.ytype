@@ -1,0 +1,57 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "image_item",
+  "label": "Image item",
+  "description": "A media item that is a still picture: a photo, an illustration, a poster. Inherits media_item; its files are held to one medium (every file is an image (image/*)), so the gate refuses a mismatched file. Plays in a image_gallery.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/media_item/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "properties": {
+      "files": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": [
+            "mime_type"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "The tree path of the media leaf in this book (the uploaded file's record), when the file has one."
+            },
+            "ypath": {
+              "type": "string",
+              "description": "The bytes in the book's store by content address (/<book>/files/blake3/…)."
+            },
+            "kuri": {
+              "type": "string",
+              "description": "blake3://<hash> of the bytes."
+            },
+            "name": {
+              "type": "string",
+              "description": "The file's name as the person knows it (track.mp3)."
+            },
+            "mime_type": {
+              "type": "string",
+              "pattern": "^image/"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "description": "The item's file(s), first is the one that plays; every one is an image (image/*). References, never copies: the bytes stay where they were uploaded."
+      }
+    }
+  }
+}

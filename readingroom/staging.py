@@ -56,6 +56,118 @@ _TEXT_MIMES = ("application/json", "application/xml", "application/yaml", "appli
 _TEXT_EXTS = (".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".vtt", ".srt",
               ".py", ".js", ".ts", ".html", ".css", ".xml", ".yobj", ".ytype", ".sh", ".ini", ".cfg", ".log")
 
+# GRAPH COVERAGE (E3; archivist entities plan C.5, skill mnem-graph-review). Every `.yobj` staged as an add is an
+# item, and an item with no `graph[]` edge asks for a second confirmation before the push. The ONE exemption the room
+# decides from the batch itself is a conversation record (it composes its own edges): its ytype is `conversation`
+# AND it sits at a conversation path (`conversation._PATH_RE`). Either alone is something a record can claim, so
+# neither alone exempts. Code is not counted because it is not `.yobj` (a codebook's files are plain leaves); a
+# `.yobj` under `/repo/` or `/worktrees/` is a record like any other.
+CONVERSATION_YTYPE = "/ytypes/conversation/"
+# ENTITY RECORDS are exempt too (2026-12-07: "Yes, exempt entities"), so a run can push the entities volume:
+# an entity is what other records link TO, and a place or a thing may rightly stand with no edge of its own. The same
+# rule as a conversation: the ytype AND the path of the entities layout (mnem-graph-review, plan B.2), each kind in
+# its own folder, so neither a declared type nor a folder alone dodges the gate.
+# STARS (room_star, readingroom/room.py): a starred book is one record in the principal book at `/lists/starred/<16 hex>.yobj`,
+# and the first star also files the folder's `list.yobj` marker. A star points AT a book (its `book` field), it is not
+# intake, and nobody links it. Exempt the same way: the ytype AND its layout path (a star type anywhere else, or a
+# photo at a star path, is an item like any other); the marker only as `/lists/starred/list.yobj` of ytype room_list.
+STAR_YTYPE = "/ytypes/room_star/"
+STAR_LIST_YTYPE = "/ytypes/room_list/"
+_STAR_PATH_RE = re.compile(r"/lists/starred/[0-9a-f]{16}\.yobj")
+_STAR_MARKER_PATH = "/lists/starred/list.yobj"
+# A CLEANUP ANSWER (Q12, actants design §3; readingroom/cleanup.py): this machine's signed `key_cleanup_done`, a PUBLIC
+# leaf in its own principal book at `/cleanup/done/<command_id>.yobj`. It answers a custodian's command, links nothing
+# and nobody links it. Exempt the same way: the ytype AND the path.
+CLEANUP_DONE_YTYPE = "/ytypes/key_cleanup_done/"
+_CLEANUP_DONE_PATH_RE = re.compile(r"/cleanup/done/[A-Za-z0-9-]{1,128}\.yobj")
+_HEX2 = r"[0-9a-f]{2}"
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+ENTITY_LAYOUT = {
+    "/ytypes/entity_individual/": re.compile(rf"/people/(?P<aa>{_HEX2})/(?P<u>{_UUID})\.yobj"),
+    "/ytypes/entity_institution/": re.compile(rf"/organisations/(?P<aa>{_HEX2})/(?P<u>{_UUID})\.yobj"),
+    "/ytypes/location/": re.compile(rf"/places/(?P<aa>{_HEX2})/(?P<u>{_UUID})\.yobj"),
+    "/ytypes/thing/": re.compile(rf"/things/(?P<aa>{_HEX2})/(?P<u>{_UUID})\.yobj"),
+    "/ytypes/event/": re.compile(r"/events/[0-9]{4}/[0-9]{2}/[0-9]{2}/[a-z0-9][a-z0-9-]{0,127}\.yobj"),
+}
+
+
+class UnlinkedItems(JoinError):
+    """The soft gate (C.5): the batch holds items with no edges and the push named no second confirmation for exactly
+    those items. Not a refusal of the batch: the same push with `confirm_unlinked` naming them goes through."""
+
+    def __init__(self, message: str, coverage: dict):
+        super().__init__(message)
+        self.coverage = coverage
+
+    def payload(self) -> dict:
+        return {"error": str(self), "needs": "confirm_unlinked", "unlinked": self.coverage["unlinked"],
+                "coverage": self.coverage}
+
+
+class WaitingTargets(JoinError):
+    """No edge to nothing (C.3): the batch holds edges that point at records not pushed yet, staged for deletion, or not
+    there. A refusal no confirmation lifts. It carries the coverage, so a script reads `needs: waiting_targets` and the
+    `waiting_targets` themselves instead of parsing the message."""
+
+    def __init__(self, message: str, coverage: dict):
+        super().__init__(message)
+        self.coverage = coverage
+
+    def payload(self) -> dict:
+        return {"error": str(self), "needs": "waiting_targets", "waiting_targets": self.coverage["waiting_targets"],
+                "coverage": self.coverage}
+
+
+def graph_exempt_kind(path: str, ytype: Optional[str]) -> Optional[str]:
+    """"conversation", "entity", "star", "cleanup", or None. Each needs the declared ytype AND the path that ytype lives at."""
+    from .conversation import _PATH_RE
+    if not isinstance(path, str) or not isinstance(ytype, str):
+        return None
+    if ytype == CONVERSATION_YTYPE and _PATH_RE.fullmatch(path):
+        return "conversation"
+    if ytype == CLEANUP_DONE_YTYPE and _CLEANUP_DONE_PATH_RE.fullmatch(path):
+        return "cleanup"
+    if (ytype == STAR_YTYPE and _STAR_PATH_RE.fullmatch(path)) or \
+            (ytype == STAR_LIST_YTYPE and path == _STAR_MARKER_PATH):
+        return "star"
+    rx = ENTITY_LAYOUT.get(ytype)
+    m = rx.fullmatch(path) if rx else None
+    if m and (m.groupdict().get("aa") is None or m.group("u").startswith(m.group("aa"))):
+        return "entity"
+    return None
+
+
+def is_graph_exempt(path: str, ytype: Optional[str]) -> bool:
+    return graph_exempt_kind(path, ytype) is not None
+
+
+def coverage_of(rows, exempt_paths=()) -> dict:
+    """`rows`: (path, record-or-None) for each staged ADD of a `.yobj`. A record that cannot be read back counts as an
+    item with no edges (unknown is never read as linked). The line is the one the plan names:
+    "35 items, 112 edges, 0 items with none"."""
+    items = edges = exempt = 0
+    unlinked: list = []
+    kinds: dict = {}
+    exempt_paths = set(exempt_paths or ())
+    for path, record in rows:
+        ytype = record.get("ytype") if isinstance(record, dict) else None
+        kind = "named" if path in exempt_paths else graph_exempt_kind(path, ytype)
+        if kind:
+            exempt += 1
+            kinds[kind] = kinds.get(kind, 0) + 1
+            continue
+        items += 1
+        n = len(record.get("graph") or []) if isinstance(record, dict) and isinstance(record.get("graph"), list) else 0
+        edges += n
+        if not n:
+            unlinked.append(path)
+    line = f"{items} item{'s' if items != 1 else ''}, {edges} edge{'s' if edges != 1 else ''}, " \
+           f"{len(unlinked)} item{'s' if len(unlinked) != 1 else ''} with none"
+    if kinds:
+        line += "; " + ", ".join(f"{n} exempt ({k})" for k, n in sorted(kinds.items()))
+    return {"items": items, "edges": edges, "with_edges": items - len(unlinked), "without_edges": len(unlinked),
+            "unlinked": sorted(unlinked), "exempt": exempt, "exempt_kinds": kinds, "line": line}
+
 
 def _looks_textual(mime: str, name: str, head: bytes) -> bool:
     """Text when the type or extension says so and the bytes agree (no NUL), or when an untyped blob is clean
@@ -171,12 +283,21 @@ def record_dest(folder: str, filename: str, keep_case: bool = False) -> str:
 PLAIN_FILE_MAX = 32 * 1024 * 1024
 _SEGMENT_OK = re.compile(r"[A-Za-z0-9._@+=-]+")
 _WORKTREE = re.compile(r"/worktrees/[A-Za-z0-9._@+=-]+/")
+#: A tap's SHELF-RECORD BUNDLE (the archivist's `physical.shelf_filing.bundle_path`): one JSON file per disk
+#: series, sealed in the operator's OWN principal book, which the custodian's toolbox reads when it fulfils a
+#: `file_shelf_records` request. Exactly this shape and nothing else outside a worktree.
+_SHELF_BUNDLE = re.compile(r"/shelf-records/[A-Z]{3}-S[1-9][0-9]*\.json")
+#: A person's own proposed change to their directory identity (`content.directory_identity.PROPOSAL_PATH`): a plain
+#: JSON file sealed in THEIR principal book, which the custodian's `update_whoami` reads and hashes. Staged ONLY by
+#: `stage_identity_proposal` (readingroom/directory_profile.py), never through `stage_file` (the API, the app bridge).
+IDENTITY_PROPOSAL = "/identity.proposed.json"
 
 
 def plain_file_path(path: str) -> str:
     """The exact book path a PLAIN file is staged at (`stage_file`): a file in a code book's working copy,
-    `/worktrees/<branch>/…`, a leaf of raw bytes at its own path as kilai's `file` writes it. Refused: anything
-    outside a worktree, an empty / `.` / `..` segment, a character outside a conservative set (no control
+    `/worktrees/<branch>/…`, a leaf of raw bytes at its own path as kilai's `file` writes it — or a tap's
+    shelf-record bundle, `/shelf-records/<SID>.json` (`ops/shelf.py file --stage`). Refused: anything
+    outside a worktree but that bundle, an empty / `.` / `..` segment, a character outside a conservative set (no control
     characters: every segment must match whole), a `.git` segment in any case (git's own rule: a checkout
     must never be handed git configuration), and a `.yobj` in any case (a record goes through upload or edit,
     where it is validated)."""
@@ -189,8 +310,11 @@ def plain_file_path(path: str) -> str:
             raise JoinError(f"{p!r}: every segment is a plain name (letters, digits, . _ @ + = -), never empty, . or ..")
         if s.lower() == ".git":
             raise JoinError(f"{p}: a .git folder is never written into a working copy")
+    if _SHELF_BUNDLE.fullmatch(p):
+        return p
     if not _WORKTREE.match(p) or len(segs) < 3:
-        raise JoinError(f"{p}: plain files are a code book's working copy, under /worktrees/<branch>/")
+        raise JoinError(f"{p}: plain files are a code book's working copy, under /worktrees/<branch>/ "
+                        f"(or a tap's shelf-record bundle, /shelf-records/<SID>.json)")
     if p.lower().endswith(".yobj"):
         raise JoinError(f"{p} is a record: upload or edit it, where it is validated against its type")
     return p
@@ -213,11 +337,21 @@ class StagingService:
         # callables (archive, book) that may refuse an approve with a JoinError: a lane that keeps its own staged
         # work in a book (the NFT mint signs chain calls BEFORE its commit) says "not through the plain push"
         self.approve_guards: list = []
+        # checks of the WHOLE batch as it will land, run under the stage lock before anything is signed (the media
+        # lists' one-type rule: readingroom/media_lists.py check_batch). Each raises JoinError to refuse the push.
+        self.batch_checks: list = []
+        # checks of ONE record at write time, `(archive, book, path, record)`, run under the stage lock for every record
+        # staged here, whatever route it came from (the market's channel and listing rules: readingroom/market.py).
+        # Each raises JoinError to refuse the write.
+        self.write_checks: list = []
+        #: `(archive, book) -> [path…]`: paths where an installed APP's staged change sits in this book's batch (the app
+        #: bridge, readingroom/app_pushes.py). A caller that pins no actions cannot approve a batch holding them.
+        self.app_owned_check = None
 
     # ------------------------------------------------------------- plumbing
 
     def _kilai_ops(self):
-        return archivist.ops_module("kilai")
+        return archivist.core_ops("kilai")
 
     def stage_lock(self, archive: str, book: str):
         """The per-book staging lock (re-entrant): every read-modify-write over the pending
@@ -310,9 +444,64 @@ class StagingService:
         other staged change: nothing reaches the chain until the person approves the batch. Refused at the
         door, never at approve: a path where a folder is (anchored, or one a staged file would make), and a
         path under a file (anchored and not staged away, or staged) — a tree may not hold both."""
+        return self._stage_plain(archive, book, plain_file_path(path), data)
+
+    def stage_identity_proposal(self, archive: str, book: str, data: bytes) -> dict:
+        """Stage the person's identity proposal at `/identity.proposed.json` — in their PRINCIPAL book only. Not
+        reachable through `stage_file` (no route or app can put a proposal there)."""
+        pb = self.books.principal_book(archive) or {}
+        if not pb.get("book") or pb["book"] != book:
+            raise JoinError(f"{IDENTITY_PROPOSAL} is staged only in your principal book")
+        return self._stage_plain(archive, book, IDENTITY_PROPOSAL, data)
+
+    def stage_machine_bundle(self, archive: str, book: str, path: str, data: bytes) -> dict:
+        """Stage the person's machine bundle (`register_machine`) or address bundle (`add_machine_address`) at its
+        fixed path (`content.directory_machine`) — in their PRINCIPAL book only, and only at those two path shapes.
+        Not reachable through `stage_file`."""
+        from content import directory_machine as dm
+        pb = self.books.principal_book(archive) or {}
+        if not pb.get("book") or pb["book"] != book:
+            raise JoinError("a machine bundle is staged only in your principal book")
+        if not (dm.machine_of_bundle_path(path) or dm.machine_of_address_bundle_path(path)):
+            raise JoinError(f"{path} is not a machine bundle path")
+        return self._stage_plain(archive, book, path, data)
+
+    def stage_cleanup_done(self, archive: str, book: str, path: str, data: bytes) -> dict:
+        """Stage this machine's signed answer to a cleanup command (`readingroom.cleanup`) at
+        `/cleanup/done/<command_id>.yobj` in its PRINCIPAL book only, as a PUBLIC leaf: the custodian reads the answer
+        raw (`Databook.read_public`), as the command itself was delivered. Validated against the shared book-local
+        type (`content.key_cleanup.KEY_CLEANUP_DONE_TYPE_DOC`) before a byte is stored. Nothing reaches the chain until
+        the person pushes the batch. Not reachable through `stage_file`."""
+        from content.action_log import ActionLog
+        from content.cascade import normalize_path
+        from content.key_cleanup import KEY_CLEANUP_DONE_TYPE_DOC
+        from mnem_core.schema import _load, ytype_name
+        pb = self.books.principal_book(archive) or {}
+        if not pb.get("book") or pb["book"] != book:
+            raise JoinError("a cleanup answer is staged only in your principal book")
+        if not _CLEANUP_DONE_PATH_RE.fullmatch(path or ""):
+            raise JoinError(f"{path} is not a cleanup answer path")
+        if len(data) > PLAIN_FILE_MAX:
+            raise JoinError(f"{path}: too large for a cleanup answer")
+
+        def load(name: str) -> dict:
+            return KEY_CLEANUP_DONE_TYPE_DOC if ytype_name(name) == "key_cleanup_done" else _load(ytype_name(name))
+
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            p = normalize_path(path)
+            data, ytype, facts = _call(kl._validated_record_facts, p, data, CLEANUP_DONE_YTYPE, load)
+            with kl.staged_writes() as wb:         # durable at origin before the action is recorded
+                kuri = wb.archiver.archive(data, wb.channel_id, key=kl.key, public=True)
+            action = ActionLog().record_add(p, leaf_kuri=kuri, ytype=ytype, size=len(data), content_kuri=kuri,
+                                            recorded_at=_now(), facts=facts)
+            kl.pending_log.actions = [a for a in kl.pending_log.actions if a.path != p] + [action]
+            self._save(archive, book, kl)
+            return {"paths": [p], "kuri": kuri, "size": len(data), "public": True}
+
+    def _stage_plain(self, archive: str, book: str, dest: str, data: bytes) -> dict:
         from content import navigate
         from content.action_log import ADD, DELETE
-        dest = plain_file_path(path)
         self._refuse_qrcards_case(dest)
         self._refuse_locked_card(archive, book, dest)
         if len(data) > PLAIN_FILE_MAX:
@@ -473,6 +662,11 @@ class StagingService:
             # an uploaded `.yobj` IS a record (an import): it stages at its own path and kilai's gate
             # validates it against its ytype (book-local first, then yettagam); invalid bytes are a
             # refusal, never sealed
+            try:
+                imported = json.loads(data)
+            except ValueError:
+                imported = None                    # not JSON: kilai's gate says so
+            self._check_typed_list(archive, book, dest, imported)
             if derivatives:
                 # a record that HOLDS files by address: every blob (and chunk) it names rides the add
                 kuris, held = self._expand_derivatives(archive, book, derivatives)
@@ -620,7 +814,8 @@ class StagingService:
         downgrade. A newer MINOR/PATCH replaces an older one staged in this batch. A book copy whose
         `$version` is undeclared or unparseable counts as the oldest, and is upgraded (the archivist's
         `book_local_types._semver` rule)."""
-        from content.book_local_types import _semver, _version_declared, local_type_path
+        # private names come from mnem-core itself: `content.book_local_types` re-exports only `_semver` of them
+        from mnem_core.book_local_types import _semver, _version_declared, local_type_path
         from content.schema import available
         from content.tree import canonical_json
 
@@ -631,7 +826,11 @@ class StagingService:
         if not isinstance(doc, dict) or doc.get("name") != name or doc.get("$role") != "type-definition":
             raise JoinError("the type doc must be a type-definition whose `name` is the one given")
         from .presentations import TYPE_NAMES as DECK_TYPES
-        if name in BOOKMARK_TYPES or name in DECK_TYPES or name in (CARD_TYPE_NAME, "ytype") or available(name):
+        from .lists import LIST_TYPE_NAME
+        from .room import STAR_TYPE_NAME
+        if (name in BOOKMARK_TYPES or name in DECK_TYPES
+                or name in (CARD_TYPE_NAME, LIST_TYPE_NAME, STAR_TYPE_NAME, "ytype")
+                or available(name)):
             raise JoinError(f"`{name}` is a shipped or global type; a book-local type may not shadow it — "
                             f"pick another name")
         inherits = doc.get("inherits_from")
@@ -692,6 +891,16 @@ class StagingService:
             self._save(archive, book, kl)
         return {"path": path, "staged": True}
 
+    def _check_typed_list(self, archive: str, book: str, path: str, record) -> None:
+        """A media list holds items of ONE yType (readingroom/media_lists.py, design §11b): every record staged
+        through this service meets the rule here, at write time, whatever route or UI it came from — a media type
+        spelled any way but `/ytypes/<name>/` is refused, and a book-local type that inherits a list kind is a
+        list. The batch is checked again at /approve (`batch_checks`). Callers hold the stage lock."""
+        from .media_lists import check_write
+        check_write(self, archive, book, path, record)
+        for check in self.write_checks:
+            check(archive, book, path, record)
+
     def edit_record(self, archive: str, book: str, path: str, record: dict) -> dict:
         """Re-stage a mutated record at the SAME path (an edit = a new immutable leaf).
         The ytype gate is KILAI's (`KilaiLocal.stage` validates every `.yobj` against its declared
@@ -708,6 +917,7 @@ class StagingService:
         self._refuse_qrcards_case(path)
         with self.stage_lock(archive, book):
             self._refuse_locked_card(archive, book, path)
+            self._check_typed_list(archive, book, path, record)
             kl, _ = self._kl(archive, book)
             # restage_record is kilai's EDIT: it carries the source statistics (the media + thumbnail
             # bytes the leaf holds by address) and re-names the blobs, so a rename of a 4 MB picture's
@@ -715,6 +925,58 @@ class StagingService:
             _call(kl.restage_record, path, canonical_json(record).encode(), recorded_at=_now())
             self._save(archive, book, kl)
         return {"path": path}
+
+    def edit_records(self, archive: str, book: str, items: list) -> dict:
+        """Re-stage MANY records at their own paths under ONE stage lock and ONE save, all or nothing (E3).
+
+        `items` is a list of `(path, record)`. Every record is checked before any is written (the path's one
+        spelling, `.yobj`, a declared ytype, a locked card, no path twice); then each goes through kilai's own
+        gate (`restage_record`, the same one `edit_record` uses). The first refusal puts the pending log back
+        exactly as it was and saves nothing, so a batch is never half-staged: the refusal names the record and
+        says nothing was staged. Blobs a refused record had already sealed stay in the store by address,
+        unreferenced, which is what the store is for.
+
+        A caller that reads the records it edits must read them under `stage_lock` too (the lock is re-entrant):
+        `GraphService.restage_batch` does, so an edge added in another tab between the read and the write waits
+        for the batch instead of being lost."""
+        from content.cascade import normalize_path
+        from content.tree import canonical_json
+
+        if not isinstance(items, list) or not items:
+            raise JoinError("a batch re-stage names at least one record")
+        checked, seen = [], set()
+        for path, record in items:
+            path = normalize_path(self._canonical(path, "record path", folder_ok=True))
+            if not isinstance(record, dict) or not record.get("ytype"):
+                raise JoinError(f"{path}: the record has no ytype — every yObj declares one; nothing was staged")
+            if not path.endswith(".yobj"):
+                raise JoinError(f"{path}: a record is staged at a `.yobj` path; nothing was staged")
+            if path in seen:
+                raise JoinError(f"{path} is named twice in one batch; nothing was staged")
+            seen.add(path)
+            self._refuse_qrcards_case(path)
+            checked.append((path, canonical_json(record).encode()))
+        with self.stage_lock(archive, book):
+            for path, _ in checked:
+                self._refuse_locked_card(archive, book, path)
+            for path, record in items:
+                self._check_typed_list(archive, book, normalize_path(self._canonical(path, "record path",
+                                                                                     folder_ok=True)), record)
+            kl, _ = self._kl(archive, book)
+            before = list(kl.pending_log.actions)
+            try:
+                for path, data in checked:
+                    try:
+                        _call(kl.restage_record, path, data, recorded_at=_now())
+                    except JoinError as e:
+                        raise JoinError(f"{path}: {e} — nothing in this batch was staged") from e
+                # INSIDE the rollback: a save that fails must not leave the batch in memory for the next write
+                # to save under someone else's action
+                self._save(archive, book, kl)
+            except BaseException:
+                kl.pending_log.actions = before          # all or nothing: the log as it was, unsaved
+                raise
+        return {"paths": [p for p, _ in checked], "count": len(checked)}
 
     def delete(self, archive: str, book: str, path: str) -> dict:
         from .qrcard import refuse_whole_folder
@@ -771,8 +1033,9 @@ class StagingService:
     def move(self, archive: str, book: str, src: str, dst: str, *, keep_case: bool = True,
              copy: bool = False) -> dict:
         """Move a record (or a folder, recursively — every leaf under it) from `src` to `dst` WITHOUT
-        re-uploading: each record's bytes are staged at the new path unchanged, so its `source.ypath` /
-        `thumbnail.ypath` still name the same sealed blobs, and the old path is retired. Nothing anchors
+        re-uploading: each record is staged at the new path with the same bytes, so its `source.ypath` /
+        `thumbnail.ypath` still name the same sealed blobs (the one change: a plain-path `graph[]` edge to a record
+        that moves with it is re-pointed to its new path), and the old path is retired. Nothing anchors
         until approval; the review shows an add at each new path and a removal at each old one.
 
         Refused: a `src` or `dst` that is not a simple path (an empty, `.` or `..` segment — refused, never
@@ -913,6 +1176,13 @@ class StagingService:
                     # re-reads the live root and could subtract one tree's record from another tree's item
                     held = max(0, int(child.size or 0) - len(data))
                     ytype = child.ytype or None          # a plain file keeps the ytype it was filed under
+                if not copy and new.endswith(".yobj"):
+                    # a MOVE re-points the plain-path edges of the records it moves that name a record moved with
+                    # them (a record linking to its sibling in the same folder): the old path is retired, so the edge
+                    # would point at nothing. ONLY records that really land at the new path: a sibling staged for
+                    # deletion is not among `leaves`, its edge keeps the old path and the gate still refuses it.
+                    # A copy keeps them (they still name the originals, which stay).
+                    data = self._repoint_moved_edges(data, {q: dst + q[len(src):] for q in leaves})
                 restore = False
                 if not copy and new in at_dst and kind_of(new) == DELETE:
                     # A→B→A: the leaf going back is the one this batch retired — drop the delete, stage nothing
@@ -952,11 +1222,38 @@ class StagingService:
                     else:                     # only ever staged: the undo is to drop it, not to delete it
                         kl.pending_log.actions = [x for x in kl.pending_log.actions if x.path != old]
                     moved.append({"from": old, "to": new, **({"restored": True} if restore else {})})
+                self._save(archive, book, kl)      # inside the rollback: a failed save leaves nothing in memory
             except BaseException:
                 kl.pending_log.actions = before
                 raise
-            self._save(archive, book, kl)
         return {"src": src, "dst": dst, ("copied" if copy else "moved"): moved}
+
+    @staticmethod
+    def _repoint_moved_edges(record: bytes, moved: dict) -> bytes:
+        """`record` with each `graph[]` edge whose plain-path `yobj` names a record in `moved` ({old path: new path},
+        the leaves a move really lands) re-pointed to its new path; the bytes unchanged when no edge does (or the
+        record is not a JSON object). An edge to anything else, even under the moved folder, is left as it is."""
+        from content.cascade import normalize_path
+        from content.tree import canonical_json
+        try:
+            rec = json.loads(record)
+        except (ValueError, UnicodeDecodeError):
+            return record
+        edges = rec.get("graph") if isinstance(rec, dict) else None
+        if not isinstance(edges, list):
+            return record
+        changed = False
+        for e in edges:
+            t = e.get("yobj") if isinstance(e, dict) else None
+            if isinstance(t, str) and t.startswith("/"):
+                try:
+                    new = moved.get(normalize_path(t))
+                except Exception:  # noqa: BLE001 — a path that does not normalise names nothing moved
+                    new = None
+                if new:
+                    e["yobj"] = new
+                    changed = True
+        return canonical_json(rec).encode() if changed else record
 
     @staticmethod
     def _edges_of(record: bytes) -> list:
@@ -1016,6 +1313,11 @@ class StagingService:
                 row["change"] = "removed"
             rows.append(row)
         return {"rows": rows, "count": len(rows), "total_bytes": total,
+                # graph coverage (E3, C.5): the line the sheet shows and the soft gate in `approve` keys on
+                "coverage": self._coverage_with_waiting(archive, book,
+                                                        [(r["path"], r.get("record")) for r in rows
+                                                         if r["kind"] == "add" and r["path"].endswith(".yobj")],
+                                                        kl=kl),
                 "message": ops.load_pending_message(self._dep_dir(archive, book)),
                 # the fork's last OBSERVED origin root (the push re-reads the live root
                 # inside its rebase loop — this is context, not the pin)
@@ -1158,6 +1460,196 @@ class StagingService:
         except Exception:  # noqa: BLE001 — unknown structure reads as new
             return False
 
+    #: How long `waiting_targets` waits for ANOTHER book's stage lock (once per book per call) before reading its
+    #: pending log without it.
+    OTHER_BOOK_LOCK_WAIT = 2.0
+
+    #: What each kind of waiting target asks the person to do (the sheet's line and the refusal both say it).
+    WAITING_FIX = {"staged, not pushed": "push that book first",
+                   "staged for deletion there": "unstage the deletion there, or drop the edge",
+                   "deletion not pushed there": "push that book first",
+                   "staged for deletion in this batch": "unstage the deletion, drop the edge, or (if it was moved) point it at the new path",
+                   "not in that book": "drop the edge, or point it at a record that is there",
+                   "not in this book": "drop the edge, or point it at a record that is there",
+                   "could not be read": "try again when that book opens; nothing can be checked until then"}
+
+    def _pending_actions(self, archive: str, book: str, kl) -> list:
+        """Another book's staged actions, READ ONLY: its in-memory log when it holds one, else a copy loaded from
+        disk into a local. Never `_kl`, which assigns a loaded log to `kl.pending_log` when the in-memory one is
+        empty: read between a push clearing that log and saving it, it would put the pushed batch back."""
+        if kl.pending_log.actions:
+            return list(kl.pending_log.actions)
+        return list(self._kilai_ops().load_pending_log(self._dep_dir(archive, book)).actions)
+
+    #: `ctx["live"]` when the live root could not be read: every target of that book that nothing staged decides
+    #: answers `unknown` at once, so a relay that hangs is waited for once per book per call, not once per target.
+    _LIVE_FAILED = "live root unreadable"
+
+    @staticmethod
+    def _staged_state(actions, tp: str) -> str:
+        """`deleted` when the last staged action at `tp` or above it is a deletion, else `anchored` (read: not
+        refused). For an edge that is checked only against this batch (a same-book edge stored as a plain path)."""
+        last = None
+        for a in actions:
+            if a.path == tp or tp.startswith(a.path.rstrip("/") + "/"):
+                last = a.kind
+        return "deleted" if last is not None and last != "add" else "anchored"
+
+    @classmethod
+    def _target_state(cls, actions, kl, tp: str, ctx: dict) -> str:
+        """Where `tp` stands in one book: `deleted` (the last staged action at it or above it is a deletion),
+        `anchored` (origin holds it as a leaf or a folder, so a staged add at it is an edit), `added` (not at origin,
+        and staged as an add, or a folder this batch makes by staging under it), `absent`, or `unknown` (nothing
+        staged at it and origin unreadable).
+
+        Origin is read at the LIVE root (`_origin_root()`, once per book per call, kept in `ctx`), never at the
+        worktree's `known_root` alone: that moves only when this room pushes the book, so a record another writer
+        pushed (a teammate, another machine, the concierge, the CLI) is absent at it and there at the live root, and
+        one another writer DELETED is still there at it and gone at the live root. A live root that cannot be read
+        is remembered in `ctx` and answers `unknown` for the book's remaining targets."""
+        from content import navigate
+        last = None
+        under = False
+        for a in actions:
+            if a.path == tp or tp.startswith(a.path.rstrip("/") + "/"):
+                last = a.kind
+            elif a.kind == "add" and a.path.startswith(tp.rstrip("/") + "/"):
+                under = True
+        if last is not None and last != "add":
+            return "deleted"
+        cache = ctx.setdefault("cache", {})
+        try:
+            if "live" not in ctx:
+                try:
+                    ctx["live"] = kl._origin_root()
+                except Exception:  # noqa: BLE001 — an origin that cannot be read says nothing either way
+                    ctx["live"] = cls._LIVE_FAILED
+            if ctx["live"] == cls._LIVE_FAILED:
+                kind = "unknown"
+            else:
+                root = ctx["live"] or kl.origin.known_root          # an empty live root: the last root this room saw
+                kind = navigate.classify(kl._proxy_store(), root, tp, cache=cache)[0] if root else "absent"
+        except Exception:  # noqa: BLE001 — a root whose tree cannot be read says nothing either way
+            kind = "unknown"
+        if kind in ("leaf", "folder"):
+            return "anchored"                   # there; a staged add at it is an edit, which never removes it
+        if last == "add" or under:
+            return "added"
+        return kind if kind == "unknown" else "absent"
+
+    def waiting_targets(self, archive: str, book: str, rows, kl=None) -> list:
+        """Edges in `rows` ((path, record) of this batch of `book`) whose metarium:// target is not a record that is
+        there, in a book this room holds: staged in ANOTHER book and not pushed there yet (pushing this book first
+        would land an edge pointing at nothing; entities are pushed FIRST), staged for deletion (there or in this
+        batch), or neither anchored nor staged as an add (it was deleted, or never was). Graph review C.3: "an edge
+        points at a record that exists, or one staged in the same push", so a target staged as an add in THIS batch
+        is not waiting (a conversation's rel:creates edge to its own .cast). THIS book is decided the way
+        `graph._edge_target` decides it, by chain genesis + channel, never by which archive `locate` finds.
+
+        Read-only. Each other book is read ONCE per call, for all its targets: under its stage lock when that lock is
+        free within `OTHER_BOOK_LOCK_WAIT`, otherwise without it (a possibly stale read). Two pushes, of X linking to
+        Y and of Y linking to X, each hold their own book's lock while they check, and waiting on each other's would
+        deadlock them. A book that cannot be opened is reported (`could not be read`), never fails the sheet."""
+        from content.cascade import normalize_path
+
+        from .conversation import ConversationError, parse_uri
+        from .metarium import MetariumService
+        here_genesis = (self.books.join.join_response(archive) or {}).get("genesis")
+        try:
+            here_channel = int(self.books.coords(archive, book)["channel"])
+        except (JoinError, KeyError, TypeError, ValueError):
+            here_channel = None
+        located: dict = {}
+        edges: list = []          # (from path, target, where, here, normalised path, is a conversation log, plain path)
+        for path, record in rows:
+            # a CONVERSATION record is a log: its edges name what the session acted on, and a record it deleted (or
+            # staged and dropped) is still what it acted on. It is held only for what the push order can still
+            # change (a target staged in another book and not pushed there, added or deleted), never for a target
+            # that is not there, nor for one deleted in its own batch.
+            log = graph_exempt_kind(path, record.get("ytype") if isinstance(record, dict) else None) == "conversation"
+            for e in (record.get("graph") or []) if isinstance(record, dict) else []:
+                target = e.get("yobj") if isinstance(e, dict) else None
+                if isinstance(target, str) and target.startswith("/"):
+                    # a SAME-BOOK edge is stored as a plain path (graph/batch). Only a deletion staged in this very
+                    # batch is checked for it (see `plain` below): older records may hold plain edges that point at
+                    # nothing, and refusing every one of them would hold pushes that never touched them
+                    try:
+                        tp_plain = normalize_path(target)
+                    except Exception:  # noqa: BLE001 — a path that does not normalise is not checked here
+                        continue
+                    edges.append((path, target, {"archive": archive, "book": book, "label": None}, True, tp_plain,
+                                  log, True))
+                    continue
+                if not isinstance(target, str) or not target.startswith("metarium://"):
+                    continue
+                try:
+                    parts = parse_uri(target)
+                except ConversationError:
+                    continue
+                here = here_genesis == parts["genesis"] and here_channel == parts["channel"]
+                if here:
+                    where = {"archive": archive, "book": book, "label": None}
+                else:
+                    key = (parts["genesis"], parts["channel"])
+                    if key not in located:
+                        try:
+                            located[key] = MetariumService(self.books, None).locate(*key)
+                        except JoinError:
+                            located[key] = None  # a book this room does not hold: nothing it can say about it
+                    where = located[key]
+                    if not where:
+                        continue
+                edges.append((path, target, where, here, normalize_path(parts["path"]), log, False))
+
+        states: dict = {}          # ((archive, book), path) -> state
+        by_book: dict = {}
+        origin_needed = {(e[2]["archive"], e[2]["book"], e[4]) for e in edges if not e[6]}
+        for _f, _t, where, here, tp, _l, _p in edges:
+            by_book.setdefault((where["archive"], where["book"], here), set()).add(tp)
+        for (a_, b_, here), paths in by_book.items():
+            ctx: dict = {}
+            if here:
+                k = kl if kl is not None else self._kl(archive, book)[0]
+                for tp in paths:
+                    if (a_, b_, tp) in origin_needed:
+                        states[((a_, b_), tp)] = self._target_state(k.pending_log.actions, k, tp, ctx)
+                    else:      # only plain-path edges name it: a staged deletion is all that is checked, no chain read
+                        states[((a_, b_), tp)] = self._staged_state(k.pending_log.actions, tp)
+                continue
+            lock = self.stage_lock(a_, b_)
+            held = lock.acquire(timeout=self.OTHER_BOOK_LOCK_WAIT)
+            try:
+                try:
+                    k2 = self.books.worktree(a_, b_)[0]
+                    actions = self._pending_actions(a_, b_, k2)
+                except Exception:  # noqa: BLE001 — another book that will not open never fails THIS book's sheet
+                    k2 = None
+                for tp in paths:
+                    states[((a_, b_), tp)] = ("unreadable" if k2 is None
+                                              else self._target_state(actions, k2, tp, ctx))
+            finally:
+                if held:
+                    lock.release()
+
+        out = []
+        for path, target, where, here, tp, log, plain in edges:
+            st = states[((where["archive"], where["book"]), tp)]
+            if st == "anchored" or (st == "added" and here):
+                continue
+            if plain and st != "deleted":
+                continue
+            if log and (st in ("absent", "unknown") or (st == "deleted" and here)):
+                continue
+            why = {"added": "staged, not pushed",
+                   "deleted": ("staged for deletion in this batch" if here else
+                               "deletion not pushed there" if log else "staged for deletion there"),
+                   "absent": "not in this book" if here else "not in that book",
+                   "unknown": "could not be read", "unreadable": "could not be read"}[st]
+            out.append({"from": path, "target": target, "archive": where["archive"], "book": where["book"],
+                        "book_label": "this book" if here else where.get("label"),
+                        "why": why, "fix": self.WAITING_FIX[why]})
+        return out
+
     def _staged_record(self, kl, content_kuri: str):
         """The staged yObj's JSON for the advanced view — the staged blob is already
         durable in the store (write-through at stage time); unseal it with the book key
@@ -1168,15 +1660,76 @@ class StagingService:
             from content.archiver import _context
             from content.crypto import unseal
             raw = kl._proxy_store().get(content_kuri)
+        except Exception:  # noqa: BLE001 — the view degrades to the kuri alone
+            return None
+        try:
             return json.loads(unseal(raw, kl.key, context=_context(kl.origin.channel_id)))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # a PUBLIC leaf (a cleanup answer, `stage_cleanup_done`) is stored plaintext: read it as it is
+            obj = json.loads(bytes(raw))
+            return obj if isinstance(obj, dict) else None
         except Exception:  # noqa: BLE001 — the view degrades to the kuri alone
             return None
 
+    @staticmethod
+    def action_key(a) -> list:
+        """One staged action as the app bridge pins it: `[kind, path, leaf_kuri, content_kuri, recorded_at]`. The leaf
+        kuri is the exact leaf an add puts (or a delete expects); `recorded_at` makes each staging its own, so the same
+        bytes staged again (by the person, after the app's was unstaged) is a different action."""
+        return [a.kind, a.path, a.leaf_kuri or "", a.content_kuri or "", a.recorded_at or ""]
+
+    def actions_at(self, archive: str, book: str, paths) -> list:
+        """The staged actions at `paths`, in log order, as `action_key`s (the acting identity's batch)."""
+        from content.cascade import normalize_path
+        want = {normalize_path(p) for p in paths}
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            return [self.action_key(a) for a in kl.pending_log.actions if a.path in want]
+
+    def staged_paths(self, archive: str, book: str) -> set:
+        """Every path with a staged action, straight from the pending log (no origin or store reads, unlike `pending`)."""
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            return {a.path for a in kl.pending_log.actions}
+
+    def unstage_exact(self, archive: str, book: str, keys: list) -> list:
+        """Unstage exactly the actions named by `keys` (`action_key`s) that are still staged, in one locked pass;
+        anything else at those paths (the person's own re-stage) stays. Returns the keys removed."""
+        want = [tuple(k) for k in keys]
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            kept, removed = [], []
+            pool = list(want)
+            for a in kl.pending_log.actions:
+                k = tuple(self.action_key(a))
+                if k in pool:
+                    pool.remove(k)
+                    removed.append(list(k))
+                else:
+                    kept.append(a)
+            if removed:
+                kl.pending_log.actions = kept
+                self._save(archive, book, kl)
+            return removed
+
     def approve(self, archive: str, book: str, message: Optional[str] = None,
-                expect_paths: Optional[list] = None, expect_identity: Optional[str] = None) -> dict:
+                expect_paths: Optional[list] = None, expect_identity: Optional[str] = None,
+                expect_actions: Optional[list] = None, confirm_unlinked: Optional[list] = None,
+                graph_exempt: Optional[str] = None, graph_exempt_paths: Optional[list] = None) -> dict:
         """The user's approval — push the whole staged batch as ONE commit, signed by the
         user's key. Returns the push outcome + the anchored commit rendered for the
-        receipt view."""
+        receipt view.
+
+        THE SOFT GATE (E3; entities plan C.5, skill mnem-graph-review). A batch holding items with no `graph[]` edge
+        is pushed only with `confirm_unlinked` naming EXACTLY those items (a second confirmation, for this batch
+        only); otherwise `UnlinkedItems` is raised before anything is signed, carrying the coverage. It lives here,
+        on the one write path, so the review page, the browse sheet, a draft push and the scripts all meet it.
+        `graph_exempt` is for the room's own callers that push system records rather than intake (an NFT ledger
+        entry, an app's pinned push): a reason, never reachable over HTTP, and recorded with the push like a
+        confirmation is. With `graph_exempt_paths` the exemption covers ONLY those paths (a crossing's own records)
+        and everything else in the batch meets the gate as usual."""
         # THE APPROVAL IS ALSO ABOUT A SIGNER. A batch reviewed as one identity and approved after a
         # switch would be pushed from the OTHER identity's worktree with ITS key — and `expect_paths`
         # cannot tell, since two identities can stage the same paths. A caller that names the identity
@@ -1191,12 +1744,136 @@ class StagingService:
         lock = self.stage_lock(archive, book)
         lock.acquire()
         try:
-            return self._approve_locked(archive, book, message, expect_paths)
+            # UNDER THE STAGE LOCK: checked earlier, an app's write could slip in between the check and the lock, and a
+            # caller that sends no paths (the review page) would push it unseen
+            if expect_actions is None and self.app_owned_check is not None:
+                try:
+                    theirs = self.app_owned_check(archive, book)
+                except OSError as e:
+                    raise JoinError(f"could not check whether an app staged changes here ({e}); nothing was pushed")
+                if theirs:
+                    raise JoinError(
+                        f"an app staged changes in this book ({', '.join(theirs[:5])}"
+                        f"{' …' if len(theirs) > 5 else ''}); an app can still change them while you read, so they are "
+                        "pushed only from that app's own push request (Services → the request), which pins exactly "
+                        "what you read. Cancel that request or unstage them first. Nothing was pushed.")
+            for check in self.batch_checks:
+                check(archive, book)
+            return self._approve_locked(archive, book, message, expect_paths, expect_actions,
+                                        confirm_unlinked, graph_exempt, graph_exempt_paths)
         finally:
             lock.release()
 
+    def _coverage_with_waiting(self, archive: str, book: str, rows, exempt_paths=(), kl=None) -> dict:
+        cov = coverage_of(rows, exempt_paths)
+        cov["waiting_targets"] = self.waiting_targets(archive, book, rows, kl=kl)
+        unpushed = [w for w in cov["waiting_targets"] if w["why"] == "staged, not pushed"]
+        if unpushed:
+            books = sorted({w.get("book_label") or w["book"] for w in unpushed})
+            cov["line"] += (f"; {len(unpushed)} edge(s) point at records not pushed yet in "
+                            f"{', '.join(books)}: push that first")
+        for why in sorted({w["why"] for w in cov["waiting_targets"]} - {"staged, not pushed"}):
+            these = [w for w in cov["waiting_targets"] if w["why"] == why]
+            books = sorted({w.get("book_label") or w["book"] for w in these})
+            cov["line"] += (f"; {len(these)} edge(s) point at records {why} ({', '.join(books)}): "
+                            f"{self.WAITING_FIX[why]}")
+        return cov
+
+    def batch_coverage(self, archive: str, book: str) -> dict:
+        """The coverage of the staged batch as `pending` shows it, without the rows (no origin read per row): the line,
+        the items with no edge, and `waiting_targets`. For a page that shows the line and asks for no second
+        confirmation (an app's push request, Services)."""
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            return self._coverage_with_waiting(archive, book, self._batch_rows(kl), kl=kl)
+
+    def _batch_rows(self, kl) -> list:
+        return [(a.path, self._staged_record(kl, a.content_kuri)) for a in kl.pending_log.actions
+                if a.kind == "add" and a.path.endswith(".yobj")]
+
+    def check_graph_gate(self, archive: str, book: str, confirm_unlinked: Optional[list] = None) -> dict:
+        """The soft gate as `approve` would meet it now, without pushing: the coverage, or `UnlinkedItems`. For a
+        caller that pushes several books and must refuse before the FIRST is signed (a draft push)."""
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            return self._graph_gate(kl, confirm_unlinked, None, archive=archive, book=book)
+
+    def _graph_gate(self, kl, confirm_unlinked: Optional[list], exempt: Optional[str],
+                    exempt_paths: Optional[list] = None, archive: Optional[str] = None,
+                    book: Optional[str] = None) -> dict:
+        """The coverage of the staged batch and what let it through, or `UnlinkedItems` (see `approve`).
+
+        A confirmation must name EXACTLY the items with no edges now: a missing item, an extra one, or a list sent
+        when no item lacks edges any more is refused, because the person confirmed a list that is not this batch."""
+        rows = self._batch_rows(kl)
+        scoped = exempt and exempt_paths is not None
+        cov = (self._coverage_with_waiting(archive, book, rows, exempt_paths if scoped else (), kl=kl)
+               if archive and book else coverage_of(rows, exempt_paths if scoped else ()))
+        gate = {"coverage": cov}
+        # NO EDGE TO NOTHING (C.3), a refusal and not a confirmation: this batch links to a record that is only staged
+        # in another book (push that book first: the entities volume before the content book), or to one that is
+        # staged for deletion, or is not there at all (unstage the deletion, or drop the edge). Nothing was pushed.
+        waiting = cov.get("waiting_targets") or []
+        if waiting:
+            shown = "; ".join(f"{w['from']} → {w['target']} ({w['why']} in {w.get('book_label') or w['book']}: "
+                              f"{w.get('fix') or self.WAITING_FIX.get(w['why'], '')})"
+                              for w in waiting[:5]) + (" …" if len(waiting) > 5 else "")
+            what = ("are not pushed yet" if all(w["why"] == "staged, not pushed" for w in waiting)
+                    else "are not pushed yet, or are not there to point at")
+            raise WaitingTargets(f"{len(waiting)} edge(s) in this batch point at records that {what}: {shown}. "
+                                 "No pushed edge may point at nothing. Nothing was pushed.", cov)
+        if exempt and not scoped:
+            gate["exempt"] = exempt
+            return gate
+        if scoped:
+            gate["exempt"] = exempt
+            gate["exempt_paths"] = sorted(set(exempt_paths))
+        named = sorted({p.strip() for p in (confirm_unlinked or []) if p and p.strip()})
+        if named == cov["unlinked"]:
+            if named:
+                gate["confirmed_unlinked"] = cov["unlinked"]
+            return gate
+        shown = ", ".join(cov["unlinked"][:8]) + (" …" if len(cov["unlinked"]) > 8 else "")
+        if named:
+            extra = sorted(set(named) - set(cov["unlinked"]))
+            raise UnlinkedItems(
+                f"{cov['line']}: the items with no edges are not the ones you confirmed"
+                + (f" ({shown})" if shown else "")
+                + (f"; you also confirmed {', '.join(extra[:8])}, which is not an item with no edges in this batch"
+                   if extra else "")
+                + ", so nothing was pushed. Look at the batch again and confirm the items that have none now.", cov)
+        raise UnlinkedItems(
+            f"{cov['line']}: {shown}. The graph review round links each item before a push. If this batch is thin "
+            "for a good reason, push again confirming these items (confirm_unlinked). Nothing was pushed.", cov)
+
+    def _record_gate(self, archive: str, book: str, gate: dict, out: dict) -> None:
+        """A push that went through the soft gate on a second confirmation, or on an exemption, is recorded: in the
+        push's own answer, and in an append-only log beside the book's worktree (`graph-gate.jsonl`)."""
+        out["graph_gate"] = gate
+        if not (gate.get("confirmed_unlinked") or gate.get("exempt")):
+            return
+        try:
+            who = self.books.join.active_identity(archive)
+        except Exception:  # noqa: BLE001 — the push landed; the record of it never turns it into an error
+            who = None
+        line = {"at": _now(), "identity": who, "book": book,
+                "commit_kuri": out.get("commit_kuri"), "coverage": gate["coverage"]["line"],
+                **({"confirmed_unlinked": gate["confirmed_unlinked"]} if gate.get("confirmed_unlinked") else {}),
+                **({"exempt": gate["exempt"]} if gate.get("exempt") else {}),
+                **({"exempt_paths": gate["exempt_paths"]} if gate.get("exempt_paths") else {})}
+        try:
+            dep_dir = self._dep_dir(archive, book)
+            os.makedirs(dep_dir, exist_ok=True)
+            with open(os.path.join(dep_dir, "graph-gate.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(line, sort_keys=True) + "\n")
+        except OSError as e:
+            out["state_warning"] = ((out.get("state_warning") + "; ") if out.get("state_warning") else "") + \
+                f"pushed, but the second confirmation was not written to the local log ({type(e).__name__})"
+
     def _approve_locked(self, archive: str, book: str, message: Optional[str] = None,
-                        expect_paths: Optional[list] = None) -> dict:
+                        expect_paths: Optional[list] = None, expect_actions: Optional[list] = None,
+                        confirm_unlinked: Optional[list] = None, graph_exempt: Optional[str] = None,
+                        graph_exempt_paths: Optional[list] = None) -> dict:
         kl, signer = self._kl(archive, book)
         ops = self._kilai_ops()
         dep_dir = self._dep_dir(archive, book)
@@ -1217,11 +1894,21 @@ class StagingService:
                     + (f"now also staged: {', '.join(added)}. " if added else "")
                     + (f"no longer staged: {', '.join(gone)}. " if gone else "")
                     + "Re-open the sheet to review what is there now.")
+        # THE APPROVAL IS ALSO ABOUT CONTENT (the app bridge, readingroom/app_pushes.py): a caller that pinned each
+        # action (`action_key`: kind, path, leaf, bytes) is refused when anything was re-staged since, even at the
+        # same paths — checked here, under the stage lock, so nothing can change between this check and the push
+        if expect_actions is not None:
+            have_actions = [self.action_key(a) for a in kl.pending_log.actions]
+            if have_actions != [list(k) for k in expect_actions]:
+                raise JoinError("what is staged changed since you looked (the same paths, different content or "
+                                "changes), so nothing was stored — look again")
         # the commit message is the USER's — it travels in the commit yObj (summary.title) and is what
         # every reader of the book sees in the feed; a push never falls back to a machine default
         msg = (message or ops.load_pending_message(dep_dir) or "").strip()
         if not msg:
             raise JoinError("a commit message is required — say what this batch is before pushing")
+        # the soft gate, UNDER THE STAGE LOCK and before the signature: what is confirmed is what is pushed
+        gate = self._graph_gate(kl, confirm_unlinked, graph_exempt, graph_exempt_paths, archive=archive, book=book)
         res = _call(kl.push_shallow, signer=signer, committed_at=_now(), message=msg)
         out = {"kind": res.kind, "origin_root": res.origin_root,
                "commit_kuri": getattr(res, "commit_kuri", None),
@@ -1235,6 +1922,7 @@ class StagingService:
                 out["state_warning"] = (f"pushed, but local staging state was not fully "
                                         f"cleared ({type(e).__name__}) — re-open review "
                                         "before staging more")
+            self._record_gate(archive, book, gate, out)
             if out["commit_kuri"]:
                 try:
                     out["commit"] = self.commit_view(archive, book, out["commit_kuri"])

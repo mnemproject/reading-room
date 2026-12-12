@@ -1,10 +1,10 @@
 {
   "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
-  "$version": "1.0.0",
+  "$version": "1.1.0",
   "$role": "type-definition",
   "name": "nft_ledger_entry",
   "label": "NFT ledger entry",
-  "description": "One chain action on an NFT by this identity (create, mint, set_metadata, set_collection_metadata, transfer, burn), kept append-only in the nfts channel under /ledger/<yyyy>/<mm>/<dd>/. It names the call, the chain coordinates, the deposit, and the extrinsic that carried it once it landed.",
+  "description": "One chain action on an NFT by this identity (create, mint, set_metadata, set_collection_metadata, transfer, burn), kept append-only in the nfts channel under /ledger/<yyyy>/<mm>/<dd>/. It names the call, the chain coordinates, the deposit, and the extrinsic that carried it once it landed. An entry about an edition's copy (1.1.0, additive) carries edition {number, size}.",
   "kind": "concrete",
   "final": false,
   "singleton": false,
@@ -111,6 +111,24 @@
       "at": {
         "type": "string",
         "description": "RFC 3339, when the op was recorded."
+      },
+      "edition": {
+        "type": "object",
+        "description": "The edition the item belongs to, when it is one: {number, size}. Added in 1.1.0.",
+        "required": [
+          "number",
+          "size"
+        ],
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
       }
     }
   }

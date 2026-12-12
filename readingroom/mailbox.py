@@ -41,7 +41,7 @@ LANES = {"correspondence": "/correspondence", "relay": "/relay", "discovery": "/
 #: books-scope share's `project_uuid`, which is what teaches the home page a book's project), every
 #: already-cached envelope keeps its older shape for good, and the feature reads as broken on exactly the
 #: envelopes the operator already has. Bump this whenever `_summary`'s output gains or loses a field.
-SUMMARY_VERSION = 6
+SUMMARY_VERSION = 8      # 7: a reply's `namespace` ({path, channel, book_uuid}) — NS4; 8: an email's sender read from its sealed body
 
 
 def _seen_key(lane: str, uuid: str) -> str:
@@ -64,7 +64,9 @@ def _seen_key(lane: str, uuid: str) -> str:
 CONSOLE_KINDS = ("create_book", "join_project", "new_project", "connect_book",
                  "expose_service", "attach_apex", "link_domain", "connect_drive",
                  # a tap's shelf records into the custodian's inventory (ops/shelf.py file; pointer-only)
-                 "file_shelf_records")
+                 "file_shelf_records",
+                 # a new namespace (NS1a): NON-DELEGABLE, so the custodian approves it by hand in the console
+                 "create_namespace")
 
 
 def _route(kind: str) -> dict:
@@ -82,8 +84,8 @@ def _route(kind: str) -> dict:
 
 
 # The mapping is INTENT → KIND, straight from the operator skill's own table:
-#   a shared PROJECT  -> join_project   (the coordinates came from a human's curated share, so the
-#                                        operator never joins against a uuid they guessed)
+#   a shared PROJECT  -> nothing (read-only; the room no longer files join_project — see the projects-scope
+#                                        branch below)
 #   a shared BOOK     -> connect_book  (book A subscribes to book B's channel — needs one of MY books;
 #                                        offered first while I hold one, because it is the one the
 #                                        custodian's console can approve)
@@ -105,18 +107,11 @@ def envelope_actions(item: dict, *, my_books: list, my_address: str) -> list:
         for entry in p.get("shared") or []:
             if not isinstance(entry, dict):
                 continue
-            if scope == "projects" and entry.get("project_uuid"):
-                pid, puuid = entry.get("project_id"), entry["project_uuid"]
-                label = entry.get("display") or pid or puuid[:8]
-                params = {"project_uuid": puuid}
-                if pid:
-                    params["project_id"] = pid          # the validator checks the pair AGREES
-                out.append({"kind": "join_project", "target": pid or puuid, "params": params,
-                            "label": f"Join {label}", "subject": label, "in_reply_to": req,
-                            "note": "human-approved by your custodian; the coordinates are the ones they "
-                                    "shared, so nothing here is guessed",
-                            "needs": [{"name": "role", "label": "requested role (optional)",
-                                       "kind": "role", "optional": True}]})
+            if scope == "projects":
+                # READ-ONLY since the namespaces model (docs/namespaces-and-services-design.md): a projects-scope
+                # share still renders, but the room offers no one-click `join_project` — projects are replaced by
+                # namespaces, whose seats come from an invite or the custodian, not from a join ask.
+                continue
             elif scope == "books" and entry.get("book_uuid"):
                 buuid, ch = entry["book_uuid"], entry.get("channel_id")
                 label = entry.get("purpose") or buuid[:8]
@@ -174,14 +169,18 @@ def envelope_actions(item: dict, *, my_books: list, my_address: str) -> list:
 
 
 class MailboxService:
-    def __init__(self, books: BookService, browse: BrowseService):
+    def __init__(self, books: BookService, browse: BrowseService,
+                 on_namespace_reply: Optional[Callable[[str], Any]] = None):
         self.books = books
         self.browse = browse
+        # called with the archive when a newly read reply names a namespace (the namespace tree forgets its
+        # cache, so the new name shows at once rather than after its TTL)
+        self.on_namespace_reply = on_namespace_reply
 
     # ------------------------------------------------------------- plumbing
 
     def _rc(self):
-        return archivist.ops_module("read-correspondence")
+        return archivist.core_ops("read_correspondence")
 
     def _state_path(self, archive: str) -> str:
         return os.path.join(self.books.join.workspace(archive), "mailbox-state.json")
@@ -219,11 +218,11 @@ class MailboxService:
 
     def _enc_priv(self, archive: str) -> bytes:
         keys = self.books.join.keys(archive) or {}
-        hexkey = keys.get("enc_private_hex")
-        if not hexkey:
+        if not keys.get("enc_private_hex"):
             raise JoinError(f"{archive}: no enc-private key in the join workspace — the mailbox is sealed "
                             "to the key the join minted")
-        return bytes.fromhex(hexkey)
+        from content.recipient_keys import recipient_private
+        return recipient_private(keys)      # the 96-byte hybrid key when the words derive it: opens v1 and v2 leaves
 
     def _raw(self, kl, kuri: str) -> bytes:
         """The envelope bytes. Delivered envelopes are PUBLIC leaves (plaintext JSON, payload sealed to the
@@ -304,17 +303,66 @@ class MailboxService:
                 return []
 
         out: dict = {}
+        for rec in self._delivered(archive, list_fn, kl, rc, corr, KeyUnwrapError):
+            if rec.get("unreadable"):
+                out[rec["path"]] = {"path": rec["path"], "unreadable": rec["unreadable"]}
+                continue
+            key = f"{rec.get('project_uuid')}/{rec.get('code_book')}"
+            out[key] = rec
+        return out
+
+    def _delivered(self, archive, list_fn, kl, rc, corr, KeyUnwrapError, code_books=None) -> list:
+        """Every `service.yobj` copy in my principal book, opened, one record per PATH (a code book may run several
+        named services; the path is `…/<code_book>[/<service>]/service.yobj`). A leaf that will not open is
+        `{path, unreadable}`."""
+        out: list = []
         enc_priv = self._enc_priv(archive)
         for e in rc.walk_all_leaves(list_fn, rc.DEPLOYMENTS_FOLDER):
             path = e["path"]
+            if code_books is not None:
+                # /deployments/<project>/<code_book>/…: skip other books' copies before fetching or decrypting them
+                segs = [x for x in str(path).split("/") if x]
+                if len(segs) < 3 or segs[2] not in code_books:
+                    continue
             try:
                 leaf = json.loads(_call(self._raw, kl, e.get("kuri")))
                 payload = corr.open_deployment_leaf(leaf, enc_priv)
-            except (JoinError, KeyUnwrapError, ValueError, UnicodeDecodeError, KeyError) as exc:
-                out[path] = {"path": path, "unreadable": str(exc)}
+            except (JoinError, KeyUnwrapError, ValueError, UnicodeDecodeError, KeyError, TypeError) as exc:
+                out.append({"path": path, "unreadable": str(exc)})
                 continue
-            key = f"{payload.get('project_uuid')}/{payload.get('code_book')}"
-            out[key] = {**payload, "path": path, "kuri": e.get("kuri")}
+            out.append({**payload, "path": path, "kuri": e.get("kuri")})
+        return out
+
+    def delivered_services(self, archive: str, code_books=None) -> list:
+        """The delivered service copies for the namespace page and the book row (namespaces design §4, §6 PR 3), one
+        per path, narrowed and safe to draw: no filter on who asked for the deploy (every actant gets a copy), and
+        no seat check either: the namespace service shows a copy only under a book the person holds an actant seat
+        over (`NamespaceService.services_for`). Status is the custodian's INTENT as of the copy's last change
+        (`delivered_at`), never health. `code_books` (a set of uuids) limits the read to those books' copies."""
+        import content.correspondence as corr
+        from content.keywrap import KeyUnwrapError
+        rc = self._rc()
+        pb = self.principal(archive)
+        kl, _ = self.books.worktree(archive, pb["book"])
+
+        def list_fn(folder: str) -> list[dict]:
+            try:
+                return list(self.browse.list_folder(archive, pb["book"], folder).get("entries") or [])
+            except JoinError:
+                return []
+
+        out = []
+        for rec in self._delivered(archive, list_fn, kl, rc, corr, KeyUnwrapError, code_books):
+            if rec.get("unreadable"):
+                continue
+            segs = [x for x in str(rec["path"]).split("/") if x]
+            # /deployments/<project>/<code_book>[/<service>]/service.yobj
+            name = rec.get("service") or (segs[3] if len(segs) == 5 else None)
+            ep = rec.get("endpoint")
+            out.append({"code_book": str(rec.get("code_book") or ""), "project_uuid": rec.get("project_uuid"),
+                        "service": str(name) if name else None, "status": str(rec.get("status") or "unknown")[:40],
+                        "endpoint": ep if isinstance(ep, str) and re.match(r"https?://", ep) else None,
+                        "last_change": rec.get("delivered_at"), "path": rec["path"]})
         return out
 
     def open_item(self, archive: str, lane: str, kuri: str, path: str) -> dict:
@@ -342,8 +390,13 @@ class MailboxService:
             if leaf.get("ytype") == env.EMAIL_YTYPE:
                 body = env.open_email_body(leaf, enc_priv)
                 item.update({"kind": "email", "subject": body.get("subject"), "text": body.get("text"),
-                             "html": body.get("html"), "meta": dict(item["meta"], quarantined=leaf.get("quarantined"),
-                                                                    verdicts=leaf.get("verdicts"))})
+                             "html": body.get("html"),
+                             # the sender is SEALED in the body, never on the cleartext leaf: read it from
+                             # there, or every email previews as "from ?" and no blocked list can match it
+                             "meta": dict(item["meta"], quarantined=leaf.get("quarantined"),
+                                          verdicts=leaf.get("verdicts"),
+                                          **({"from": body.get("from") or body.get("envelope_from")}
+                                             if (body.get("from") or body.get("envelope_from")) else {}))})
             elif leaf.get("ytype") == corr.RELAY_YTYPE:
                 item.update({"kind": "relay", "payload": corr.open_relay_leaf(leaf, enc_priv)})
             elif leaf.get("ytype") == corr.DISCOVERY_RESPONSE_YTYPE:
@@ -374,10 +427,13 @@ class MailboxService:
             # group those books under their project exactly as a curated books-scope share would — instead
             # of two `granted book …` rows under "project not recorded" right after the project was made.
             facts = dict(re.findall(r"^([a-z_]+):\s*(\S.*?)\s*$", preview, flags=re.M))
-            books = [v for k, v in facts.items() if k.endswith("_book_uuid") and v]
+            # the books a fulfilment MADE: `namespace_book_uuid` is the namespace's own book, never one of them —
+            # sweeping it in would file the namespace's book under the project
+            made = {k: v for k, v in facts.items() if k.endswith("_book_uuid") and k != "namespace_book_uuid" and v}
+            books = list(made.values())
             if facts.get("project_uuid") and books:
-                labels = {facts[k]: f"{k[:-len('_book_uuid')]} book · {facts.get('project_id') or facts['project_uuid'][:8]}"
-                          for k in facts if k.endswith("_book_uuid")}
+                labels = {v: f"{k[:-len('_book_uuid')]} book · {facts.get('project_id') or facts['project_uuid'][:8]}"
+                          for k, v in made.items()}
                 extra = {"scope": "books", "project_uuid": facts["project_uuid"], "shared_books": books,
                          "shared_projects": [{"project_uuid": facts["project_uuid"],
                                               "project_id": facts.get("project_id"),
@@ -388,6 +444,23 @@ class MailboxService:
                 # project and the name are in the ask this answers, which the holdings join by
                 # `request_uuid` against the filed log
                 extra = {"created_book": facts["book_uuid"], "facts": facts}
+            # THE NAMESPACE A REPLY NAMES (NS4). A `create_namespace` reply IS the namespace (`namespace:` its
+            # path, `namespace_channel:`, `namespace_book_uuid:` its own book); a `new_project` or `create_book`
+            # placed in one names it the same way. Kept so the namespace tree can NAME the chain's channel —
+            # the chain holds parent pointers, never names.
+            ns = facts.get("namespace")
+            if isinstance(ns, str) and ns.startswith("/"):
+                ch = facts.get("namespace_channel")
+                extra = dict(extra or {"facts": facts})
+                # fullmatch on ASCII digits: str.isdigit() is true for "²", and int("²") raises
+                extra["namespace"] = {"path": ns,
+                                      "channel": int(ch) if isinstance(ch, str) and re.fullmatch(r"[1-9][0-9]*", ch)
+                                      else None,
+                                      "book_uuid": facts.get("namespace_book_uuid")}
+                if facts.get("namespace_book_uuid"):
+                    labels = dict(extra.get("book_labels") or {})
+                    labels.setdefault(facts["namespace_book_uuid"], f"namespace book · {ns}")
+                    extra["book_labels"] = labels
             status = p.get("status")
             when = meta.get("responded_at")
         elif kind == "relay":
@@ -462,6 +535,7 @@ class MailboxService:
             listing: list = state.get("listing") or []
             walked_root = state.get("walked_root")
         failed: list = []
+        named_namespace = False
         if force or root is None or root != walked_root or not listing:
             listing, failed = self._walk(archive, pb["book"]) if root else ([], [])
         items = []
@@ -472,6 +546,8 @@ class MailboxService:
             if k and k not in cache:
                 try:
                     cache[k] = self._summary(self.open_item(archive, e["lane"], k, e["path"]))
+                    if cache[k].get("namespace"):
+                        named_namespace = True
                 except JoinError as err:
                     # a re-read that fails must not COST the row. The envelope was readable once and
                     # this is a relay/unwrap failure now, so the older-shape summary stays; only an
@@ -497,6 +573,11 @@ class MailboxService:
                 state["walked_root"] = root
             self._save(archive, state)
             seen = set(state.get("seen") or [])
+        if named_namespace and self.on_namespace_reply is not None:
+            try:
+                self.on_namespace_reply(archive)
+            except Exception:  # noqa: BLE001 — a cache hint; the inbox must not fail on it
+                pass
         for s in items:
             s["read"] = _seen_key(s["lane"], s["uuid"]) in seen
         return {"principal": pb, "root": root, "seen_root": state.get("seen_root"),

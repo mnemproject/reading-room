@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -19,12 +20,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from . import __version__
+from . import BUILD, __version__
 from .sites import site_host_label
 from .metarium_api import serve_permalink
 from .permalink import host_name
 from .sites_api import serve_site
 from .target_api import target_refusal
+from .app_bridge import PREFIX as APP_BRIDGE_PREFIX, browser_refusal as app_bridge_browser_refusal
+from .app_bridge import is_bridge_path as is_app_bridge_path
 #: RE-EXPORTED: `Config` lives in wiring.py so the CLI can read the same env contract
 #: without importing a web stack. Imported here under its old name because this is where
 #: every caller already looks for it.
@@ -60,6 +63,7 @@ def static_url(rel: str, root: str = _STATIC) -> str:
 
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
 
 
 def _same_origin(origin: str, request) -> bool:
@@ -103,18 +107,85 @@ async def _anchor_lifespan(app: FastAPI):
             logging.getLogger("readingroom").exception("start-up anchor sweep failed")
 
     threading.Thread(target=sweep, name="anchor-sweep", daemon=True).start()
-    headset = getattr(app.state, "headset", None)
-    if headset is not None:
-        await headset.autostart()              # on again only when the person ticked "keep on"
+    automation = getattr(app.state, "inbox_automation", None)
+    if automation is not None:
+        automation.start()
     try:
         yield
     finally:
-        if headset is not None and headset.running:
-            await headset.stop()
+        if automation is not None:
+            automation.close()
         svc.anchoring.close()
         _core = getattr(app.state, "core", None)
         if _core is not None:
             _core.close()
+
+
+_ARCHIVE_PATH_RE = re.compile(r"^/api/archives/([^/]+)/")
+
+
+def _room_host(host: str) -> bool:
+    """The DNS-rebinding guard's own test: is this Host header one of the room's local names?"""
+    return (host or "").split(":")[0] in _LOCAL_HOSTS
+
+
+#: THE WRITES AN INBOX PROCESSOR MAY MAKE (docs/agent-inbox-processors-design.md §5), and nothing else: a call that
+#: names a processor (its token) may POST/PUT/PATCH/DELETE only to these routes under /api/archives/<archive>/ —
+#: staging in a book (upload, unstage, graph edges, a record edit), its own processor fields, its run, tasks, marks
+#: and routes, and a push (`approve`) while that processor's push is on. Every other write is the person's: filing a
+#: request, a seat change, crossings, NFTs, settings, switching identity. A new route is refused until it is added here.
+PROCESSOR_WRITES = re.compile(
+    r"^/api/archives/[^/]+/(?:"
+    r"books/[^/]+/(?:upload|unstage|graph/batch|edit|inbox-processor|approve)"
+    r"|inbox-processor/(?:run|tasks/mark|tasks/route)"
+    r")/?$")
+_APPROVE = re.compile(r"^/api/archives/[^/]+/books/[^/]+/approve/?$")
+_READS = ("GET", "HEAD", "OPTIONS")
+
+
+def _processor_check(scope) -> "tuple[Optional[tuple], Optional[str]]":
+    """`(refusal, processor)` for a call that names an inbox processor (`X-Room-Processor-Token`, with or without
+    `X-Room-Processor`); `(None, None)` for one that names none (the person). The TOKEN names the processor: the
+    header alone names nothing, so one processor cannot pass for another. Then: acting as ANOTHER identity needs
+    that identity's `may_act_for`; a write must be on the allow-list (`PROCESSOR_WRITES`); a push needs that
+    identity's processor push on. What this cannot do: a call that sends neither header is the person's, and nothing
+    on localhost tells a dishonest agent that leaves them off from the person (design §5)."""
+    hdrs = scope.get("headers") or ()
+    procs = [v.decode("latin-1").strip() for k, v in hdrs if k == b"x-room-processor"]
+    toks = [v.decode("latin-1").strip() for k, v in hdrs if k == b"x-room-processor-token"]
+    if not procs and not toks:
+        return None, None
+    path = scope.get("path") or ""
+    m = _ARCHIVE_PATH_RE.match(path)
+    state = getattr(scope.get("app"), "state", None)
+    join = getattr(state, "join", None)
+    automation = getattr(state, "inbox_automation", None)
+    if m is None or join is None or automation is None:
+        return (409, "a call that names an inbox processor is made only on an /api/archives/<archive>/ route"), None
+    archive = m.group(1)
+    try:
+        if len(toks) != 1 or not toks[0]:
+            return (403, "X-Room-Processor names nothing by itself: send exactly one X-Room-Processor-Token, the "
+                         "token in the processor's own prompt"), None
+        proc = automation.processor_by_token(archive, toks[0])
+        if proc is None:
+            return (403, "X-Room-Processor-Token names no processor of this archive in this room"), None
+        if procs and (len(procs) != 1 or procs[0] != proc):
+            return (403, "X-Room-Processor is not the processor its token names"), None
+        ident = join.active_identity(archive)
+        if ident != proc and not automation.may_act(archive, proc, ident):
+            return (403, f"{proc}'s processor may only read and route {ident}'s items: that wallet's may_act_for "
+                         "does not name it"), None
+        if (scope.get("method") or "GET").upper() not in _READS:
+            if not PROCESSOR_WRITES.match(path):
+                return (403, "this is the person's to do, never an inbox processor's: mark the task "
+                             "needs_person"), None
+            if _APPROVE.match(path) and not automation.processor(archive, ident)["push"]:
+                return (403, f"push is off for {ident}'s processor: leave the batch staged and mark the task "
+                             "needs_person"), None
+    except Exception as e:  # noqa: BLE001 — a check that cannot be made is a refusal, never a pass
+        return (409, f"the processor check could not be made ({type(e).__name__}): nothing was done"), None
+    return None, proc
 
 
 class _IdentityPin:
@@ -129,8 +200,44 @@ class _IdentityPin:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        from .session import request_pin
+        from .session import _PIN, request_pin
         with request_pin():
+            values = [v.decode("latin-1").strip() for k, v in scope.get("headers") or ()
+                      if k == b"x-room-identity"]
+            host = next((v.decode("latin-1") for k, v in scope.get("headers") or () if k == b"host"), "")
+            # THE HOST GUARD FIRST: on a Host that is not the room's own (a rebound name, a site or permalink
+            # host), the header is left alone and never looked up, so the guard below answers the same 421
+            # (or the same page) whichever identity it names — no existence oracle, no identity I/O
+            if values and _room_host(host):
+                # ACT AS ONE IDENTITY FOR THIS REQUEST, without moving the machine's active pointer: an agent
+                # working through every identity's inbox (inbox_automation) sends the task's identity here.
+                # Only an /api/archives/<archive>/ route has an archive to pin, and only ONE non-empty
+                # identity this room holds for that archive is accepted — a blank header, two headers, or an
+                # identity it does not hold is refused, never ignored and never read as the active identity.
+                ident = values[0] if len(values) == 1 else ""
+                m = _ARCHIVE_PATH_RE.match(scope.get("path") or "")
+                join = getattr(getattr(scope.get("app"), "state", None), "join", None)
+                ok = False
+                if ident and m and join is not None:
+                    try:
+                        ok = ident in join.identities(m.group(1))
+                    except Exception:  # noqa: BLE001 — a bad archive name is a refusal like any other
+                        ok = False
+                if not ok:
+                    why = ("send exactly one non-empty X-Room-Identity header" if not ident else
+                           f"X-Room-Identity {ident!r}: this room holds no such identity for the archive in "
+                           "this path")
+                    await JSONResponse(status_code=409, content={"error": why})(scope, receive, send)
+                    return
+                _PIN.get()[m.group(1)] = ident
+            refused, proc = _processor_check(scope) if _room_host(host) else (None, None)
+            if refused is not None:
+                status, why = refused
+                await JSONResponse(status_code=status, content={"error": why})(scope, receive, send)
+                return
+            # the routes read WHICH processor this call is from here (request.state.room_processor), never from a
+            # header; set on every request, so a state dict shared across requests never carries one over
+            scope["state"] = {**(scope.get("state") or {}), "room_processor": proc}
             await self.app(scope, receive, send)
 
 
@@ -184,6 +291,29 @@ def _import_chain_libs() -> list:
         except ImportError:
             missing.append(name)
     return missing
+
+
+def room_loopback_url(host: str, port: int) -> str:
+    """Where an app on this computer reaches the room: the host the room listens on when that is an IPv4 loopback
+    name, else 127.0.0.1 (a room bound to every interface still answers there). A room bound to ::1 ALONE is not
+    offered to apps: its Host guard refuses a bracketed IPv6 Host (tests/test_hosts.py), so the address would 421."""
+    h = (host or "").strip()
+    if h == "localhost" or h.startswith("127."):
+        return f"http://{h}:{port}"
+    return f"http://127.0.0.1:{port}"
+
+def _this_agent(cfg: Config) -> Optional[dict]:
+    """The agent environment this room serves ({slug, department, path, port}), or None for the person's room."""
+    if not cfg.agent_env:
+        return None
+    import json as _json
+    try:
+        with open(os.path.join(os.path.expanduser(cfg.agent_env), "environment.json"), encoding="utf-8") as f:
+            env = _json.load(f)
+    except (OSError, ValueError):
+        return {"slug": os.path.basename(os.path.normpath(cfg.agent_env)), "department": "?", "path": None,
+                "port": cfg.port}
+    return {k: env.get(k) for k in ("slug", "department", "path", "port", "address")}
 
 
 def create_app(config: Optional[Config] = None) -> FastAPI:
@@ -255,11 +385,22 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             if perma and had_app is not None and request.headers.get("sec-fetch-dest") == "document" and had_app(perma):
                 resp.headers["Clear-Site-Data"] = CLEAR
             return resp
-        if (request.headers.get("host") or "").split(":")[0] not in _LOCAL_HOSTS:
+        if not _room_host(request.headers.get("host") or ""):
             return JSONResponse(status_code=421, content={"error": "unrecognised Host"})
+        if request.url.path.startswith(APP_BRIDGE_PREFIX) or request.url.path == APP_BRIDGE_PREFIX.rstrip("/"):
+            if not is_app_bridge_path(request.url.path):
+                # only the bridge's own routes pass the bypass; nothing else under the prefix exists
+                return JSONResponse(status_code=404, content={"error": "not an app bridge route"})
+            # THE APP BRIDGE (readingroom/app_bridge.py) answers a running app's bearer token and nothing else: a
+            # request carrying any browser signal is refused here, and the Origin rules below (which a local
+            # program could satisfy by forging a header) are not what protects it
+            why = app_bridge_browser_refusal(request.headers)
+            if why:
+                return JSONResponse(status_code=403, content={"error": why})
+            return await call_next(request)
         sfs_any = request.headers.get("sec-fetch-site")
         if (sfs_any in ("same-site", "cross-site") and request.headers.get("sec-fetch-mode") != "navigate"
-                and request.url.path.startswith(("/api/", "/media/", "/site/", "/present/"))):
+                and request.url.path.startswith(("/api/", "/media/", "/site/", "/present/", "/play/"))):
             # another origin's page (a site opened from a book among them) may LINK to the room, never
             # pull its data or media into itself as a subresource
             return JSONResponse(status_code=403, content={"error": "cross-site subresource refused"})
@@ -316,8 +457,17 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     core = Core(cfg)
     app.state.core = core
 
+    # AN AGENT'S ROOM (docs/agent-environments.md): its bin/env names the folder it serves; every page shows the banner.
+    # Its permalinks name ITS port; the person's room keeps the standard 8377 (D2), whatever port it was started on.
+    from . import permalink as _permalink
+    this_agent = _this_agent(cfg)
+    _permalink.set_port(cfg.port if this_agent else _permalink.PORT)
+    # the person's room: this one, unless this is an agent's room (whose bin/env names the person's)
+    home_room_url = cfg.home_room_url or f"http://127.0.0.1:{_permalink.PORT if this_agent else cfg.port}"
+    app.state.this_agent = this_agent
+
     def render(name: str, **ctx) -> HTMLResponse:
-        base = {"version": __version__, "chain_id": cfg.chain_id}
+        base = {"version": __version__, "chain_id": cfg.chain_id, "agent": this_agent, "home_room_url": home_room_url}
         return HTMLResponse(env.get_template(name).render(**base, **ctx),
                             headers={"Content-Security-Policy": "frame-ancestors 'none'",
                                      "X-Frame-Options": "DENY"})
@@ -334,7 +484,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
     @app.get("/healthz")
     def healthz() -> dict:
-        return {"ok": True, "version": __version__}
+        # which build answers: the updater's health check and `mnem doctor` read the version and line here
+        return {"ok": True, "version": __version__, "line": BUILD["line"], "commit": BUILD["commit"]}
 
     @app.get("/api/chain")
     def chain_status(archive: Optional[str] = None) -> JSONResponse:
@@ -381,14 +532,114 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .signing import QUEUE, mount_signing
     app.state.signing = QUEUE
     mount_signing(app, app.state.signing)
-    mount_home(app, book_svc)
-    # NAMESPACES (docs/namespaces-ui-plan.md, U1): the overview, one level at a time — synthesized from the
-    # identity's projects until the archivist ships the namespace tree (its N1)
+    # the home page's namespace grouping reads the namespace tree, made below (app.state.namespaces)
+    # "TRY MNEMBYTE" (readingroom/mnembyte_offer.py, hosting design §1a): the home's offer rides on the holdings it
+    # already reads; the drafts page's "where should this go?" asks /api/mnembyte-offer. Opens a page, never signs.
+    from . import mnembyte_offer
+    from .mnembyte_offer_api import mount_mnembyte_offer
+    # the person's answer: this archive's seats from the holdings, the others' in parallel within 2 s, kept 5 min
+    person_writes_anywhere = mnembyte_offer.PersonWrites(lambda: getattr(app.state, "namespaces", None), join_svc)
+    app.state.mnembyte_person = person_writes_anywhere
+    mount_home(app, book_svc, namespaces=lambda: getattr(app.state, "namespaces", None),
+               room=lambda: getattr(app.state, "room", None),
+               offer=lambda archive, h: mnembyte_offer.view(
+                   cfg.resolved_data_dir, cfg.mnembyte_url,
+                   lambda: person_writes_anywhere(archive, h),
+                   where="home"))
+    mount_mnembyte_offer(app, cfg.resolved_data_dir, cfg.mnembyte_url)
+    # THE BALANCE WATCH (readingroom/topup.py): reads only; the person's yes files the top_up through the route above
+    from .topup import TopUpService
+    from .topup_api import mount_topup
+
+    def _relay_balance(archive: str, address: str):
+        """The balance through the relay, for an archive whose node is private (the spine cannot read it): the
+        request book's worktree gives the archive's own RelayMnembook (its URL and bearer, never another)."""
+        from .nft_mint_api import RelayNftStorage, _on_relay
+        rb = book_svc.request_book(archive)
+        if not rb:
+            return None
+        kl, _signer = book_svc.worktree(archive, rb["book"])
+        mb = kl.origin_stack.mnembook
+        return RelayNftStorage(mb).free_balance(address) if _on_relay(mb) else int(mb.free_balance(address))
+
+    app.state.topup = TopUpService(book_svc, identity_svc, relay_balance=_relay_balance)
+    mount_topup(app, app.state.topup)
+    # KEYS ON REQUEST (readingroom/keyrequests.py): a seated address with no key asks the custodian for it, on the
+    # person's yes; the answer is read back and the delivered key collected
+    from .keyrequests import KeyRequestService
+    from .keyrequests_api import mount_keyrequests
+    app.state.keyrequests = KeyRequestService(book_svc, collect=browse_svc.collect_keys,
+                                              reader=book_svc.namespace_reader)
+    mount_keyrequests(app, app.state.keyrequests)
+    # NAMESPACES (docs/namespaces-ui-plan.md, U1 → U4 / NS4): the overview, one level at a time — the chain's
+    # parent pointers place each held book; the records the room was given name the namespace channels
     from .namespaces import NamespaceService
     from .namespaces_api import mount_namespaces
-    mount_namespaces(app, NamespaceService(book_svc.holdings))
+    # keyed by (archive, ACTIVE IDENTITY): a switch must never show the last identity's tree
+    # ARCHIVED BOOKS AND NAMESPACES (organization plan O11, O17; readingroom/lifecycle.py): the archive state, read
+    # from the namespace books this identity holds, so the default listings leave archived ones out
+    from .lifecycle import LifecycleStates
+    from .seats import SeatService
+    app.state.lifecycle = LifecycleStates(book_svc.namespace_book_states, identity=book_svc.join.active_identity)
+    ns_svc = NamespaceService(book_svc.holdings, book_svc.namespace_reader, identity=book_svc.join.active_identity,
+                              states=app.state.lifecycle, address=book_svc.join.address,
+                              grants=book_svc.join.invite_grants)
+    app.state.namespaces = ns_svc
+    # SEATS (O17): "seat me / seat someone / leave", staged and shown; signed with the person's own key (the same
+    # chain signer as the principal-channel bind and the NFT transfers) only on their Confirm of that exact plan
+    # WHAT AN ADDRESS IS (readingroom/address_kinds.py): asked of the custodian through the intake's signed
+    # address-kind lane (archivist #1299), in the background; a page never waits — it shows "checking", then the kind.
+    # Anything the custodian does not answer is "cannot tell", never "not an agent" (Q2, O18).
+    from .address_kinds import IntakeAddressKinds
+    app.state.address_kinds = IntakeAddressKinds(book_svc.join)
+    app.state.seats = SeatService(ns_svc, book_svc.join, door=book_svc.chain_door,
+                                  address_kinds=app.state.address_kinds)
+    mount_namespaces(app, ns_svc, seats=app.state.seats)
+    # PEOPLE BY DEPARTMENT (readingroom/departments.py): each department's people and machines from the chain's seats
+    # and the directory databook (when this identity holds its key). Read only.
+    from .departments import DepartmentService, directory_from_books
+    from .departments_api import mount_departments
+    app.state.departments = DepartmentService(
+        ns_svc, lambda archive: directory_from_books(ns_svc, browse_svc, archive), book_svc.namespace_reader,
+        address_kinds=app.state.address_kinds)
+    mount_departments(app, app.state.departments)
+    # THIS MACHINE'S ID (readingroom/machine_id.py): made once in the room's data dir (never the vault); its per-chain
+    # fingerprint rides the join deposit, and the check warns when the directory lists the acting address elsewhere.
+    # THE DIRECTORY PROFILE (readingroom/directory_profile.py): the person's own `update_whoami`, staged, shown, and
+    # pushed + filed only on their yes.
+    from .directory_profile import DirectoryProfileService, actant_pointer
+    from .directory_profile_api import mount_directory_profile
+    from .machine_id import MachineId, MachineService
+    app.state.machine = MachineService(MachineId(cfg.resolved_data_dir), join_svc,
+                                       lambda archive: directory_from_books(ns_svc, browse_svc, archive))
+    try:
+        app.state.machine.machine.load()          # made on the first start; the same on every start after
+    except Exception:  # noqa: BLE001 — a damaged file is reported by the machine route, never a failed start
+        pass
+    app.state.directory_profile = DirectoryProfileService(
+        book_svc, staging_svc, pointer=actant_pointer(book_svc, ns_svc, browse_svc),
+        genesis=app.state.machine.genesis)
+    mount_directory_profile(app, app.state.directory_profile, machine=app.state.machine)
+    # MINTING THIS MACHINE'S IDENTITY AND REGISTERING IT (O16, B2): the key goes to the operator vault on the person's
+    # click; the bundle is staged and shown, and pushed + filed (signed by the root) only on their yes
+    from .machine_register import MachineRegisterService
+    from .machine_register_api import mount_machine_register
+    app.state.machine_register = MachineRegisterService(
+        join_svc, book_svc, staging_svc, app.state.machine, lambda archive: directory_from_books(ns_svc, browse_svc, archive))
+    mount_machine_register(app, app.state.machine_register)
     from .updates_api import mount_updates
     mount_updates(app, cfg.resolved_data_dir)
+    # AGENT ENVIRONMENTS (readingroom/environments.py): the Environments menu, /agents/new, and starting an agent's room.
+    # Name candidates are minted in memory; only the picked seed is ever written, into the agent's own vault.
+    from .environments import CandidateStore, Environments
+    from .environments_api import mount_environments
+    app.state.environments = Environments(
+        cfg.agents_dir or os.path.join(cfg.resolved_data_dir, "agents"),
+        scheduled_tasks_dir=cfg.scheduled_tasks_dir or os.path.join(cfg.resolved_data_dir, "scheduled-tasks"),
+        home_url=home_room_url)
+    app.state.agent_candidates = CandidateStore()
+    mount_environments(app, app.state.environments, app.state.agent_candidates, deployments=lambda: join_svc.deployments(),
+                       this_agent=this_agent, home_url=home_room_url)
     # the browse page asks the code service ONE question — is this book a repository — so the page
     # it renders already carries the right default view
     mount_browse(app, browse_svc, code=code_svc)
@@ -402,6 +653,23 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .card import CardService
     from .card_api import mount_card
     mount_card(app, CardService(book_svc, browse_svc, staging_svc))
+    from .lists import ListService
+    from .lists_api import mount_lists
+    app.state.lists = ListService(book_svc, browse_svc, staging_svc)
+    mount_lists(app, app.state.lists)
+    from .timelines import TimelineService
+    from .timelines_api import mount_timelines
+    mount_timelines(app, TimelineService(app.state.lists))
+    from .media_lists import MediaListService
+    from .media_lists_api import mount_media_lists
+    mount_media_lists(app, MediaListService(staging_svc, browse_svc))
+    # STORE PRICES (§11h): one price per store per creator, staged; pushed on the review sheet
+    from .store_prices import StorePriceService
+    from .store_prices_api import mount_store_prices
+    mount_store_prices(app, StorePriceService(book_svc, staging_svc, browse_svc))
+    from .market import MarketService
+    from .market_api import mount_market
+    mount_market(app, MarketService(staging_svc, browse_svc))
     from .qrcard import QrCardService
     from .qrcard_api import mount_qrcards
     app.state.qrcards = QrCardService(book_svc, browse_svc, staging_svc)
@@ -409,20 +677,28 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .bookmark import BookmarkTypes
     from .bookmark_api import mount_bookmark
     mount_bookmark(app, BookmarkTypes(staging_svc))
+    from .web_archive import TYPE_NAMES as ARCHIVED_ARTICLE_TYPES
+    from .web_archive_api import mount_web_archive
+    mount_web_archive(app, BookmarkTypes(staging_svc, ARCHIVED_ARTICLE_TYPES))
     from .conversation import ConversationService
     from .conversation_api import mount_conversation
     conversation_svc = ConversationService(book_svc, staging_svc, browse_svc)
     mount_conversation(app, conversation_svc)
     from .nft_mint_api import MintService, mount_nft_mint
-    mount_nft_mint(app, MintService(book_svc, browse_svc, staging_svc))
+    mint_svc = MintService(book_svc, browse_svc, staging_svc)
+    mount_nft_mint(app, mint_svc)
     from .metarium import MetariumService
     from .metarium_api import mount_metarium
     metarium_svc = MetariumService(book_svc, browse_svc)
     app.state.metarium = metarium_svc
     mount_metarium(app, metarium_svc)
-    from .studio import StudioService
-    from .studio_api import mount_studio
-    mount_studio(app, StudioService(book_svc, staging_svc, graph_svc, metarium_svc))
+    # MY NFTS (R7): what the identity owns, holds and sent away, read only; TRANSFER (R8) on the person's click
+    from .nft_transfer import TransferService
+    from .nft_wallet import WalletService
+    from .nft_wallet_api import mount_nft_wallet
+    app.state.nft_wallet = WalletService(mint_svc, browse_svc, metarium_svc)
+    app.state.nft_transfer = TransferService(mint_svc, app.state.nft_wallet)
+    mount_nft_wallet(app, app.state.nft_wallet, app.state.nft_transfer)
     # THE NAME REGISTRY (R2): every <name>.local, chains derived from the archives held, apps stored
     from .hosts import HostRegistry, mount_hosts
     from .metarium_api import _held
@@ -448,20 +724,20 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .history import HistoryService
     from .history_api import mount_history
     history_svc = HistoryService(book_svc, browse_svc)
+    app.state.market.history = history_svc          # authorship for the market's ownership rule
     mount_history(app, history_svc)
-    # STUDIO (/studio): the room in X, Y, Z + T — introduction dates walked from each book's commits, read only
-    from .studio_spaces import StudioSpacesService, mount_studio_spaces
-    mount_studio_spaces(app, StudioSpacesService(history_svc))
-    # A HEADSET (headset.py): a separate READ-ONLY listener for a paired headset, off by default; set up at /headset
-    from .headset import HeadsetService
-    from .headset_api import mount_headset
-    from .localca import LocalCA
-
-    def _ca():
-        return LocalCA.for_data_dir(cfg.resolved_data_dir)
-
-    app.state.headset = HeadsetService(cfg.resolved_data_dir, main_app=app, ca_factory=_ca)
-    mount_headset(app, app.state.headset, _ca)
+    mint_svc.history = history_svc        # the mint sheet's authorship warning: who filed the record
+    # SHARE LINKS (§11c): a magic URL for a media list or item, and "Save to my mnembyte" as its license allows
+    from .share_links import ShareLinkService, install_log_redaction
+    install_log_redaction()
+    from .share_links_api import mount_share_links
+    mount_share_links(app, ShareLinkService(staging_svc, app.state.media_lists, browse_svc, metarium_svc,
+                                            history_svc, book_svc))
+    # FEEDS AND STORES FOR VISITORS (§11h): GET-only pages over T6 listings and T9 prices; the publish choice stages
+    from .feeds import PublishChoiceService, VisitorService
+    from .feeds_api import mount_feeds
+    mount_feeds(app, VisitorService(book_svc, app.state.market, app.state.share_links, staging_svc),
+                PublishChoiceService(staging_svc, browse_svc, app.state.market))
     from .profile import ProfileService
     from .profile_api import mount_profile
     mount_profile(app, ProfileService(book_svc, browse_svc, staging_svc))
@@ -472,7 +748,33 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .crossings_api import mount_crossings
     mount_crossings(app, CrossingService(book_svc, staging_svc))
     from .mailbox_api import mount_mailbox
-    mount_mailbox(app, MailboxService(book_svc, browse_svc), collect=browse_svc.collect_keys)
+    mailbox_svc = MailboxService(book_svc, browse_svc, on_namespace_reply=ns_svc.forget)
+    ns_svc.attach_services(mailbox_svc.delivered_services)    # design §6 PR 3: services under their code book
+    mount_mailbox(app, mailbox_svc, collect=browse_svc.collect_keys)
+    # ME AND MY MACHINES (actants design §7, §13, Q12; row D): the self-invite, its cancel, the confirmation card,
+    # and obeying the custodian's cleanup command. Both read the chain through the archive's own door.
+    from .actants import ActantService
+    from .actants_api import mount_actants
+    from .cleanup import CleanupService
+    def _chain(archive: str):
+        return book_svc.namespace_reader(archive)        # looked up per call: one door, read when asked
+    app.state.actants = ActantService(join_svc, book_svc, chain=_chain, snapshot=ns_svc.snapshot, mailbox=mailbox_svc)
+    app.state.cleanup = CleanupService(book_svc, browse_svc, staging_svc, mailbox_svc, chain=_chain)
+    mount_actants(app, app.state.actants, app.state.cleanup)
+    # AUTOMATED INBOX PROCESSING: the room applies every identity's mail on its own timer when the person
+    # turns it on; the agent part (tasks + the prompt) is served beside it
+    from .inbox_automation import InboxAutomation
+    from .inbox_automation_api import mount_inbox_automation
+    app.state.inbox_automation = InboxAutomation(mailbox_svc, cfg.resolved_data_dir,
+                                                 room_loopback_url(cfg.host, cfg.port),
+                                                 collect=browse_svc.collect_keys, staging=staging_svc)
+    mount_inbox_automation(app, app.state.inbox_automation)
+    # THE ROOM PAGE (lists plan, L2): the principal book as lists; derived lists reuse home's reads
+    from .room import RoomService
+    from .room_api import mount_room
+    app.state.room = RoomService(book_svc, browse_svc, staging_svc, app.state.lists, mailbox_svc.inbox,
+                                   namespaces=lambda: getattr(app.state, "namespaces", None))
+    mount_room(app, app.state.room)
     from .sites import SiteRegistry, SiteService
     from .sites_api import mount_sites
     sites_svc = SiteService(book_svc, browse_svc, staging_svc, code_svc,
@@ -483,6 +785,10 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .presentations_api import mount_presentations
     from .presentations import TYPE_NAMES as DECK_TYPES
     mount_presentations(app, PresentationService(sites_svc), BookmarkTypes(staging_svc, DECK_TYPES))
+    # AI-SESSION REELS: an ai_session record played from its version folder's own (deck-policy) site host
+    from .reels import ReelService
+    from .reels_api import mount_reels
+    mount_reels(app, ReelService(sites_svc))
     # INSTALLED SERVICES (R3): an app from a book on its own https://<name>.local; its host is served ONLY here
     from .services import ServiceService, mount_services
     services_svc = ServiceService(cfg.resolved_data_dir, sites_svc, app.state.hosts,
@@ -491,10 +797,35 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     app.state.name_had_app = services_svc.name_had_app
     app.state.services = services_svc
     mount_services(app, services_svc)
+    # THE APP BRIDGE: a command app that asked for books (and the person consented) reads them with a per-run token
+    from .app_bridge import AppBridge, mount_app_bridge, mount_app_bridge_writes, mount_push_pages
+    from .app_pushes import Owned, PushService, PushStore
+    services_svc.apphost.room_url = room_loopback_url(cfg.host, cfg.port)
+    push_svc = PushService(PushStore(cfg.resolved_data_dir), Owned(cfg.resolved_data_dir), staging_svc, book_svc)
+    bridge = AppBridge(services_svc.apphost, book_svc, browse_svc, staging=staging_svc, pushes=push_svc)
+
+    def _still_allowed(aid: str, archive: str, book: str):
+        """None when the app is still installed and its installed version still gives `book` stage, else why."""
+        rec = services_svc._record(aid)
+        if rec is None:
+            return "the app that asked has been uninstalled"
+        manifest = ((rec.get("versions") or {}).get(rec.get("version")) or {}).get("manifest") or {}
+        if not (manifest.get("room") or {}).get("books"):
+            return "the app's installed version asks for no books"
+        if bridge.scope(manifest, archive, book) != "stage":
+            return "the app's installed version may no longer stage in this book"
+        return None
+    push_svc.still_allowed = _still_allowed
+    staging_svc.app_owned_check = push_svc.app_staged_paths
+    mount_app_bridge(app, bridge)
+    mount_app_bridge_writes(app, bridge)
+    app.state.app_bridge_browse = browse_svc
+    app.state.app_bridge_staging = staging_svc
+    mount_push_pages(app, push_svc)
     # THE TARGET CARD: where work is about to land, shown before it lands (docs/target-card-plan.md)
     from .target import TargetService
     from .target_api import mount_targets
-    mount_targets(app, TargetService(book_svc))
+    mount_targets(app, TargetService(book_svc, namespaces=ns_svc))
 
     return app
 
@@ -536,7 +867,10 @@ def https_config(app, host: str, port: int, context):
             super().load()
             self.ssl = context
 
-    return _ContextConfig(app, host=host, port=port, proxy_headers=False)
+    out = _ContextConfig(app, host=host, port=port, proxy_headers=False)
+    from .share_links import install_log_redaction
+    install_log_redaction()            # after uvicorn configures its loggers: a share link's secret is never logged
+    return out
 
 
 def room_config(app, host: str, port: int, **kw):
@@ -544,7 +878,11 @@ def room_config(app, host: str, port: int, **kw):
     the room, and uvicorn's default trusts `X-Forwarded-Proto`/`-For` from loopback, which is EVERY client here;
     left on, a page could claim `https` on the plain-http listener and pass the app host's https-only door."""
     import uvicorn
-    return uvicorn.Config(app, host=host, port=port, proxy_headers=False, **kw)
+
+    from .share_links import install_log_redaction
+    out = uvicorn.Config(app, host=host, port=port, proxy_headers=False, **kw)
+    install_log_redaction()            # after uvicorn configures its loggers: a share link's secret is never logged
+    return out
 
 
 def permalink_hosts(app) -> set:
@@ -599,7 +937,7 @@ def tls_main(what: str, data_dir: str, out=None) -> int:
 def main() -> None:  # pragma: no cover — the console entrypoint
     import argparse
 
-    import uvicorn
+    from . import issue
 
     ap = argparse.ArgumentParser(prog="readingroom")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -622,9 +960,17 @@ def main() -> None:  # pragma: no cover — the console entrypoint
                         "MNEM_ROOM_LOCAL_TLS=1 turns it on, --no-local-tls off")
     t = sub.add_parser("tls", help="the room's local certificate authority for https://<name>.local")
     t.add_argument("what", choices=["status", "init", "trust-command"])
+    issue.add_parser(sub)       # `readingroom issue`: a prefilled GitHub issue link; sends nothing
+    from . import headless_join
+    headless_join.add_parser(sub)   # `readingroom join --headless`: a machine with no browser (actants design §8)
     a = ap.parse_args()
+    if a.cmd == "join":
+        raise SystemExit(headless_join.main(a))
     if a.cmd == "tls":
         raise SystemExit(tls_main(a.what, Config.from_env().resolved_data_dir))
+    if a.cmd == "issue":
+        raise SystemExit(issue.run(a.kind, a.title, info=a.info, open_=a.open_))
+    import uvicorn
     # without this every INFO line (the anchoring committer's progress among them) is dropped: the
     # module loggers inherit the root's WARNING (a lesson from an earlier dashboard)
     import logging
@@ -635,17 +981,35 @@ def main() -> None:  # pragma: no cover — the console entrypoint
     if bool(a.tls_cert) != bool(a.tls_key):
         raise SystemExit("--tls-cert and --tls-key go together")
     a.local_tls = local_tls_wanted(a.local_tls, os.environ.get("MNEM_ROOM_LOCAL_TLS"), bool(a.tls_cert))
+    # an install from the zip updates itself (readingroom/update_loop.py): start on its verified payload, if any
+    # (this re-executes and does not return), and settle an update left on trial
+    from . import update_loop
+    data_dir = Config.from_env().resolved_data_dir
+    argv = sys.argv[1:]
+    update_loop.boot(data_dir, argv)
     for port in [a.port] + ([a.tls_port] if (a.tls_cert or a.local_tls) else []):
         busy = port_in_use(a.host, port)
         if busy:
             raise SystemExit(busy)
-    app = create_app(Config.from_env(host=a.host, port=a.port))
+    try:
+        app = create_app(Config.from_env(host=a.host, port=a.port))
+    except Exception as e:
+        update_loop.startup_failed(data_dir, argv, e)      # a payload on trial: switch back (does not return)
+        raise
     # PERMALINK HOSTS (N3): each archive's <name>.local, published over mDNS (D1) while the room runs
     stop = None
     if not a.no_mdns:
         from .mdns import make_publisher, run_in_background
         pub = make_publisher(a.tls_port if (a.tls_cert or a.local_tls) else a.port)
         stop = run_in_background(pub, app.state.hosts.labels)      # every registry name, apps included (R2)
+    def before_exec() -> None:                       # an update restarts this process: end what it started
+        if stop is not None:
+            stop.set()
+            pub.stop()
+        host = getattr(app.state, "services", None)
+        if host is not None:
+            host.apphost.stop_all()
+    update_loop.start(app, data_dir, argv=argv, port=a.port, host=a.host, before_exec=before_exec)
     servers = [uvicorn.Server(room_config(app, a.host, a.port))]
     if a.tls_cert:
         # https for the <name>.local hosts on its own port (D2); http on --port is unchanged
@@ -664,10 +1028,11 @@ def main() -> None:  # pragma: no cover — the console entrypoint
             # a broken or lapsed authority must not take the room down: http keeps serving, https waits
             log.error("tls: https is off: %s (readingroom tls status)", e)
     import asyncio
+    interrupted = False
     try:
         asyncio.run(_serve_all(servers))
     except KeyboardInterrupt:
-        pass                                    # Ctrl-C: the servers have shut down; end quietly
+        interrupted = True                      # Ctrl-C: the servers have shut down; end quietly
     finally:
         if stop is not None:
             stop.set()
@@ -675,6 +1040,10 @@ def main() -> None:  # pragma: no cover — the console entrypoint
         host = getattr(app.state, "services", None)
         if host is not None:
             host.apphost.stop_all()                    # command apps end with the room
+        # a payload on trial: forgiven when the room came up and was stopped on purpose; failed (switched back,
+        # re-executed) when it never came up, e.g. its lifespan raised after create_app (uvicorn exits)
+        update_loop.shutting_down(data_dir, argv,
+                                  came_up=interrupted or all(getattr(s, "started", False) for s in servers))
 
 
 def local_https(app, ca, a, log, servers, uvicorn) -> None:  # pragma: no cover — part of the console entrypoint

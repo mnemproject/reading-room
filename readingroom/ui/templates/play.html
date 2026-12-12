@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if info %}{{ info.reel.label or 'AI session' }}{% else %}AI session{% endif %} · mnem</title>
+  <link rel="stylesheet" href="{{ static('tokens.css') }}">
+  <link rel="stylesheet" href="{{ static('present.css') }}">
+  <link rel="stylesheet" href="{{ static('play.css') }}">
+</head>
+<body class="present-page play-page">
+  <header class="pr-bar">
+    <a class="pr-back mono" href="/browse/{{ archive | urlencode }}/{{ book | urlencode }}?folder={{ folder | urlencode }}&select={{ record | urlencode }}" title="back to the record">← browse</a>
+    <span class="pr-title" id="pl-title">{% if info %}{{ info.reel.label or record }}{% else %}AI session{% endif %}</span>
+    {% if info %}
+    {% if info.reel.versions %}
+    <label class="pl-pick mono" title="the session's versions, oldest first">
+      <span class="faint">version</span>
+      <select id="pl-version">
+        {% for v in info.reel.versions %}
+        <option value="{{ v.path }}"{% if v.path == info.reel.version %} selected{% endif %}>{{ v.at }}{% if v.title %} · {{ v.title }}{% endif %}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <span class="pr-tools">
+      <a class="pl-tab" id="pl-newtab" href="{{ info.reel_url }}" target="_blank" rel="noopener noreferrer"
+         title="open the storyboard on its own host, in a tab of its own">Open in new tab ↗</a>
+    </span>
+    {% endif %}
+  </header>
+
+  {% if error %}
+  <main class="pr-error">
+    <p>This record can't be played as an AI session.</p>
+    <p class="mono faint">{{ error }}</p>
+  </main>
+  {% else %}
+  <main class="pr-main">
+    <section class="pr-center">
+      <div class="pr-stage" id="pl-stage" data-aspect="{{ info.reel.aspect }}">
+        <iframe id="pl-frame" src="{{ info.reel_url }}" title="{{ info.reel.label or 'storyboard' }}"
+                sandbox="allow-scripts allow-same-origin" allow="autoplay" referrerpolicy="no-referrer"></iframe>
+        <!-- drawn by the ROOM over the reel, which cannot cover it: the stage is the reel's content, not the room -->
+        <div class="pr-mark mono" aria-hidden="true">reel · not the room</div>
+      </div>
+      <div class="pl-controls" id="pl-controls">
+        <button type="button" id="pl-play" class="pl-primary" title="play / pause (space)">Play</button>
+        <button type="button" id="pl-restart" title="from the start (Home)">⟲</button>
+        <input type="range" id="pl-scrub" min="0" max="{{ info.reel.duration or 0 }}" step="0.1" value="0"
+               aria-label="position" {% if not info.reel.duration %}disabled{% endif %}>
+        <span class="pl-time mono" id="pl-time">0:00{% if info.reel.duration %} / –{% endif %}</span>
+        <label class="pl-loop mono" title="play again from the start at the end (L)"><input type="checkbox" id="pl-loop" checked> loop</label>
+      </div>
+      <div class="pr-under">
+        <div class="pl-about faint">{{ info.reel.at }}{% if info.reel.summary %} · {{ info.reel.summary }}{% endif %}</div>
+        <div class="pr-note mono faint" id="pl-note">{{ info.reel.note }}</div>
+      </div>
+    </section>
+  </main>
+  {% endif %}
+
+  {% if info %}
+  <script>window.REEL = {{ {"info": info} | tojson }};</script>
+  <script src="{{ static('play.js') }}"></script>
+  {% endif %}
+</body>
+</html>

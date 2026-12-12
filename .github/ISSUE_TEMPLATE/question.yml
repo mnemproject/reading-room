@@ -1,0 +1,51 @@
+name: Question
+description: Ask how something works, or what to do next.
+title: "question: "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask away. **Never paste** keys, recovery words, grants, tokens or private archive content.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part is this about?
+      options:
+        - Reading Room
+        - Archivist
+        - mnem.com site
+        - Docs
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you have tried
+      description: Docs you read, commands you ran, what they said.
+    validations:
+      required: false
+  - type: textarea
+    id: version
+    attributes:
+      label: Version
+      description: Optional. The output of `readingroom issue --info`.
+      placeholder: output of `readingroom issue --info`
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed keys, recovery words, grants, tokens and private archive content from this question
+          required: true

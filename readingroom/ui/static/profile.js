@@ -34,9 +34,11 @@
     if (p.whoami_root) row(dl, 'read at root', null, window.chainText.kuri(p.whoami_root));
     var pr = $('prof-projects'); pr.textContent = '';
     var projects = w.projects || [];
-    if (!projects.length) pr.appendChild(el('p', 'note', 'on no projects yet — a join_project your custodian fulfils puts one here'));
+    if (!projects.length) pr.appendChild(el('p', 'note', 'on no projects — projects are replaced by namespaces; the namespaces you are seated in are on the home page'));
     projects.forEach(function (pj) {
       var line = el('p', 'mono'); line.appendChild(el('strong', '', pj.project_id || '?'));
+      // whoami 2.2.0: the namespace the project lives in, when the custodian recorded one
+      if (pj.namespace) line.appendChild(el('span', 'note', ' in ' + pj.namespace));
       (pj.roles || []).forEach(function (r) { line.appendChild(document.createTextNode(' ')); line.appendChild(el('span', 'chip role', r)); });
       if (!(pj.roles || []).length) line.appendChild(el('span', 'note', ' no role recorded'));
       pr.appendChild(line);

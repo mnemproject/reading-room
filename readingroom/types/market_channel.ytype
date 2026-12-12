@@ -1,0 +1,118 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "market_channel",
+  "label": "Market channel",
+  "description": "A seller's marketplace channel (mnembyte-hosting-design §11f, §11h). A seller may have many. Rules: (1) the MEDIUM is picked first and is IMMUTABLE: a later version of the record with another medium is refused by the room at write time and again at push (make a new channel instead); (2) `kinds` are the media kinds the channel accepts, each one of its medium's kinds (readingroom/market.py MEDIUMS), at least one; a listing in the channel must be of one of them; (3) it carries no price: what a store charges is the store's own (one price per store). Filed flat at /market/channels/<slug>.yobj (bounded: at most 200 channels per book). Book-local first (governance §9b); a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "title",
+      "medium",
+      "kinds"
+    ],
+    "properties": {
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80,
+        "description": "What buyers see the channel called."
+      },
+      "medium": {
+        "type": "string",
+        "enum": [
+          "video",
+          "shorts",
+          "music",
+          "vr",
+          "ar",
+          "images",
+          "podcasts",
+          "books",
+          "photography"
+        ],
+        "description": "The channel's medium, chosen first and fixed for the channel's life."
+      },
+      "kinds": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "180-stereo-video",
+            "360-photo",
+            "360-video",
+            "3d-render",
+            "album",
+            "animation",
+            "ar-art",
+            "ar-filter",
+            "ar-object",
+            "ar-scene",
+            "asmr",
+            "audiobook",
+            "beat",
+            "clip",
+            "comic",
+            "comic-page",
+            "concert",
+            "digital-painting",
+            "dj-mix",
+            "documentary",
+            "ebook",
+            "generative-art",
+            "gif",
+            "illustration",
+            "lesson",
+            "loop",
+            "meditation",
+            "meme",
+            "movie",
+            "music-video",
+            "photo",
+            "pixel-art",
+            "podcast-episode",
+            "poster",
+            "radio-show",
+            "reel",
+            "ringtone",
+            "series-episode",
+            "short",
+            "short-film",
+            "sound-effect",
+            "spoken-word",
+            "stems",
+            "sticker",
+            "track",
+            "trailer",
+            "vlog",
+            "volumetric-capture",
+            "vr-experience",
+            "wallpaper"
+          ]
+        },
+        "description": "The media kinds the channel accepts; each must be a kind of its medium."
+      },
+      "about": {
+        "type": "string",
+        "maxLength": 2000,
+        "description": "A few words about the channel."
+      },
+      "created_at": {
+        "type": "string"
+      },
+      "updated_at": {
+        "type": "string"
+      }
+    }
+  }
+}

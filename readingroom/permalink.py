@@ -16,7 +16,8 @@ D2, AMENDED 2026-11-30 (docs/metarium-links-plan.md, L2): the room mints `http:/
 standard port, because that opens with no certificate and no port forward. When the room serves https this computer
 trusts, a visit to the http form is redirected there (server.py). A permalink is DERIVED, never stored in a record:
 records store metarium:// URIs (readingroom/links.py), so changing the port or scheme re-mints nothing.
-`parse_permalink` still reads every form minted before: `https://<name>.local/…` and http with any port.
+An AGENT'S ROOM (docs/agent-environments.md) runs on its own port, so the port minted is the one this room serves
+(`set_port`, called by create_app); the person's room serves 8377. `parse_permalink` still reads every form minted before: `https://<name>.local/…` and http with any port.
 """
 from __future__ import annotations
 
@@ -32,8 +33,23 @@ class PermalinkError(ValueError):
     """Not a permalink, or one that cannot be minted. The message names what is wrong."""
 
 
-#: the room's standard port: what a permalink names (D2 as amended 2026-11-30)
+#: the room's standard port: what a permalink names by default (D2 as amended 2026-11-30)
 PORT = 8377
+#: the port THIS room runs on (create_app sets it from Config.port): an agent's room (docs/agent-environments.md)
+#: runs on its own port, and its permalinks must name the room that serves them
+_running_port = PORT
+
+
+def set_port(port: int) -> None:
+    """Mint permalinks on `port` from now on (the server calls this once with the port it serves)."""
+    global _running_port
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise PermalinkError(f"{port!r} is not a port")
+    _running_port = port
+
+
+def room_port() -> int:
+    return _running_port
 
 # scheme, host (<name>.local), optional port (http only; https permalinks minted before 2026-11-30 name none),
 # then /<channel>/<path>
@@ -51,14 +67,14 @@ def permalink_for(archive: str, channel: int, path: str) -> Optional[str]:
         raise PermalinkError(f"the channel must be a whole number, not {channel!r}")
     if not _clean_path(path) or path == "/":
         raise PermalinkError(f"{path!r} is not a clean path in a book")
-    return f"http://{host}:{PORT}/{channel}/{quote(path.lstrip('/'), safe='/-._~')}"
+    return f"http://{host}:{_running_port}/{channel}/{quote(path.lstrip('/'), safe='/-._~')}"
 
 
 def parse_permalink(url: str) -> dict:
     """{name, channel, path} of a permalink. Raises PermalinkError naming what is wrong."""
     m = _URL_RE.match(url) if isinstance(url, str) else None
     if not m:
-        raise PermalinkError(f"{url!r} is not a permalink (http://<name>.local:{PORT}/<channel>/<path>)")
+        raise PermalinkError(f"{url!r} is not a permalink (http://<name>.local:{_running_port}/<channel>/<path>)")
     if m["scheme"] == "https" and m["port"]:
         raise PermalinkError(f"{url!r}: a permalink names no port")
     name = m["host"]

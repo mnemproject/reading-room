@@ -10,6 +10,8 @@
 //   - a path in this book → the caller's bookHref(path) (a ?folder=&select= deep link); clicking opens it in place
 //   - an https:// URL     → itself, in a new tab, with no opener and no referrer
 //   - anything else       → plain text, no link
+// A conversation action whose outcome ends with `[output <n>-<i>.cast]` shows one collapsed row, `$ command`, that
+// reads the output beside the record (opts.readLeaf, with opts.recordPath) and opens it as a terminal (terminal.js).
 // Driven by browse.js; node-tested with a stand-in document (tests/test_reading_view.py).
 (function (root) {
   'use strict';
@@ -164,6 +166,118 @@
     return this.section(title + ' · ' + list.length, [ul]);
   };
 
+  // ---- terminal outputs (T4/T5): a saved action's outcome ENDS with `[output <n>-<i>.cast]`; the file sits beside
+  // the record at `<record path minus .yobj>/outputs/<n>-<i>.cast` in the same book, and the record's graph names it
+  // with a rel:creates edge whose yobj_label is `<n>.<i> $ <command>`.
+  // Matched in LINEAR time on untrusted text: the outcome is trimmed at its end with String.prototype.trimEnd (never
+  // a /\s+$/-style regex, which backtracks quadratically on long runs of spaces) and the tag is looked for only in
+  // the last TAG_TAIL characters, anchored at the end.
+  var OUTPUT_TAG = /\[output (\d{1,6})-(\d{1,6})\.cast\]$/;
+  var TAG_TAIL = 40;
+  function trimEnd(t) {
+    if (typeof t.trimEnd === 'function') return t.trimEnd();
+    var i = t.length; while (i > 0 && /\s/.test(t.charAt(i - 1))) i--; return t.slice(0, i);
+  }
+  function outputTag(outcome) {
+    var t = trimEnd(str(outcome)), m = OUTPUT_TAG.exec(t.slice(-TAG_TAIL));
+    return m ? { file: Number(m[1]) + '-' + Number(m[2]) + '.cast', rest: trimEnd(t.slice(0, t.length - m[0].length)) } : null;
+  }
+  // the record's own folder (its path minus .yobj), or null when the record's path is not known
+  // The room's own path, RAW (a book path is not a URI: `50%-done` is a name, not an escape). Only a climbing or
+  // empty segment, or a control character, refuses it.
+  Reader.prototype.recordFolder = function () {
+    var rp = str(this.opts.recordPath);
+    if (!rp || rp.charAt(0) !== '/') return null;
+    var dir = rp.replace(/\.yobj$/i, ''), segs = dir.split('/').slice(1);
+    for (var i = 0; i < segs.length; i++) {
+      if (segs[i] === '' || segs[i] === '.' || segs[i] === '..' || /[\u0000-\u001f\u007f]/.test(segs[i])) return null;
+    }
+    return segs.length ? dir : null;
+  };
+  // the path of an output beside this record, or null when the record's own path is not known
+  Reader.prototype.outputPath = function (file) {
+    var dir = this.recordFolder();
+    return dir ? dir + '/outputs/' + file : null;
+  };
+  // the command an output was made by. Only an edge to THIS record's output counts (its metarium path is exactly
+  // `<record folder>/outputs/<file>`), and when several do the room's is the last (T4 appends it after the agent's).
+  // Its label must be `<n>.<i> $ <command>`; anything else (T4's `<n>.<i> terminal output` for an output with no
+  // command, an edge to another record's output) falls back to the action's target.
+  Reader.prototype.outputCommand = function (file, action) {
+    var want = this.outputPath(file), g = arr(this.rec && this.rec.graph), label = null;
+    if (want) {
+      for (var i = 0; i < g.length; i++) {
+        var e = obj(g[i]), m = METARIUM.exec(str(e.yobj));
+        if (!m) continue;
+        var segs = cleanSegments(m[3] || '/');
+        if (segs && '/' + segs.join('/') === want) label = str(e.yobj_label);
+      }
+    }
+    var cmd = label && /^\d+\.\d+ \$ (.+)$/.exec(label);
+    return cmd ? cmd[1] : str(action.target);
+  };
+  // one collapsed row: `$ command`, and once the cast is read, its exit and duration. Clicking it reads the leaf
+  // (through opts.readLeaf, the room's own read of a path in this book) once, and shows it as a terminal in place.
+  Reader.prototype.output = function (file, action) {
+    var self = this, path = this.outputPath(file), term = root.terminal;
+    var wrap = this.el('div', 'rd-output');
+    var row = this.el('button', 'rd-output-row');
+    row.setAttribute('type', 'button');
+    row.setAttribute('aria-expanded', 'false');
+    row.appendChild(this.el('span', 'rd-output-caret', '▸'));
+    row.appendChild(this.el('span', 'rd-output-cmd mono', '$ ' + this.outputCommand(file, action)));
+    var status = row.appendChild(this.el('span', 'rd-output-status mono faint', ''));
+    var box = this.el('div', 'rd-output-body');
+    box.hidden = true;
+    wrap.appendChild(row); wrap.appendChild(box);
+    var read = null, open = false;
+    function say(cls, text) { box.textContent = ''; box.appendChild(self.el('p', cls + ' faint', text)); }
+    // the plain-text fallback is held to terminal.js's size limit: the first and last halves, with a marker
+    function plain(text) {
+      var max = (term && term.MAX_CHARS) || 2 * 1024 * 1024, pre = self.el('pre', 'mono rd-json');
+      if (text.length <= max) { pre.textContent = text; return pre; }
+      var half = Math.floor(max / 2);
+      pre.appendChild(self.doc.createTextNode(text.slice(0, half)));
+      pre.appendChild(self.el('span', 'term-cut', '\n… ' + Math.round((text.length - 2 * half) / 1024) + ' KB not shown here; download has the rest …\n'));
+      pre.appendChild(self.doc.createTextNode(text.slice(text.length - half)));
+      return pre;
+    }
+    function show(text) {
+      box.textContent = '';
+      var parsed = term ? term.parse(text) : null;
+      var node = parsed && !parsed.error ? term.render(parsed) : null;
+      if (!node) {
+        box.appendChild(self.el('p', 'faint', 'Shown as plain text: ' + ((parsed && parsed.error) || 'the terminal view is not loaded') + '.'));
+        box.appendChild(plain(text));
+        return;
+      }
+      var f = term.footerText(parsed.header);
+      if (f) { status.textContent = f.text; status.className = 'rd-output-status mono ' + (f.ok === false ? 'fail' : f.ok ? 'ok' : 'faint'); }
+      box.appendChild(node);
+    }
+    // a leaf that is not there (the reader's `missing`: a 404, or the room's 409 NotInTree) is an answer, kept; any
+    // other failure — the network, a 5xx, a refusal, a body that is not text, a throw while drawing — says so and is
+    // forgotten, so opening the row again reads again
+    function fail(er) {
+      if (er && er.missing === true) { say('rd-output-missing', 'output not in this book'); return; }
+      read = null;
+      say('rd-output-failed', 'could not read the output' + (er && er.status ? ' (HTTP ' + er.status + ')' : ''));
+    }
+    row.addEventListener('click', function () {
+      open = !open;
+      box.hidden = !open;
+      row.setAttribute('aria-expanded', open ? 'true' : 'false');
+      row.firstChild.textContent = open ? '▾' : '▸';
+      if (!open || read) return;
+      if (!path || typeof self.opts.readLeaf !== 'function') { read = true; say('rd-output-missing', 'output not in this book'); return; }
+      box.textContent = 'loading…';
+      read = Promise.resolve().then(function () { return self.opts.readLeaf(path); })
+        .then(function (text) { if (typeof text !== 'string') throw new Error('not text'); show(text); })
+        .catch(fail);
+    });
+    return wrap;
+  };
+
   Reader.prototype.actions = function (acts) {
     var self = this;
     acts = arr(acts).filter(function (a) { return a && typeof a === 'object'; });
@@ -173,13 +287,17 @@
       var li = self.el('li', 'rd-action');
       if (str(a.kind)) li.appendChild(self.el('span', 'chip', a.kind));
       if (str(a.target)) li.appendChild(self.link(a.target));
-      if (str(a.outcome)) li.appendChild(self.el('div', 'rd-text faint', a.outcome));
+      // the output tag is shown as its row, not as text: the outcome reads without it
+      var tag = outputTag(a.outcome), said = tag ? tag.rest : str(a.outcome);
+      if (said) li.appendChild(self.el('div', 'rd-text faint', said));
+      if (tag) li.appendChild(self.output(tag.file, a));
       ul.appendChild(li);
     });
     return ul;
   };
 
   Reader.prototype.conversation = function (rec) {
+    this.rec = rec;
     var self = this, page = this.el('article', 'rd-page rd-conversation');
     page.appendChild(this.head(rec, 'conversation'));
     var win = obj(rec.window), env = obj(rec.environment);
@@ -274,5 +392,5 @@
     return isConversation(rec) ? r.conversation(rec) : r.record(rec);
   }
 
-  root.rrReading = { render: render, isConversation: isConversation, targetLink: targetLink };
+  root.rrReading = { render: render, isConversation: isConversation, targetLink: targetLink, outputTag: outputTag };
 })(typeof window !== 'undefined' ? window : globalThis);

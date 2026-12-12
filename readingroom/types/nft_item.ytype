@@ -1,10 +1,10 @@
 {
   "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
-  "$version": "1.0.0",
+  "$version": "1.1.0",
   "$role": "type-definition",
   "name": "nft_item",
   "label": "NFT item",
-  "description": "One pallet_nfts item, as a record in its issuer's nfts channel at /collections/<collection>/items/<item>.yobj. It holds the item metadata JSON (name, description, image, animation_url, external_url, attributes, properties.metarium = the record the NFT stands for) by content address (source), and names that file's exact bytes by IPFS CID. On chain, set_metadata carries a small JSON naming the file by ipfs:// and this record by metarium://.",
+  "description": "One pallet_nfts item, as a record in its issuer's nfts channel at /collections/<collection>/items/<item>.yobj. It holds the item metadata JSON (name, description, image, animation_url, external_url, attributes, properties.metarium = the record the NFT stands for) by content address (source), and names that file's exact bytes by IPFS CID. On chain, set_metadata carries a small JSON naming the file by ipfs:// and this record by metarium://. An edition's copy (1.1.0, additive) also carries edition_number (1..edition_size), edition_size (fixed at mint) and license_ref (nullable).",
   "kind": "concrete",
   "final": false,
   "singleton": false,
@@ -158,6 +158,23 @@
             "type": "string"
           }
         }
+      },
+      "edition_number": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "This copy's number in its edition: 3 in \"3 of 10\". Added in 1.1.0; absent on an NFT that is not part of an edition."
+      },
+      "edition_size": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "How many copies the edition holds, fixed when its collection was created (pallet_nfts max_supply). Added in 1.1.0."
+      },
+      "license_ref": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "The license this edition is offered under: a book path or a metarium:// / ipfs:// / https:// URI of a `license` record, or null when none is named. Added in 1.1.0."
       }
     }
   }

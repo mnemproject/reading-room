@@ -68,6 +68,8 @@
         <div><button type="submit" class="dr-mut">Add connection</button></div>
       </form>
       <p id="dr-conn-note" class="mono dr-note" role="status"></p>
+      <!-- "TRY MNEMBYTE" in the "where should this go?" step (hosting design §1a), unless the person said not now -->
+      <div id="dr-mnembyte-offer" hidden></div>
     </section>
 
     <section aria-labelledby="dr-push-h">
@@ -92,5 +94,6 @@
 {% block scripts %}
 <script>window.DRAFT = {id: {{ draft.id | tojson }}, closed: {{ (draft.state == 'closed') | tojson }}};</script>
 <script src="{{ static('draftkit.js') }}"></script>
+<script src="{{ static('mnembyte_offer.js') }}"></script>
 <script src="{{ static('draft.js') }}"></script>
 {% endblock %}

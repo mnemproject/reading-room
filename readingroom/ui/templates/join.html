@@ -17,6 +17,9 @@ before anything is done. Your keys never leave this computer; the custodian revi
       <input id="alias" class="mono" placeholder="e.g. family-archive" autocomplete="off">
     </label>
     <button id="load" class="secondary">Look up this link</button>
+    <!-- an invite link opened as a /join fragment link: named, and looked up only when the person says so -->
+    <p id="invite-ready" class="note" hidden>An invite link is ready. It will ask <strong id="invite-host" class="mono"></strong>
+      what it is for. <button type="button" id="invite-go">Look up this invite</button></p>
     {% if deployments %}
     <p class="sub">…or an archive this room already holds:</p>
     <div id="held-list" class="held-list" role="radiogroup" aria-label="archives this room holds">
@@ -46,28 +49,31 @@ before anything is done. Your keys never leave this computer; the custodian revi
         anyone who reads both chains sees one person, and that cannot be undone</label>
       <input id="reuse-label" class="mono" placeholder="label on this archive (optional — needed if yours is taken here)">
     </div>
+    <!-- what the invite brings (the custodian's preview at the intake), shown before the deposit -->
+    <div id="invite-brings" class="invite-brings" aria-live="polite" hidden></div>
     <p id="will-happen" class="will-happen" aria-live="polite"></p>
     <button id="go">Continue</button>
-    <!-- reached through “From my 12 words, or my encrypted backup file”, then Continue -->
+    <!-- reached through “From my recovery words, or my encrypted backup file”, then Continue -->
     <div id="restore" class="restore-box" hidden>
         <h3>Bring back your identity</h3>
-        <p class="sub">Bring back an identity you already have on this archive, from the 12 words you wrote
+        <p class="sub">Bring back an identity you already have on this archive, from the recovery words you wrote
           down or the encrypted backup file you saved. The room checks the chain seats that address, puts the identity in your operator vault, and
           collects your book keys from your principal book. If the archive does not seat it, you can send a
           join request with the same words instead. The words go only to this room, on this computer.</p>
         <form id="restore-form" autocomplete="off">
-          <label class="mono"><input type="radio" name="from" value="words" checked> my 12 words</label>
+          <label class="mono"><input type="radio" name="from" value="words" checked> my recovery words (12 or 24)</label>
           <label class="mono"><input type="radio" name="from" value="file"> my encrypted backup file</label>
           <div id="restore-words">
             <textarea name="words" rows="3" class="mono" spellcheck="false" autocapitalize="off"
-                      placeholder="your 12 words, in order"></textarea>
+                      placeholder="your recovery words, in order — 12 or 24"></textarea>
           </div>
           <div id="restore-file" hidden>
             <input type="file" name="file" accept=".json,application/json">
             <input type="password" name="file_password" placeholder="the file's password" autocomplete="current-password">
             <p class="note">The file is opened here in your browser; the password is not sent anywhere.</p>
           </div>
-          <input name="intake_url" class="mono" placeholder="the archive's link (needed if this machine has never joined it)">
+          <input name="intake_url" class="mono" placeholder="the archive's link (needed if this machine has never joined it)"
+                 autocomplete="off">
           <input name="label" placeholder="label for this identity (e.g. my-laptop)">
           <button>Restore</button>
         </form>
@@ -84,24 +90,16 @@ before anything is done. Your keys never leave this computer; the custodian revi
   <section id="steps" hidden>
     <div id="step-mint" hidden>
       <h2>Mint the new identity</h2>
-      <p class="sub">Mint your identity on this machine, then back it up (your 12 words, or an encrypted file).</p>
-      <!-- ONE FIELD PER ROW, label above, helper under (2026-11-29): the old single row of three small boxes cut its own examples off. -->
+      <p class="sub">Mint your identity on this machine, then back it up (your 24 words, or an encrypted file).</p>
+      <!-- ONE FIELD (actants design §6, Q11): the machine's nickname. No name and no email at the join: your custodian
+           entered your details when they created you. The nickname names THIS MACHINE, never you. -->
       <form id="mint-form" class="mint-form">
         <div class="mint-field">
-          <label for="mint-name">Identity label</label>
-          <input id="mint-name" name="name" required autocomplete="off" spellcheck="false" autocapitalize="off">
-          <p class="note">For your reference only — a name for this identity on this machine, so you can tell your
-            identities apart. Lowercase works best, for example <code>my-laptop</code>.</p>
-        </div>
-        <div class="mint-field">
-          <label for="mint-full-name">Full name <span class="optional">optional</span></label>
-          <input id="mint-full-name" name="full_name" autocomplete="name">
-          <p class="note">Goes to the custodian with your join request, so they know who is asking.</p>
-        </div>
-        <div class="mint-field">
-          <label for="mint-email">Email <span class="optional">optional</span></label>
-          <input id="mint-email" name="email" type="email" autocomplete="email">
-          <p class="note">Goes to the custodian with your join request, so they can reach you about it.</p>
+          <label for="mint-name">This machine's nickname</label>
+          <input id="mint-name" name="name" required minlength="2" maxlength="32" autocomplete="off" spellcheck="false" autocapitalize="off">
+          <p class="note">A name for this machine, for example <code>my-laptop</code>: 2 to 32 letters, digits, spaces,
+            <code>-</code>, <code>_</code> or <code>.</code>. Your custodian sees it on the approval card, and it must differ
+            from your other machines' nicknames.</p>
         </div>
         <button class="big">Mint identity</button>
       </form>
@@ -120,7 +118,7 @@ before anything is done. Your keys never leave this computer; the custodian revi
       <p class="sub" id="backup-ways-line">Choose one way — either is a full backup of this identity.</p>
       <div class="who-list backup-ways" id="backup-ways" role="radiogroup" aria-label="how to back up">
         <label class="who-option selected"><input type="radio" name="backup-way" value="words" checked>
-          <span><strong>Write down the 12 words</strong>
+          <span><strong>Write down <span class="words-way">your recovery</span> words</strong>
             <span class="note mono who-detail">on paper, in order · shown once, then three are asked back</span></span></label>
         <label class="who-option"><input type="radio" name="backup-way" value="file">
           <span><strong>Save an encrypted backup file</strong>
@@ -132,7 +130,7 @@ before anything is done. Your keys never leave this computer; the custodian revi
            screen proves nothing. The words exist on this page only between the mint and the check: in one browser
            variable, never stored, never sent anywhere, never shown again. -->
       <div id="words-once" hidden>
-        <p class="sub">These 12 words are your identity — your address and your encryption key both come
+        <p class="sub">These <span class="words-n"></span> words are your identity — your address and your encryption key both come
           from them. <strong>Write them down, in order, on paper.</strong> They are shown this once. Anyone
           who has them can act as you; lose them and nobody — not even your custodian — can restore this seat.</p>
         <p class="sub danger-note"><strong>Paper only.</strong> Do not take a screenshot or a photo of these words, and do
@@ -190,7 +188,8 @@ before anything is done. Your keys never leave this computer; the custodian revi
       <p class="sub">The intake URL, or the invite link the custodian sent you — it already carries the
         archive name and the invite token when it has them.</p>
       <form id="deposit-form">
-        <input name="intake_url" class="mono" placeholder="https://join.example.net/join/archive?invite=…" required>
+        <input name="intake_url" class="mono" placeholder="https://join.example.net/join/archive?invite=…" required
+               autocomplete="off">
         <button>Send join request</button>
         <details>
           <summary class="mono">the link didn't carry it</summary>
@@ -216,7 +215,7 @@ before anything is done. Your keys never leave this computer; the custodian revi
         custodian cannot reach you — replies, relayed requests and curated shares all resolve through it.</p>
       <button id="register">Unwrap keys and register</button>
       <div id="restored-keys" hidden>
-        <p class="sub">This identity came back from its 12 words, so its keys come from the grants your
+        <p class="sub">This identity came back from its recovery words, so its keys come from the grants your
           custodian filed in your principal book.</p>
         <button id="collect-keys">Collect my keys</button>
         <span class="note mono" id="collect-note"></span>

@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
 from typing import Any, Optional
 
 from .books import BookService
@@ -73,17 +74,23 @@ class HistoryService:
         root = (self.books.head(archive, book) or {}).get("root_kuri")
         return head, root
 
-    def _commit(self, store, kuri: str) -> dict:
-        with contextlib.closing(self._db()) as con:
+    def _commit(self, store, kuri: str, con: Optional[sqlite3.Connection] = None) -> dict:
+        """A commit yObj, from the local cache or the store. `con`: one connection held across a walk."""
+        own = con is None
+        con = con or self._db()
+        try:
             row = con.execute("SELECT body FROM commits WHERE kuri=?", (kuri,)).fetchone()
-        if row:
-            return json.loads(row[0])
-        commit = json.loads(bytes(store.get(kuri)).decode("utf-8"))
-        if commit.get("ytype") != "/ytypes/commit/":
-            raise JoinError(f"{kuri} is not a commit yObj")
-        with contextlib.closing(self._db()) as con, con:
-            con.execute("INSERT OR IGNORE INTO commits VALUES (?,?)", (kuri, json.dumps(commit)))
-        return commit
+            if row:
+                return json.loads(row[0])
+            commit = json.loads(bytes(store.get(kuri)).decode("utf-8"))
+            if commit.get("ytype") != "/ytypes/commit/":
+                raise JoinError(f"{kuri} is not a commit yObj")
+            with con:
+                con.execute("INSERT OR IGNORE INTO commits VALUES (?,?)", (kuri, json.dumps(commit)))
+            return commit
+        finally:
+            if own:
+                con.close()
 
     @staticmethod
     def _folder_path(item: dict) -> str:
@@ -156,6 +163,245 @@ class HistoryService:
         if note:
             out["note"] = note
         return out
+
+    #: commits walked back from the head to find who filed a record; further back is said, not guessed
+    FILED_BY_LIMIT = 500
+
+    def filed_by(self, archive: str, book: str, path: str) -> dict:
+        """Who filed the record now at `path`: the signer of the NEWEST commit whose documents ADDED it (a later
+        edit by someone else does not make it theirs), taken only when that commit's sr25519 signature verifies
+        against its signer (a co-writer can type any address into `signer`). `{known: True, signer, commit,
+        committed_at, head}`, or `{known: False, why, head}`. Kept per (book, head, path): a head names fixed
+        history, so the answer never goes stale."""
+        from content.cascade import normalize_path
+        path = normalize_path(path)
+        store, _kl = self._store(archive, book)
+        head, _root = self._head(archive, book)
+        key = (archive, book, head, path)
+        cache = self.__dict__.setdefault("_filed_by_cache", {})
+        if key in cache:
+            return cache[key]
+        out = self._walk_filed_by(store, head, path)
+        out["head"] = head
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = out
+        return out
+
+    def _walk_filed_by(self, store, head: Optional[str], path: str) -> dict:
+        from content.cascade import normalize_path
+        from content.commit import verify_commit_signature
+        kuri, seen = head, 0
+        with contextlib.closing(self._db()) as con:
+            while kuri and seen < self.FILED_BY_LIMIT:
+                try:
+                    c = self._commit(store, kuri, con=con)
+                except Exception as e:  # noqa: BLE001 — an unreadable ancestor ends the walk, said as such
+                    return {"known": False, "why": f"the book's history is unreadable at {kuri} ({type(e).__name__})"}
+                seen += 1
+                for d in c.get("documents") or []:
+                    if not (isinstance(d, dict) and d.get("change") == "added" and isinstance(d.get("path"), str)
+                            and normalize_path(d["path"]) == path):
+                        continue
+                    signer = c.get("signer")
+                    if not isinstance(signer, str) or not signer:
+                        return {"known": False, "commit": kuri, "why": "the commit that added it names no signer"}
+                    if verify_commit_signature(c, _sr25519_verify) is not True:
+                        return {"known": False, "commit": kuri,
+                                "why": "the commit that added it is not verifiably signed by the address it names"}
+                    return {"known": True, "signer": signer, "commit": kuri, "committed_at": c.get("committed_at")}
+                kuri = c.get("previous_commit_kuri")
+        why = (f"no commit among the newest {self.FILED_BY_LIMIT} added it" if kuri else
+               "no commit in the book's history added it")
+        return {"known": False, "why": why}
+
+    def last_writer(self, archive: str, book: str, path: str) -> dict:
+        """Who wrote the record now at `path` AS IT IS: the signer of the NEWEST commit whose documents added or
+        modified it, taken only when that commit's sr25519 signature verifies against its signer. Unlike
+        `filed_by`, a later edit by someone else makes it theirs: this is the authorship a license check leans on
+        (share_links.py), where a holder re-writing a grant the licensor filed must not keep the licensor's name.
+        `{known: True, signer, commit, head}`, or `{known: False, why, head}`. Cached per (book, head, path)."""
+        from content.cascade import normalize_path
+        path = normalize_path(path)
+        store, _kl = self._store(archive, book)
+        head, _root = self._head(archive, book)
+        key = (archive, book, head, path)
+        cache = self.__dict__.setdefault("_last_writer_cache", {})
+        if key in cache:
+            return cache[key]
+        out = self._walk_last_writer(store, head, path)
+        out["head"] = head
+        if len(cache) > 1024:
+            cache.clear()
+        cache[key] = out
+        return out
+
+    def _walk_last_writer(self, store, head: Optional[str], path: str) -> dict:
+        from content.cascade import normalize_path
+        from content.commit import verify_commit_signature
+        kuri, seen = head, 0
+        with contextlib.closing(self._db()) as con:
+            while kuri and seen < self.FILED_BY_LIMIT:
+                try:
+                    c = self._commit(store, kuri, con=con)
+                except Exception as e:  # noqa: BLE001 — an unreadable ancestor ends the walk, said as such
+                    return {"known": False, "why": f"the book's history is unreadable at {kuri} ({type(e).__name__})"}
+                seen += 1
+                for d in c.get("documents") or []:
+                    if not (isinstance(d, dict) and isinstance(d.get("path"), str)
+                            and normalize_path(d["path"]) == path):
+                        continue
+                    if d.get("change") not in ("added", "modified"):
+                        return {"known": False, "commit": kuri, "why": "the newest commit that touched it removed it"}
+                    signer = c.get("signer")
+                    if not isinstance(signer, str) or not signer:
+                        return {"known": False, "commit": kuri, "why": "the commit that wrote it names no signer"}
+                    if verify_commit_signature(c, _sr25519_verify) is not True:
+                        return {"known": False, "commit": kuri,
+                                "why": "the commit that wrote it is not verifiably signed by the address it names"}
+                    return {"known": True, "signer": signer, "commit": kuri}
+                kuri = c.get("previous_commit_kuri")
+        why = (f"no commit among the newest {self.FILED_BY_LIMIT} wrote it" if kuri else
+               "no commit in the book's history wrote it")
+        return {"known": False, "why": why}
+
+    # ------------------------------------------------------------------ the ancestry index
+    #: a safety stop for one indexing walk (a book's whole history, once); content-addressed commits cannot cycle
+    INDEX_WALK_LIMIT = 2_000_000
+
+    def _index_db(self, con: sqlite3.Connection) -> None:
+        con.execute("CREATE TABLE IF NOT EXISTS anc (book TEXT, kuri TEXT, idx INTEGER, signer TEXT, "
+                    "verified INTEGER, PRIMARY KEY (book, kuri))")
+        con.execute("CREATE TABLE IF NOT EXISTS anc_head (book TEXT PRIMARY KEY, head TEXT, top INTEGER)")
+        con.execute("CREATE TABLE IF NOT EXISTS anc_docs (book TEXT, path TEXT, idx INTEGER, doc_kuri TEXT, "
+                    "change TEXT)")
+        con.execute("CREATE INDEX IF NOT EXISTS anc_docs_path ON anc_docs (book, path, idx)")
+
+    def _book_lock(self, key: str):
+        """One lock PER BOOK, so a big book's first index never stalls another book's lookups."""
+        with self.__dict__.setdefault("_locks_guard", threading.Lock()):
+            return self.__dict__.setdefault("_index_locks", {}).setdefault(key, threading.Lock())
+
+    def index(self, archive: str, book: str) -> tuple:
+        """Bring this book's ANCESTRY INDEX up to its head and return `(book_key, head)`. Every commit reachable
+        from the head is recorded once, numbered from the oldest (`idx`), with its signer and whether its sr25519
+        signature verifies, and the documents it wrote. A call walks only the commits that are new since the last
+        one (it stops at the head it indexed before); the first call walks the whole history once. A head that does
+        not descend from the indexed one (a replaced history) rebuilds the index from scratch. So "is this commit in
+        this book's history" and "who last wrote this path" are lookups, never a bounded walk that a busy book
+        outgrows."""
+        from content.cascade import normalize_path
+        from content.commit import verify_commit_signature
+        key = f"{archive}/{book}"
+        store, _kl = self._store(archive, book)
+        head, _root = self._head(archive, book)
+        with self._book_lock(key), contextlib.closing(self._db()) as con:
+            self._index_db(con)
+            while True:
+                row = con.execute("SELECT head, top FROM anc_head WHERE book=?", (key,)).fetchone()
+                if row and row[0] == head:
+                    return key, head
+                new, kuri, met = [], head, False
+                while kuri:
+                    if row and kuri == row[0]:
+                        met = True
+                        break
+                    if len(new) >= self.INDEX_WALK_LIMIT:
+                        raise JoinError(f"the history of {book} is longer than {self.INDEX_WALK_LIMIT} commits")
+                    c = self._commit(store, kuri, con=con)
+                    new.append((kuri, c))
+                    kuri = c.get("previous_commit_kuri")
+                rows = []
+                for i, (k, c) in enumerate(reversed(new)):
+                    signer = c.get("signer") if isinstance(c.get("signer"), str) else ""
+                    ok = bool(signer) and verify_commit_signature(c, _sr25519_verify) is True
+                    docs = [(normalize_path(d["path"]), d.get("kuri") or "", d.get("change") or "")
+                            for d in (c.get("documents") or [])
+                            if isinstance(d, dict) and isinstance(d.get("path"), str)]
+                    rows.append((k, signer, int(ok), docs))
+                # the write: take the write lock FIRST, then re-read what was indexed. Another process (the CLI, a
+                # second server) may have indexed since this walk began; then its numbering is the one to extend,
+                # so start again from it rather than write an `idx` order built on a stale head.
+                con.execute("BEGIN IMMEDIATE")
+                try:
+                    now = con.execute("SELECT head, top FROM anc_head WHERE book=?", (key,)).fetchone()
+                    if (now or (None, None)) != (row or (None, None)):
+                        con.rollback()
+                        continue
+                    if row and not met:          # not a descendant of what was indexed: start again
+                        con.execute("DELETE FROM anc WHERE book=?", (key,))
+                        con.execute("DELETE FROM anc_docs WHERE book=?", (key,))
+                    base = row[1] if (row and met) else -1
+                    for i, (k, signer, ok, docs) in enumerate(rows):
+                        idx = base + 1 + i
+                        con.execute("INSERT OR REPLACE INTO anc VALUES (?,?,?,?,?)", (key, k, idx, signer, ok))
+                        for path, dk, change in docs:
+                            con.execute("INSERT INTO anc_docs VALUES (?,?,?,?,?)", (key, path, idx, dk, change))
+                    top = base + len(rows) if rows else (row[1] if row else -1)
+                    con.execute("INSERT OR REPLACE INTO anc_head VALUES (?,?,?)", (key, head, top))
+                    con.commit()
+                except BaseException:
+                    con.rollback()
+                    raise
+                break
+        return key, head
+
+    def writer_of(self, archive: str, book: str, path: str) -> dict:
+        """Who wrote the record now at `path`, from the ancestry index (no bounded walk): the signer of the newest
+        commit in the book's history that touched it, when that commit added or modified it and its signature
+        verifies. `{known: True, signer, commit}` or `{known: False, why}`."""
+        from content.cascade import normalize_path
+        key, _head = self.index(archive, book)
+        with contextlib.closing(self._db()) as con:
+            row = con.execute("SELECT d.change, a.kuri, a.signer, a.verified FROM anc_docs d JOIN anc a "
+                              "ON a.book=d.book AND a.idx=d.idx WHERE d.book=? AND d.path=? "
+                              "ORDER BY d.idx DESC LIMIT 1", (key, normalize_path(path))).fetchone()
+        if not row:
+            return {"known": False, "why": "no commit in the book's history wrote it"}
+        change, commit, signer, ok = row
+        if change not in ("added", "modified"):
+            return {"known": False, "commit": commit, "why": "the newest commit that touched it removed it"}
+        if not ok:
+            return {"known": False, "commit": commit, "why": "the commit that wrote it is not verifiably signed"}
+        return {"known": True, "signer": signer, "commit": commit}
+
+    def version_at(self, archive: str, book: str, path: str, uuid: str, commit: str) -> dict:
+        """The record with `uuid` AS COMMIT `commit` WROTE IT at `path`. The commit must be in THIS book's history
+        (the ancestry index: a commit of another book or of a branch the head does not descend from is refused),
+        verifiably signed, and must have added or modified `path`; the document's own kuri in it is read, so a
+        later edit or delete of the path changes nothing. `{known: True, record, signer, commit}` or
+        `{known: False, why}`. A verified answer is kept (history does not change)."""
+        from content.cascade import normalize_path
+        path = normalize_path(path)
+        memo = self.__dict__.setdefault("_version_memo", {})
+        key, head = self.index(archive, book)
+        mk = (archive, book, head, commit, path, uuid)     # keyed on the tip: a rewind past the commit must not hit
+        if mk in memo:
+            return memo[mk]
+        with contextlib.closing(self._db()) as con:
+            row = con.execute("SELECT idx, signer, verified FROM anc WHERE book=? AND kuri=?", (key, commit)).fetchone()
+            if not row:
+                return {"known": False, "why": "that commit is not in this book's history"}
+            idx, signer, ok = row
+            if not ok:
+                return {"known": False, "why": "that commit is not verifiably signed by the address it names"}
+            docs = con.execute("SELECT doc_kuri, change FROM anc_docs WHERE book=? AND idx=? AND path=?",
+                               (key, idx, path)).fetchall()
+        _store, kl = self._store(archive, book)
+        for doc_kuri, change in docs:
+            if change not in ("added", "modified") or not doc_kuri:
+                continue
+            try:
+                rec = json.loads(BrowseService._bytes_at_kuri(kl, doc_kuri).decode("utf-8"))
+            except Exception:  # noqa: BLE001 — an unreadable document is not this version
+                continue
+            if isinstance(rec, dict) and rec.get("uuid") == uuid:
+                out = {"known": True, "record": rec, "signer": signer, "commit": commit}
+                if len(memo) > 4096:
+                    memo.clear()
+                memo[mk] = out
+                return out
+        return {"known": False, "why": "that commit did not write this version at this path"}
 
     def commit(self, archive: str, book: str, kuri: str) -> dict:
         """ONE commit with what it changed, sized: for each document the leaf's bytes at the new root and
@@ -426,3 +672,13 @@ class HistoryService:
             out["tree"] = None
             out["tree_error"] = str(e)
         return out
+
+
+def _sr25519_verify(address: str, message: bytes, signature: str) -> bool:
+    """`verify(address, message, signature_hex)` for `content.commit.verify_commit_signature`."""
+    try:
+        from substrateinterface import Keypair
+        sig = bytes.fromhex(str(signature).removeprefix("0x"))      # build_commit stores bare hex
+        return bool(Keypair(ss58_address=address).verify(message, sig))
+    except Exception:  # noqa: BLE001 — a malformed address or signature does not verify
+        return False

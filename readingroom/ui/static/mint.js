@@ -83,10 +83,46 @@
       sel.appendChild(o);
     });
     b.appendChild(sel);
-    sel.onchange = function () { derived = null; preview(); };
+    sel.onchange = function () { derived = null; editionRow(); preview(); };
+    // an edition: N numbered copies (1 of N … N of N); its size is fixed at create (the collection's max supply)
+    var ed = el('div'); ed.id = 'mint-edition'; b.appendChild(ed);
+    editionRow();
+    // who filed the record, read on its own (a history walk) so Preview never waits on it: a warning, never a block
+    var who = el('div'); who.id = 'mint-authorship'; b.appendChild(who);
+    authorship(who);
     var fields = el('div'); fields.id = 'mint-fields'; b.appendChild(fields);
     var batch = el('div'); batch.id = 'mint-batch'; b.appendChild(batch);
     preview();
+  }
+  function editionRow() {
+    var box = $('mint-edition'); if (!box) return; box.textContent = '';
+    var isNew = $('mint-collection').value === 'new';
+    var lab = el('label', 'mint-field'), cb = el('input'); cb.type = 'checkbox'; cb.id = 'mint-ed-on';
+    lab.appendChild(cb); lab.appendChild(el('span', 'k', isNew ? ' Mint as an edition (numbered copies, 1 of N … N of N)' : ' Mint the next copies of this edition'));
+    box.appendChild(lab);
+    var more = el('div'); more.style.display = 'none'; box.appendChild(more);
+    if (isNew) more.appendChild(input('mint-ed-size', 'edition size N (fixed once minted; the chain refuses copy N+1)', ''));
+    more.appendChild(input('mint-ed-count', 'copies to mint now (blank: ' + (isNew ? 'all N, at most 50 in one signing' : 'one') + ')', ''));
+    if (isNew) more.appendChild(input('mint-ed-license', 'license (a book path or URI of a license record; optional)', ''));
+    cb.onchange = function () { more.style.display = cb.checked ? '' : 'none'; };
+  }
+  function editionReq() {
+    var cb = $('mint-ed-on'); if (!cb || !cb.checked) return null;
+    var out = {}, size = $('mint-ed-size'), count = $('mint-ed-count'), lic = $('mint-ed-license');
+    if (size && size.value.trim()) out.size = Number(size.value.trim());
+    if (count && count.value.trim()) out.count = Number(count.value.trim());
+    if (lic && lic.value.trim()) out.license_ref = lic.value.trim();
+    return out;
+  }
+  function authorship(box) {
+    var asked = subject;
+    box.appendChild(el('p', 'faint mono', 'checking who filed this record…'));
+    api(root + '/books/' + enc(B) + '/nft/authorship?path=' + enc(subject.path)).then(function (r) {
+      if (asked !== subject) return;
+      box.textContent = '';
+      if (!r.ok) { box.appendChild(el('p', 'note warn', 'Who filed this record could not be checked: ' + (r.j.error || 'unknown') + '. Mint it only if you have the right to.')); return; }
+      if (!r.j.mine && r.j.warning) box.appendChild(el('p', 'note warn mint-authorship', r.j.warning));
+    });
   }
   function edits(names, prefix, from) {
     var out = {};
@@ -96,6 +132,7 @@
   function request() {
     var c = $('mint-collection').value, req = { path: subject.path, kuri: subject.kuri, collection: c === 'new' ? 'new' : Number(c) };
     if (derived) req.edits = { item: edits(ITEM, 'mint-i-', derived.item), collection: c === 'new' ? edits(COLL, 'mint-c-', derived.collection) : {} };
+    var ed = editionReq(); if (ed) req.edition = ed;
     return req;
   }
   function renderFields(p) {
@@ -129,7 +166,12 @@
   // ---------------------------------------------------------------- the batch, as the person sees it
   function batchView(p, staged) {
     var box = el('div');
-    box.appendChild(el('div', 'eyebrow', 'the batch · NFT ' + p.collection + '/' + p.item));
+    var ed = p.edition;
+    box.appendChild(el('div', 'eyebrow', ed ? 'the batch · edition of ' + ed.size + ' in collection ' + p.collection + ' · copies ' +
+                                              ed.labels[0] + (ed.labels.length > 1 ? ' … ' + ed.labels[ed.labels.length - 1] : '')
+                                            : 'the batch · NFT ' + p.collection + '/' + p.item));
+    if (ed) box.appendChild(kvTable([['edition size', String(ed.size) + ' (fixed: the collection\'s max supply)'],
+                                     ['copies in this batch', ed.labels.join(', ')], ['license', ed.license_ref || 'none named']]));
     var t = el('table'), th = el('thead'), hr = el('tr');
     ['#', 'extrinsic', 'what', 'deposit'].forEach(function (h) { hr.appendChild(el('th', '', h)); });
     th.appendChild(hr); t.appendChild(th);
@@ -189,8 +231,8 @@
     var sign = el('button', 'primary', 'Sign and mint…'); sign.type = 'button';
     var drop = el('button', 'pending', 'Discard'); drop.type = 'button';
     sign.onclick = function () {
-      var landed = {}; (st.landed || []).forEach(function (x) { landed[x.call] = true; });
-      var left = p.calls.filter(function (c) { return !landed[c.call]; });
+      var landed = {}; (st.landed || []).forEach(function (x) { landed[x.key || x.call] = true; });
+      var left = p.calls.filter(function (c) { return !landed[c.key || c.call]; });
       var lines = left.map(function (c, i) { return (i + 1) + '. ' + c.module + '.' + c.call + ' — ' + c.what + ' (' + c.deposit_mai + ')'; });
       var head = left.length ? 'Sign ' + left.length + ' extrinsic(s) as ' + p.address + ' on this chain, then push ' :
                                'Every call has landed. Push ';
@@ -214,7 +256,34 @@
     drop.onclick = function () {
       api(nftsBase() + '/discard', {}).then(function (r) { if (!r.ok) say(r.j.error, 'danger'); else open(subject || { path: p.subject.path, kuri: p.subject.kuri || null }); });
     };
-    row.appendChild(sign); row.appendChild(drop); row.appendChild(el('span', 'note', 'signing uses your key: the calls cost the deposits shown'));
+    row.appendChild(sign); row.appendChild(drop);
+    if (p.edition && (st.landed || []).length) {
+      // an edition stopped part-way: keep what landed (a book push of exactly the paths shown; no chain call)
+      var keep = el('button', 'pending', 'Keep the copies that landed…'); keep.type = 'button';
+      keep.onclick = function () {
+        api(nftsBase() + '/keep-landed').then(function (r) {
+          if (!r.ok) { say(r.j.error || 'cannot keep what landed', 'danger'); return; }
+          var cp = r.j.copies, sz = cp.size;
+          function said(ns) { return ns.length ? ns.map(function (n) { return n + ' of ' + sz; }).join(', ') : 'none'; }
+          if (!window.confirm('Push to the nfts book (a book commit signed with your key; no chain call):\n\n' + r.j.paths.join('\n') +
+                              '\n\nCopies kept: ' + said(cp.landed) + '\nNot minted (their records are unstaged; mint them later): ' + said(cp.missing))) return;
+          keep.disabled = true; sign.disabled = true; drop.disabled = true;
+          api(nftsBase() + '/keep-landed', { expect_paths: r.j.paths, expect_identity: p.identity }).then(function (k) {
+            if (!k.ok) { keep.disabled = false; sign.disabled = false; drop.disabled = false; say(k.j.error || 'could not push', 'danger'); return; }
+            if (!k.j.stored) {
+              keep.disabled = false; sign.disabled = false; drop.disabled = false;
+              say('Nothing was changed: the nfts book push did not store (' + ((k.j.push || {}).kind || 'unknown') + '). The mint is staged as before — sign again to resume, or try keeping the landed copies again.', 'danger');
+              return;
+            }
+            var bb = clear(); bb.appendChild(el('p', 'note', 'Kept copies ' + said(k.j.copies.landed) + '. Not minted: ' + said(k.j.copies.missing) + '.' +
+                                                 (k.j.recovered ? ' (The push reported an error after the commit had landed; the book holds it.)' : '')));
+            var ul = el('ul', 'mono'); (k.j.ledger || []).forEach(function (x) { ul.appendChild(el('li', '', x)); }); bb.appendChild(ul);
+          });
+        });
+      };
+      row.appendChild(keep);
+    }
+    row.appendChild(el('span', 'note', 'signing uses your key: the calls cost the deposits shown'));
     b.appendChild(row);
   }
   function done(out) {
@@ -224,12 +293,17 @@
                        '). Open the mint again and sign: it resumes with the book push, and re-sends no call.'));
       return;
     }
-    b.appendChild(el('p', 'note', 'Minted NFT ' + out.collection + '/' + out.item_id + '.'));
+    b.appendChild(el('p', 'note', out.edition ? 'Minted ' + out.edition.labels.join(', ') + ' of the edition in collection ' + out.collection + '.'
+                                             : 'Minted NFT ' + out.collection + '/' + out.item_id + '.'));
+    var mine = el('a', 'hash', 'See it in My NFTs →'); mine.href = '/nfts/' + enc(A); b.appendChild(mine);
     b.appendChild(kvTable([['owner', (out.item || {}).owner || '—'], ['on chain', (out.item || {}).metadata || '—'],
                            ['commit', (out.push || {}).commit_kuri || (out.push || {}).kind || '—']]));
     b.appendChild(el('div', 'eyebrow', 'ledger'));
     var ul = el('ul', 'mono'); (out.ledger || []).forEach(function (x) { ul.appendChild(el('li', '', x)); }); b.appendChild(ul);
   }
 
-  window.rrMint = { open: open };
+  // a deep link that asked for the Mint sheet on a record this identity cannot mint: said plainly, nothing else
+  function refuse(text) { clear(); say(text, 'danger'); }
+
+  window.rrMint = { open: open, refuse: refuse };
 })();

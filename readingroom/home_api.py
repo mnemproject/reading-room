@@ -12,7 +12,7 @@ def _err(e: JoinError) -> JSONResponse:
     return JSONResponse(status_code=409, content={"error": str(e)})
 
 
-def mount_home(app: FastAPI, svc: BookService) -> None:
+def mount_home(app: FastAPI, svc: BookService, namespaces=None, room=None, offer=None) -> None:
     @app.get("/api/archives")
     def archives():
         return svc.archives()
@@ -20,9 +20,36 @@ def mount_home(app: FastAPI, svc: BookService) -> None:
     @app.get("/api/archives/{archive}/holdings")
     def holdings(archive: str):
         try:
-            return svc.holdings(archive)
+            h = svc.holdings(archive)
         except JoinError as e:
             return _err(e)
+        # THE PAGE GROUPS BY NAMESPACE (organization plan O17: no projects as a grouping): the same tree `/n/` reads,
+        # with archived books and namespaces left out (O11) and the person's seat on each. `holdings()` itself is
+        # untouched, so a book addressed directly still opens. A tree that cannot be built leaves `by_namespace`
+        # out and the page says so; it never hides a book on a guess.
+        ns = namespaces() if callable(namespaces) else None
+        if ns is not None:
+            try:
+                # the stars sort the home (a star may be on a namespace); a star set that cannot be read sorts nothing
+                rs = room() if callable(room) else None
+                stars = None
+                if rs is not None:
+                    try:
+                        stars = rs.starred_channels(archive)
+                    except Exception:  # noqa: BLE001 — unknown, said as such
+                        stars = None
+                h["by_namespace"] = ns.home_groups(archive, h, starred=stars)
+            except Exception as e:  # noqa: BLE001 — the holdings still answer
+                h["by_namespace_error"] = f"{type(e).__name__}: {e}"
+        # "TRY MNEMBYTE" (hosting design §1a): offered when the PERSON writes in no namespace of any archive the room
+        # holds; this archive's seats come from the tree just read, the others' only if this one has none.
+        # Seats the chain did not prove offer nothing (mnembyte_offer.view)
+        if callable(offer):
+            try:
+                h["mnembyte_offer"] = offer(archive, h)
+            except Exception:  # noqa: BLE001 — an offer never takes the home down
+                pass
+        return h
 
     @app.get("/api/archives/{archive}/books")
     def books(archive: str):
@@ -105,16 +132,21 @@ def mount_home(app: FastAPI, svc: BookService) -> None:
             return _err(JoinError(f"{type(e).__name__}: {e}"))
 
     @app.get("/api/requests/vocabulary")
-    def request_vocabulary():
+    def request_vocabulary(archive: str = ""):
         try:
-            return svc.request_vocabulary()
+            out = svc.request_vocabulary()
+            if archive:
+                # the namespace pickers' choices are per archive: the namespaces records have named here
+                out["namespaces"] = svc.namespace_choices(archive)
+            return out
         except Exception as e:  # noqa: BLE001 — an import problem is a refusal the page can show, not a traceback
             return _err(JoinError(f"{type(e).__name__}: {e}"))
 
     @app.post("/api/archives/{archive}/requests")
     def file_request(archive: str, kind: str = Form(...), target: str = Form(""),
                      params: str = Form(""), in_reply_to: str = Form(""),
-                     label: str = Form(""), description: str = Form(""), identity: str = Form("")):
+                     label: str = Form(""), description: str = Form(""), identity: str = Form(""),
+                     amount: str = Form("")):
         # `identity`, when sent, is the identity the form showed: an ask confirmed as one identity is never
         # filed in another's name (a switch in another tab lands between the two)
         expect = identity.strip()
@@ -126,7 +158,8 @@ def mount_home(app: FastAPI, svc: BookService) -> None:
                                       f"was filed. Switch back, or fill the form in again."))
         try:
             return svc.file_request(archive, kind, target, params or None, in_reply_to or None,
-                                    label or None, description or None)
+                                    label or None, description or None, amount=amount or None,
+                                    identity=expect or None)
         except JoinError as e:
             return _err(e)
 

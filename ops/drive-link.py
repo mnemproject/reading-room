@@ -25,7 +25,11 @@ link is printed ONCE on stdout and nowhere else; it is not written to any file.
 
     --book B                  a book this room already holds
     --project P --new PURPOSE a new book in project P (id or uuid), made on mnemdrive (`create_book`, drive: true);
-                              --label names it (default: the purpose)
+                              --label names it (default: the purpose); --namespace /team places it in that
+                              namespace (`params.namespace`)
+
+`--namespace` (NS7): the archivist will REQUIRE a namespace on every create_book (NS1b); this carries it on the
+ask (`params.namespace`).
 
 A new book asked for before (this room's filed log holds a create_book with the same name and params) is not
 asked for twice: the plan says --yes would wait on that ask, or continue its thread once it is settled, or — when
@@ -60,6 +64,19 @@ WAITING = ("pending", "in_progress", "pending-anchor")
 ENDED = ("rejected", "failed", "closed", "answered")
 REFUSED_STATES = ("unknown", "unsupported", "unreachable", "unreadable", "no_drive")
 EXPECTS = ("none", "connect_drive", "create_book")
+
+
+def namespace_error(path: str) -> Optional[str]:
+    """None when `path` is a namespace path, else what is wrong — the archivist's rule
+    (`physical.app_registry.validate_namespace_path`): `/a`, `/a/b-c`; at most 8 lowercase `[a-z0-9-]` segments,
+    none empty or all digits; never the root `/`. Checked here so a typo is refused before the plan."""
+    if not path.startswith("/") or path == "/":
+        return f"{path!r} is not a namespace path (e.g. /team)"
+    segs = path[1:].split("/")
+    if len(segs) > 8:
+        return f"{path!r} is more than 8 levels deep"
+    bad = [s for s in segs if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", s) or s.isdigit()]
+    return f"{path!r}: {bad[0]!r} is not a namespace segment (lowercase, digits, -; not all digits)" if bad else None
 
 
 class Refused(Exception):
@@ -193,6 +210,8 @@ def _resolve_types(a, drive: dict) -> None:
 
 def _create_params(a) -> dict:
     p = {"project_uuid" if UUID.match(a.project) else "project_id": a.project, "purpose": a.new, "drive": True}
+    if a.namespace:
+        p["namespace"] = a.namespace
     return p
 
 
@@ -253,7 +272,8 @@ def show_plan(room: Room, a, p: dict) -> None:
         print(f"Book:     {a.book}")
         print(f"Status:   {_words(p['status'])}")
     else:
-        print(f"Book:     a NEW book “{a.label or a.new}” in project {a.project} (purpose {a.new})")
+        print(f"Book:     a NEW book “{a.label or a.new}” in project {a.project} (purpose {a.new})"
+              + (f" in namespace {a.namespace}" if a.namespace else ""))
         print("Status:   " + (f"made: {p['made']}" if p.get("made") else "not made yet"))
     r = p["request"]
     if r:
@@ -279,6 +299,8 @@ def resume_line(a, *, identity: Optional[str], expect: Optional[str], book: Opti
         parts += ["--book", q(book)]
     else:
         parts += ["--project", q(a.project), "--new", q(a.new)] + (["--label", q(a.label)] if a.label else [])
+        if a.namespace:
+            parts += ["--namespace", q(a.namespace)]
     parts += ["--mode", q(a.mode), "--folder", q(a.folder), "--for", q(a.who), "--ttl", q(str(a.ttl))]
     if a.mode == "upload" and a.types:
         parts += ["--types", q(a.types)]
@@ -458,6 +480,7 @@ def parse(argv=None):
     which.add_argument("--project", help="for a NEW book: the project (id or uuid) it belongs to")
     ap.add_argument("--new", metavar="PURPOSE", help="with --project: the new book's purpose (e.g. data)")
     ap.add_argument("--label", help="with --new: the new book's name (default: the purpose)")
+    ap.add_argument("--namespace", help="with --new: the namespace path the new book is placed in (/team)")
     ap.add_argument("--mode", required=True, choices=("read", "upload"))
     ap.add_argument("--folder", required=True, help="the folder in the book the link opens (never /)")
     ap.add_argument("--for", dest="who", required=True, help="who the link is for: a NAME, recorded with it")
@@ -477,8 +500,12 @@ def parse(argv=None):
     a = ap.parse_args(argv)
     if a.project and not a.new:
         ap.error("--project needs --new PURPOSE (the new book's purpose)")
-    if a.book and (a.new or a.label):
-        ap.error("--new/--label make a new book; use them with --project, not --book")
+    if a.book and (a.new or a.label or a.namespace):
+        ap.error("--new/--label/--namespace make a new book; use them with --project, not --book")
+    if a.namespace is not None:
+        err = namespace_error(a.namespace)
+        if err:
+            ap.error(f"--namespace: {err}")
     a.folder = "/" + a.folder.strip().strip("/")
     if a.folder == "/":
         ap.error("a link opens a folder, never the whole book — name one with --folder")

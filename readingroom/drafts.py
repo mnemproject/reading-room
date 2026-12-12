@@ -256,13 +256,19 @@ class DraftService:
         return out
 
     def _off_limits(self) -> list:
-        """Folders a draft may never read: the operator vault (keys) and the room's own data folder."""
+        """Folders a draft may never read: the operator vault (keys) and the room's own data folder, PLUS the
+        default homes of every vault and room on this machine and the whole agents root (docs/agent-environments.md).
+        An agent's room has its own MNEM_OPERATOR_VAULT, so the person's vault must be refused by its default path
+        too, and the person's room must never draft an agent's seed."""
         out = [self.data_dir]
-        for env, default in (("MNEM_OPERATOR_VAULT", "~/.mnem-vault"), ("MNEM_VAULT", None)):
+        for env, default in (("MNEM_OPERATOR_VAULT", "~/.mnem-vault"), ("MNEM_VAULT", None),
+                             ("MNEM_AGENTS_DIR", "~/.mnem-agents")):
             v = os.environ.get(env) or default
             if v:
                 out.append(os.path.realpath(os.path.expanduser(v)))
-        return out
+        for default in ("~/.mnem-vault", "~/mnem", "~/.mnem-reading-room", "~/.mnem-agents"):
+            out.append(os.path.realpath(os.path.expanduser(default)))
+        return list(dict.fromkeys(out))
 
     @staticmethod
     def _mount(m: str) -> str:

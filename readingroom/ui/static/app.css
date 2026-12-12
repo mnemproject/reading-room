@@ -147,6 +147,7 @@ input.mono { font-family: var(--font-mono); font-size: 12px; }
 .crumbbar a, .crumbbar .crumb-here { color: var(--accent-ink); display: inline-flex; align-items: center; gap: 6px; }
 .crumbbar a:hover { text-decoration: underline; color: var(--accent-ink); }
 .crumbbar .crumb-here { font-weight: 600; }
+.crumbbar .list-badge { margin-left: 10px; }
 .crumbbar .crumb-sep { color: var(--accent-ink); opacity: .6; }
 .crumbbar .sq { width: 12px; height: 12px; background: var(--accent-ink); opacity: .85; display: inline-block; }
 .toolbar {
@@ -762,9 +763,15 @@ button.copy-kuri { font-size: 10.5px; padding: 1px 6px; line-height: 15px; color
 /* the join wizard's standing backup reminder — loud, never a blocker */
 .warn-panel { border-left: 3px solid var(--pending, #b8860b); background: var(--bg-sunken, #f4f7f5); padding: 12px 16px; margin: 0 0 18px; }
 .warn-panel h2 { margin-top: 0; }
-.words-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(9em, 1fr)); gap: 6px 18px;
-  padding-left: 2.2em; margin: 8px 0 14px; font-size: 1.05em; }
-.words-grid li { padding: 2px 0; }
+/* the words to write down: FOUR columns, read across — 12 words are 4×3, 24 are 4×6 — so a row never ends
+   half-full; two columns on a narrow screen (6 or 12 rows). The numbers are the list's own, wide enough for 24. */
+.words-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 18px; list-style: none;
+  padding-left: 0; margin: 8px 0 14px; font-size: 1.05em; font-variant-numeric: tabular-nums; max-width: 46em;
+  counter-reset: word; }
+.words-grid li { padding: 2px 0; white-space: nowrap; counter-increment: word; }   /* a word never splits */
+.words-grid li::before { content: counter(word) "."; display: inline-block; min-width: 2.2em; margin-right: 0.4em;
+  text-align: right; color: var(--ink-faint); }
+@media (max-width: 680px) { .words-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .word-check { display: inline-flex; align-items: center; gap: 6px; margin: 0 14px 8px 0; }
 .word-check input { width: 9em; }
 #restore textarea { width: 100%; max-width: 36em; display: block; margin-bottom: 6px; }
@@ -818,6 +825,10 @@ body.page main { padding-bottom: calc(var(--titlebar-h) + 12px); }
 }
 .anchor-bar .anchor-now:hover { border-color: var(--accent-soft); }
 .anchor-bar .anchor-now:disabled { color: var(--ink-inverse-faint); cursor: default; }
+/* the way to raise an issue on the public repo: quiet, at the far right of every page's bottom bar */
+.anchor-bar .report-issue { margin-left: auto; flex: none; font-size: 11px; color: var(--ink-inverse-muted); text-decoration: none; }
+.anchor-bar .report-issue:hover, .anchor-bar .report-issue:focus-visible { color: var(--accent-soft); text-decoration: underline; }
+.anchor-bar .anchor-now:not([hidden]) ~ .report-issue { margin-left: 0; }
 
 /* the review sheet: what each staged row stores, and what it changes */
 .review-content { padding: 6px 0 14px 0; }
@@ -1044,8 +1055,9 @@ button.held[aria-checked="true"], button.held.selected {
 .sign-banner[data-kind="error"] { border-color: var(--danger); }
 
 /* ---- updates, in the spine -------------------------------------------------------------------
-   Shown only when the desktop program found something: a signed release to take, a new installer,
-   or an update in flight. Update is the person's press; nothing installs without it. */
+   Always says which build answers (version · line); adds a signed release to take, a new installer or
+   install, an update in flight, a version that failed here, and Check now where the room checks for
+   itself. Update is the person's press; nothing installs without it. */
 .spine .update-panel { color: var(--ink-inverse); }
 .spine .update-panel .update-notes { color: var(--ink-inverse-muted); max-width: 32ch; overflow: hidden; text-overflow: ellipsis; }
 .spine .update-panel button {
@@ -1053,3 +1065,119 @@ button.held[aria-checked="true"], button.held.selected {
   padding: 2px 8px; cursor: pointer;
 }
 .spine .update-panel button:disabled { opacity: .6; cursor: default; }
+
+/* ─── terminal output: an asciicast .cast drawn by terminal.js — dark in every theme (D3) ─── */
+.viewer-term { width: 100%; align-self: stretch; min-height: 0; text-align: left; }
+.viewer-term-note { margin: 0 0 6px; }
+.term { background: var(--term-bg); color: var(--term-fg); font-family: var(--font-mono); font-size: 12px; line-height: 1.45;
+        box-shadow: 0 0 0 1px var(--line-ink); display: flex; flex-direction: column; min-height: 0;
+        max-height: calc(100vh - 220px); }
+.term-cmd { padding: 8px 12px 6px; border-bottom: 1px solid var(--term-line); white-space: pre-wrap; overflow-wrap: anywhere; }
+.term-prompt { color: var(--term-muted); user-select: none; }
+.term-out { margin: 0; padding: 8px 12px; overflow: auto; flex: 1 1 auto; min-height: 0; white-space: pre-wrap;
+            overflow-wrap: anywhere; font-family: var(--font-mono); font-size: inherit; color: inherit; background: none; }
+.term-cut { display: block; margin: 4px 0; padding: 2px 0; color: var(--term-muted); text-align: center;
+            border-top: 1px dashed var(--term-line); border-bottom: 1px dashed var(--term-line); user-select: none; }
+.term-foot { padding: 5px 12px 7px; border-top: 1px solid var(--term-line); color: var(--term-muted); }
+.term-foot.ok { color: var(--term-2); }
+.term-foot.fail { color: var(--term-1); }
+.term-b { font-weight: 700; }
+.term-d { opacity: 0.6; }
+.term-i { font-style: italic; }
+.term-u { text-decoration: underline; }
+.term-fg-inv { color: var(--term-bg); }
+.term-bg-inv { background: var(--term-fg); }
+.term-fg-0 { color: var(--term-0); }
+.term-fg-1 { color: var(--term-1); }
+.term-fg-2 { color: var(--term-2); }
+.term-fg-3 { color: var(--term-3); }
+.term-fg-4 { color: var(--term-4); }
+.term-fg-5 { color: var(--term-5); }
+.term-fg-6 { color: var(--term-6); }
+.term-fg-7 { color: var(--term-7); }
+.term-fg-8 { color: var(--term-8); }
+.term-fg-9 { color: var(--term-9); }
+.term-fg-10 { color: var(--term-10); }
+.term-fg-11 { color: var(--term-11); }
+.term-fg-12 { color: var(--term-12); }
+.term-fg-13 { color: var(--term-13); }
+.term-fg-14 { color: var(--term-14); }
+.term-fg-15 { color: var(--term-15); }
+.term-bg-0 { background: var(--term-0); }
+.term-bg-1 { background: var(--term-1); }
+.term-bg-2 { background: var(--term-2); }
+.term-bg-3 { background: var(--term-3); }
+.term-bg-4 { background: var(--term-4); }
+.term-bg-5 { background: var(--term-5); }
+.term-bg-6 { background: var(--term-6); }
+.term-bg-7 { background: var(--term-7); }
+.term-bg-8 { background: var(--term-8); }
+.term-bg-9 { background: var(--term-9); }
+.term-bg-10 { background: var(--term-10); }
+.term-bg-11 { background: var(--term-11); }
+.term-bg-12 { background: var(--term-12); }
+.term-bg-13 { background: var(--term-13); }
+.term-bg-14 { background: var(--term-14); }
+.term-bg-15 { background: var(--term-15); }
+/* the replay bar under a recorded output (timing "recorded"): play/pause, 1×/2×/4×, a scrubber, the clock */
+.term-player { display: flex; align-items: center; gap: 8px; padding: 6px 12px 8px; border-top: 1px solid var(--term-line); color: var(--term-muted); }
+.term-player button { font-family: var(--font-mono); font-size: 11.5px; color: var(--term-fg); background: transparent;
+                      border: 0; box-shadow: inset 0 0 0 1px var(--term-line); padding: 2px 8px; cursor: pointer; }
+.term-player button:hover { background: rgba(232, 239, 236, 0.08); }
+.term-player button.on { background: var(--term-fg); color: var(--term-bg); }
+.term-speeds { display: inline-flex; gap: 2px; }
+.term-player .term-scrub { flex: 1 1 auto; min-width: 60px; accent-color: var(--term-4); background: transparent; border: 0; box-shadow: none; padding: 0; height: auto; }
+.term-time { font-size: 11px; white-space: nowrap; }
+/* a conversation action's terminal output: one collapsed row that opens into terminal.js in place */
+.rd-output { flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; }
+.rd-output-row { display: flex; gap: 8px; align-items: baseline; text-align: left; font-size: 12px; padding: 3px 8px;
+                 background: var(--bg-well); border: 0; box-shadow: inset 0 0 0 1px var(--line); cursor: pointer; }
+.rd-output-row:hover { background: var(--bg-hover); }
+.rd-output-caret { color: var(--ink-faint); }
+.rd-output-cmd { overflow-wrap: anywhere; }
+.rd-output-status.ok { color: var(--ok); }
+.rd-output-status.fail { color: var(--danger); }
+.rd-output-body .term { max-height: 420px; }
+.rd-output-missing { margin: 2px 0 0; font-size: 12px; }
+
+/* the balance watch's sheet (topup.js) */
+.topup-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; }
+.topup-facts dt, .topup-facts dd { margin: 0; }
+.topup-facts dd { overflow-wrap: anywhere; }
+.dialog details label { display: block; margin-top: 6px; }
+.dialog details button { margin-top: 6px; }
+
+/* the Books tabs on home and /n/: Active (the default listing) and Archived (read only when opened; archived.js) */
+.proj-tabs { display: flex; gap: 4px; margin: 6px 0 10px; border-bottom: 1px solid var(--line); }
+.proj-tabs button { background: none; border: 0; padding: 6px 12px; cursor: pointer; color: var(--ink-muted);
+                    border-bottom: 2px solid transparent; }
+.proj-tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.archived-table { width: 100%; border-collapse: collapse; }
+.archived-table th, .archived-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line);
+                                         vertical-align: top; }
+
+/* keys on request (keyrequest.js): the seat-without-key panel on a book's page */
+.key-panel { margin: 10px 0; padding: 10px 12px; border-radius: 8px; box-shadow: 0 0 0 1px var(--line-strong); }
+.key-panel[data-state="ask"], .key-panel[data-state="refused"] { box-shadow: 0 0 0 1px var(--accent); }
+.key-panel p { margin: 4px 0; }
+.key-panel dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 8px 0; font-size: 12px; }
+.key-panel dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+
+/* ─── "Try mnembyte" (mnembyte_offer.js): a quiet plate on the home and in the "where should this go?" step ── */
+.mb-offer { margin: 10px 0 14px; padding: 10px 12px; background: var(--accent-wash); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.mb-offer-text { margin: 0 0 8px; color: var(--ink); }
+.mb-offer-actions { margin: 0 0 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mb-offer .btn { background: var(--accent); color: var(--accent-ink); box-shadow: none; }
+.mb-offer .btn:hover { background: var(--accent-hover); color: var(--accent-ink); }
+button.linkish { background: none; box-shadow: none; padding: 0; color: var(--accent); text-decoration: underline; }
+button.linkish:hover { background: none; color: var(--accent-hover); }
+.dr-side .mb-offer { margin: 8px 0; }
+
+/* AGENT ENVIRONMENTS (environments.js, docs/agent-environments.md) */
+.spine .env-switch { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; color: var(--accent-soft); }
+.agent-banner { display: flex; gap: 12px; align-items: center; justify-content: center; padding: 6px 12px;
+  background: var(--copper); color: #fff; font-size: 13px; font-weight: 600; }
+.agent-banner a { color: #fff; text-decoration: underline; font-weight: 400; }
+.id-pop .env-row { width: 100%; text-align: left; border: 0; background: none; font: inherit; color: inherit;
+  padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; }
+.id-pop .env-state { font-size: 11px; color: var(--ink-muted); }

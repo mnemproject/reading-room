@@ -263,6 +263,10 @@ class Stack:
                                 # watcher), so that refresh is skipped. It is a measurable per-lane cost
                                 # on a deployed committer, mostly `derive_public_posts` reading leaves serially,
                                 # for rows no reader asks for. Set by `bootstrap.kilai.build_stacks`.
+    placements: dict = field(default_factory=dict)   # NS6: book uuid -> where a book this stack made for the
+                                # system was placed (`physical.system_namespaces`: placed / pending / root).
+                                # A PENDING one was provisioned unparented because its namespace did not exist
+                                # yet; callers copy it into their result (`placement_of`).
 
     def book_store(self, book_uuid: str) -> Any:
         """The per-book content store (its backend namespaced by bookUUID). Because a book's blobs live in
@@ -418,7 +422,9 @@ class Stack:
     def create_book(self, configurator: str, *, signer: Any, bind_uuid: bool = True,
                     app_id: "Optional[str]" = None, committed_at: "Optional[str]" = None,
                     purpose: str = "", inventory: Any = None,
-                    origin_request: Any = None) -> tuple[int, str]:
+                    origin_request: Any = None, namespace_channel: "Optional[int]" = None,
+                    role: "Optional[str]" = None, namespace: "Optional[str]" = None,
+                    ledger: Any = None, placement: "Optional[dict]" = None) -> tuple[int, str]:
         """Create a mnembook AND bind its REAL, globally-unique bookUUID on-chain, so a portable
         `mnem://<chain>/<bookUUID>/…` identity resolves `bookUUID → channel`. Returns
         `(channel_id, book_uuid)`. The bookUUID = `uuid5(genesis-hash : channel_id)` (derived from the chain
@@ -437,14 +443,71 @@ class Stack:
         `physical.app_registry.find_registration_by_origin_request`). It only means anything when the book
         is REGISTERED, so passing it without `app_id` RAISES rather than silently dropping the stamp: a
         dropped stamp is invisible until a re-drive finds nothing to adopt and mints a second book, which
-        is the exact failure the key exists to prevent."""
+        is the exact failure the key exists to prevent.
+
+        `namespace_channel` (NS2a) creates the channel UNDER that namespace in one act (`channel_added_under`,
+        `create_channel_under`) and stamps the registration with it and `role`. The caller resolves and checks the namespace
+        (active in the ledger, marked on chain) BEFORE calling: this method only acts.
+
+        `namespace` (NS6) is where a book the SYSTEM makes for itself belongs (`physical.system_namespaces`): a
+        path (`/system`, `/directory`, or the one a request named), `ROOT` (deliberately at the root: a sudo
+        authority's books), or `UNNAMED` (none was named: PENDING, with no lookup and no guess). A path is
+        resolved through `ledger` (default: `inventory`, then `self.inventory`) and the chain. When it resolves,
+        the channel is created under it; when it does not — every chain before NS5 has no `/system` or
+        `/directory` — or the chain refuses this signer a place there (a person signing their own principal
+        book holds no seat on `/directory`), the book is created UNPARENTED exactly as before, and the placement
+        is recorded PENDING: on `self.placements[book_uuid]`, on its registration (`namespace_pending`) when one
+        is filed, and in a log line, so NS5's sweep finds it. It never fails the act and never claims a
+        placement it did not make. With `namespace_channel` also given, that channel is used as is (founding,
+        which has just made the namespace) and a refusal raises, as on the NS2a path.
+
+        `placement` (NS6) FOLLOWS a placement another book already got (`placement_of`) instead of looking the
+        namespace up again: a placed one puts this book in the same channel (falling back to pending on a chain
+        refusal, like a resolved one); a pending one makes this book pending too, with no second lookup — so a
+        book can never be placed where its sibling was refused."""
         from content.book_id import book_uuid as _book_uuid
+        from physical import system_namespaces as sysns
         if origin_request and not app_id:
             raise ValueError("create_book: origin_request needs app_id — the dedup key is a field ON the "
                              "book_registration, so an UNregistered book cannot carry it, and a re-drive "
                              "would find nothing to adopt and mint a second book")
-        cid = self.mnembook.create_channel(configurator, signer=signer)
+        fallback = False
+        if placement is not None:
+            placement = dict(placement)
+            if placement.get("placement") == sysns.PLACED:
+                namespace_channel, fallback = int(placement["namespace_channel"]), True
+            elif placement.get("placement") == sysns.PENDING:
+                placement = sysns.pending(placement.get("namespace"),
+                                          f"follows a sibling book that is pending: {placement.get('why') or ''}")
+            else:
+                placement = sysns.at_root()
+        elif namespace is not None and namespace_channel is not None:
+            placement = sysns.placed(namespace, int(namespace_channel))
+        elif namespace is not None:
+            placement = self.resolve_placement(namespace, ledger=ledger if ledger is not None else inventory)
+            if placement["placement"] == sysns.PLACED:
+                namespace_channel, fallback = placement["namespace_channel"], True
+        # In a namespace the channel is created UNDER it in one act (`channel_added_under`), so no failure
+        # between two extrinsics can leave a root channel behind.
+        if namespace_channel is not None:
+            try:
+                cid = self.mnembook.create_channel_under(int(namespace_channel), configurator, signer=signer)
+            except Exception as exc:  # noqa: BLE001 — only a resolved system placement falls back, and only on
+                # the chain's own "not yours to place there", which is answered before any channel exists
+                if not (fallback and sysns.is_placement_refusal(exc)):
+                    raise
+                placement = sysns.pending(placement["namespace"],
+                                          f"the chain refused this signer a place under ch{namespace_channel} "
+                                          f"({exc})")
+                namespace_channel = None
+                cid = self.mnembook.create_channel(configurator, signer=signer)
+        else:
+            cid = self.mnembook.create_channel(configurator, signer=signer)
         bk = _book_uuid(self.mnembook.genesis_hash(), cid)
+        if placement is not None:
+            self.placements[bk] = placement
+            if placement["placement"] == sysns.PENDING:
+                sysns.log_pending(placement, book_uuid=bk, channel_id=cid, what=purpose or "book")
         if bind_uuid:
             self.mnembook.set_book_uuid(cid, bk, signer=signer)
         self._grant_triage(cid, signer=signer, configurator=configurator)
@@ -452,13 +515,46 @@ class Stack:
             # `inventory` threads the CALLER's open book through — `register_book` already accepts one;
             # without a way to pass it here, a caller that opened its own ledger still had its
             # REGISTRATIONS fall back to `stack.inventory`. See provision_book.
+            ns_kw = ({"namespace_channel": int(namespace_channel), "role": role}
+                     if namespace_channel is not None else {})
+            marker = sysns.pending_marker(placement)
+            if marker:
+                ns_kw["namespace_pending"] = marker
             self.register_book(bk, cid, app_id, signer=signer, committed_at=committed_at or "",
-                               purpose=purpose, inventory=inventory, origin_request=origin_request)
+                               purpose=purpose, inventory=inventory, origin_request=origin_request, **ns_kw)
         return cid, bk
 
-    def register_book(self, book_uuid: str, channel_id: int, app_id: str, *, signer: Any,
+    def resolve_placement(self, namespace: str, *, ledger: Any = None) -> dict:
+        """READS ONLY. Where a book the system makes for itself goes (NS6, `physical.system_namespaces`):
+        `ROOT` → the root by design; `UNNAMED` → PENDING with no namespace named (nothing is read); a path → the
+        channel the ledger (`ledger`, else `self.inventory`) holds for it, checked marked on chain — else PENDING
+        with the reason. Never raises for "absent"."""
+        from physical import system_namespaces as sysns
+        if namespace == sysns.ROOT:
+            return sysns.at_root()
+        if namespace == sysns.UNNAMED:
+            return sysns.pending(None, "no namespace was named")
+        inv = ledger
+        if inv is None:
+            try:
+                inv = self.inventory
+            except Exception:  # noqa: BLE001 — an unopenable default ledger is "cannot resolve"
+                inv = None
+        ns_ch, why = sysns.resolve_namespace(self.mnembook, inv, namespace)
+        return sysns.placed(namespace, ns_ch) if ns_ch is not None else sysns.pending(namespace, why)
+
+    def placement_of(self, book_uuid: str) -> "Optional[dict]":
+        """Where `book_uuid` was placed when this stack made it (NS6), or None when it was made without a
+        system namespace in mind. A copy, for a caller's result."""
+        p = self.placements.get(book_uuid)
+        return dict(p) if p is not None else None
+
+    def register_book(self, book_uuid: str, channel_id: int, app_id: "Optional[str]", *, signer: Any,
                       committed_at: str, purpose: str = "", inventory: Any = None,
-                      origin_request: Any = None, origin_requester: Any = None) -> tuple:
+                      origin_request: Any = None, origin_requester: Any = None,
+                      namespace_channel: "Optional[int]" = None, role: "Optional[str]" = None,
+                      namespace_pending: "Optional[str]" = None, lifecycle: "Optional[str]" = None,
+                      history: "Optional[list]" = None, name: "Optional[str]" = None) -> tuple:
         """Attach an EXISTING book to an application — file a `book_registration` into an inventory book
         (defining the type on first use). Idempotent: the record's uuid is deterministic on book_uuid, so
         re-registering re-attributes rather than duplicating. Use to seed ownership for books that predate the
@@ -474,16 +570,29 @@ class Stack:
         approval of the same request ADOPTS this book instead of minting a second one. `origin_requester`
         (optional, stamped alongside it) records WHOM that request created the book for — the adoption
         entitlement `create_book` checks before handing back coordinates or re-attempting key delivery,
-        so adoption stays "the same request, re-driven" now that non-owner project members can create."""
+        so adoption stays "the same request, re-driven" now that non-owner project members can create.
+
+        `app_id=None` with a `namespace_channel` registers a book that sits in a namespace and belongs to NO
+        project (D7, NS2b) — there is no project to check first; the namespace is its home. `app_id=None`
+        without a namespace is refused (`build_book_registration`).
+
+        `lifecycle` / `history` (O17 R3): a RE-registration of an existing book must pass its archive state
+        through, or the re-file would silently un-archive it.
+
+        `name` (optional, kilai build plan K1): the book's NAME in its namespace — a repo's name, e.g.
+        `mnem-core` in `/kilai/mnemproject`. It is what a name-form link resolves (`mnem::<chain>/<path>/<name>`).
+        Omitted, the record carries the name it always did (the book uuid)."""
         from physical.app_registry import SYSTEM_APPS, build_book_registration, project_id_of
         inv = inventory if inventory is not None else self.inventory
+        if app_id is None and namespace_channel is None:
+            raise ValueError("register_book: a book with no project must name the namespace it sits in")
         # REGISTER-PROJECT-FIRST: a book may only be attributed to a project that EXISTS — a built-in SYSTEM
         # project (the custodian's own system project id), or an ACTIVE project already filed in THIS inventory.
         # `list_projects()` normalizes BOTH native `project` records (incl. an installed app, kind=application)
         # AND legacy `application` records, so a project registered either way is visible here. Reject an
         # unregistered/foreign id rather than mint a book_registration pointing at no project: the integrity
         # half of "every book belongs to a project" (the create-time wall, re-checked at decision time).
-        if app_id not in SYSTEM_APPS:
+        if app_id is not None and app_id not in SYSTEM_APPS:
             active = {project_id_of(p) for p in inv.list_projects()
                       if p.get("status", "active") == "active"}
             if app_id not in active:
@@ -500,7 +609,10 @@ class Stack:
         # the ledger is current, and it never downgrades a ledger that is AHEAD of this build.
         inv.ensure_book_registration_type(signer=signer, committed_at=committed_at)
         reg = build_book_registration(book_uuid, channel_id, app_id, purpose=purpose,
-                                      origin_request=origin_request, origin_requester=origin_requester)
+                                      origin_request=origin_request, origin_requester=origin_requester,
+                                      namespace_channel=namespace_channel, role=role,
+                                      namespace_pending=namespace_pending, lifecycle=lifecycle,
+                                      history=history, **({"name": name} if name else {}))
         return inv.file_book_registration(reg, signer=signer, committed_at=committed_at)
 
     def _grant_triage(self, channel_id: int, *, signer: Any, configurator: Any = None) -> None:
@@ -547,7 +659,9 @@ class Stack:
             did["custodian"] = True
         return did
 
-    def create_principal_book(self, operator: str, *, signer: Any, bind_uuid: bool = True) -> tuple[int, str]:
+    def create_principal_book(self, operator: str, *, signer: Any, bind_uuid: bool = True,
+                              namespace: "Optional[str]" = "unnamed", namespace_channel: "Optional[int]" = None,
+                              ledger: Any = None) -> tuple[int, str]:
         """Create the operator's OWN inventory book and wire **BOTH** on-chain mappings in one call, so
         neither is forgotten. A hand-rolled flow can create the channel + `set_principal_channel`
         and forget the bookUUID binding — this makes that impossible:
@@ -562,8 +676,18 @@ class Stack:
         CONVERGED onto `provision_book` (the one creation primitive) — same channel+uuid+OWN-minted-key+
         creator-seat steps as every other book (the operator IS the configurator here: the pallet forces
         configurator == signer for the self-sovereign `PrincipalChannelOf`); this variant just ADDS the
-        principal-channel pointer. The key is minted INSIDE (retrieve it with `key_for(book_uuid)`)."""
-        cid, bk, _key = self.provision_book(operator, signer=signer, bind_uuid=bind_uuid)
+        principal-channel pointer. The key is minted INSIDE (retrieve it with `key_for(book_uuid)`).
+
+        `namespace` (NS6, Q-A1): a person's principal book belongs under `/directory`, beside the people book; the
+        custodian's own goes in `/system` (founding passes it, with the `namespace_channel` it just made); a sudo
+        authority's stays at the root (`ROOT`). The pallet forces `configurator == signer` here, so the signer is
+        the person, who holds no seat on `/directory`: unless the chain lets them place there, the book is made
+        unparented and recorded PENDING (`placement_of`), exactly as when `/directory` does not exist yet.
+        NO DEFAULT NAMESPACE: the caller says which book this is (`/directory`, `/system`, `ROOT`); one that does not
+        gets `UNNAMED` — pending with no namespace named — never a guessed one (a custodian's own ledger founded
+        through here must not be recorded as belonging in `/directory`)."""
+        cid, bk, _key = self.provision_book(operator, signer=signer, bind_uuid=bind_uuid, namespace=namespace,
+                                            namespace_channel=namespace_channel, ledger=ledger)
         self.mnembook.set_principal_channel(channel_id=cid, signer=signer)
         if self.escrow:
             # The escrow home IS a principal book, so the first keys a founding mints wait in
@@ -572,7 +696,8 @@ class Stack:
         return cid, bk
 
     def create_conversation_book(self, owner: str, *, signer: Any, bind_uuid: bool = True,
-                                 sudo_signer: Any = None, fund_amount: int = 0) -> tuple[int, str]:
+                                 sudo_signer: Any = None, fund_amount: int = 0,
+                                 namespace: "Optional[str]" = "unnamed", ledger: Any = None) -> tuple[int, str]:
         """Create a book that holds an AGENT's OWN conversation transcripts — e.g. the `chat_triage_agent`'s
         analysis sessions, which the `chat_triage_administrator` then reads to improve the triage skill. It is
         a **plain book, NOT an inventory** (no `PrincipalChannelOf` — the agent is not an operator with infra),
@@ -588,20 +713,26 @@ class Stack:
         agent must also already be provisioned (funded + scribe + custodian) so it can create the channel and
         be added; pass `sudo_signer` (+ optional `fund_amount`) to provision it inline first, or call
         `stack.provision_agent(owner, ...)` beforehand. The `chat_triage_agent`'s auto-listener grant is
-        SKIPPED for this book (the agent owns it — a self-grant is redundant; see `_grant_triage`)."""
+        SKIPPED for this book (the agent owns it — a self-grant is redundant; see `_grant_triage`).
+
+        `namespace` (NS6, Q-A1): a PERSON's conversation book goes under `/directory` with their principal book —
+        placed when the chain lets the owner place there, else recorded PENDING (`placement_of`). An agent's is not a
+        person's: with none named it is `UNNAMED` (pending, no namespace named)."""
         if sudo_signer is not None:
             self.provision_agent(owner, sudo_signer=sudo_signer, fund_amount=fund_amount)
         self._assert_configurator(signer, owner, "create_conversation_book")
         # CONVERGED onto provision_book — the agent's log book gets the SAME creation steps as every other
         # book, including its OWN minted key (it previously had none — the per-book-key invariant now holds
         # here too; conversation_book() resolves it via key_for).
-        cid, bk, _key = self.provision_book(owner, signer=signer, bind_uuid=bind_uuid)
+        cid, bk, _key = self.provision_book(owner, signer=signer, bind_uuid=bind_uuid, namespace=namespace,
+                                            ledger=ledger)
         return cid, bk
 
     def provision_principal(self, addr: str, *, governs: bool = False, sudo_signer: Any,
                             addr_signer: Any, fund_amount: int = 0, governor_req_cid: Any = None,
                             governor_signer: Any = None, role: str = "agent",
-                            committed_at: Any = None) -> dict:
+                            committed_at: Any = None, namespace: "Optional[str]" = "unnamed",
+                            namespace_channel: "Optional[int]" = None, ledger: Any = None) -> dict:
         """The ONE primitive that collapses the bespoke genesis/join sequences — it composes EXISTING methods,
         nothing new on the chain layer. The invariant:
         **every address gets an inventory book; a request book IFF it governs a tier below.**
@@ -630,7 +761,12 @@ class Stack:
         req_key}`. The registry record (`register_encryption_key`) + inventory SEEDING are the caller's next
         step, once a stack is pointed at the book (seeding is ceremony-specific — which infra records go in —
         so it is deliberately NOT baked in here). No extrinsic is auto-signed beyond what the passed signers
-        authorize — every call here is a signed act the operator decided to make."""
+        authorize — every call here is a signed act the operator decided to make.
+
+        `namespace` / `namespace_channel` / `ledger` (NS6): where BOTH books go — `/directory` for a person, `/system`
+        for the custodian (founding), `ROOT` for sudo, and NO default: a caller that names none gets `UNNAMED`
+        (pending). The result's `placement` says, per book, whether it was placed or is PENDING
+        (`create_principal_book`)."""
         if self.mnembook.principal_channel_of(addr):
             raise ValueError(
                 f"provision_principal: {addr!r} already has an inventory channel (PrincipalChannelOf set) — "
@@ -641,13 +777,17 @@ class Stack:
             raise ValueError("provision_principal(governs=True) needs `committed_at` — it founds a request book "
                              "and defines its `request` yType (which anchors), so it needs the caller's clock.")
         provisioned = self.provision_agent(addr, sudo_signer=sudo_signer, fund_amount=fund_amount)
-        inv_cid, inv_book_uuid = self.create_principal_book(addr, signer=addr_signer)
+        ns_kw = {"namespace": namespace, "namespace_channel": namespace_channel, "ledger": ledger}
+        inv_cid, inv_book_uuid = self.create_principal_book(addr, signer=addr_signer, **ns_kw)
         inv_key = self.key_for(inv_book_uuid)   # minted INSIDE create_principal_book (provision_book) — no re-mint
         result = {"addr": addr, "role": role, "provisioned": provisioned,
                   "inv_cid": inv_cid, "inv_book_uuid": inv_book_uuid, "inv_key": inv_key,
-                  "req_cid": None, "req_book_uuid": None, "req_key": None}
+                  "req_cid": None, "req_book_uuid": None, "req_key": None,
+                  "placement": {"inventory": self.placement_of(inv_book_uuid)}}
         if governs:
-            result.update(self._found_request_book(addr, addr_signer=addr_signer, committed_at=committed_at))
+            result.update(self._found_request_book(addr, addr_signer=addr_signer, committed_at=committed_at,
+                                                   **ns_kw))
+            result["placement"]["request"] = self.placement_of(result["req_book_uuid"])
         if governor_req_cid is not None:
             # UPWARD seat: `addr` becomes an actant of its PARENT's request book (parent signs), so it can file
             # requests up to its governor.
@@ -660,18 +800,22 @@ class Stack:
                 self.mnembook.add_actant(result["req_cid"], parent, signer=addr_signer)
         return result
 
-    def _found_request_book(self, addr: str, *, addr_signer: Any, committed_at: str) -> dict:
+    def _found_request_book(self, addr: str, *, addr_signer: Any, committed_at: str,
+                            namespace: "Optional[str]" = "unnamed", namespace_channel: "Optional[int]" = None,
+                            ledger: Any = None) -> dict:
         """Found a governor's REQUEST book (the shared step behind `provision_principal(governs=True)` and
         `promote_to_governor`): create the channel (addr signs — configurator==signer), mint its per-book key,
         add addr as its own actant (so it can file status updates + anchor), and `define_request_type` so the
         book is structurally usable. Returns `{req_cid, req_book_uuid, req_key}`."""
-        req_cid, req_book_uuid, req_key = self.provision_book(addr, signer=addr_signer)  # the one primitive
+        req_cid, req_book_uuid, req_key = self.provision_book(   # the one primitive
+            addr, signer=addr_signer, namespace=namespace, namespace_channel=namespace_channel, ledger=ledger)
         self.conversation_book(req_book_uuid, req_cid).define_request_type(
             signer=addr_signer, committed_at=committed_at)            # make the request book usable (structural)
         return {"req_cid": req_cid, "req_book_uuid": req_book_uuid, "req_key": req_key}
 
     def promote_to_governor(self, addr: str, *, addr_signer: Any, committed_at: str,
-                            sudo_signer: Any = None) -> dict:
+                            sudo_signer: Any = None, namespace: "Optional[str]" = "unnamed",
+                            ledger: Any = None) -> dict:
         """Promote an ALREADY-PROVISIONED leaf to a GOVERNOR (custodian tier) — materialize its request book
         (the "created only on promotion, never an empty one" path). The address already has an inventory (from
         its `provision_principal(governs=False)`); promotion just adds the request book it now governs +
@@ -687,11 +831,14 @@ class Stack:
                              f"provision from scratch.")
         if sudo_signer is not None and not self.mnembook.is_node_in_custodian_set(addr):
             self.mnembook.force_add_custodian(addr, signer=sudo_signer)   # usually a no-op — already a member
-        return self._found_request_book(addr, addr_signer=addr_signer, committed_at=committed_at)
+        out = self._found_request_book(addr, addr_signer=addr_signer, committed_at=committed_at,
+                                       namespace=namespace, ledger=ledger)
+        out["placement"] = self.placement_of(out["req_book_uuid"])
+        return out
 
     def grant_on_book(self, content_channel_id: int, addr: str, *, tier: str, content_signer: Any,
                       sudo_signer: Any, addr_signer: Any, governor_req_cid: Any = None,
-                      fund_amount: int = 0) -> Any:
+                      fund_amount: int = 0, principal_namespace: "Optional[str]" = "unnamed") -> Any:
         """Grant `addr` access to a CONTENT book at `tier` ∈ {reader, writer}, provisioning its OWN principal
         book FIRST if it has none (the universal rule: every address gets a principal book — at minimum its
         conversations live there; "when the custodian adds an actant it also provisions it"). The ACL adds on
@@ -714,8 +861,11 @@ class Stack:
             raise ValueError(f"tier must be 'reader' or 'writer', got {tier!r}")
         prov = None
         if not self.mnembook.principal_channel_of(addr):
+            # NS6: where the newcomer's principal book belongs — `/directory` when the CALLER knows `addr` is a
+            # person (it says so); a service seat or agent is not, so with none named it is pending, unnamed
             prov = self.provision_principal(addr, governs=False, sudo_signer=sudo_signer,
-                                            addr_signer=addr_signer, fund_amount=fund_amount)
+                                            addr_signer=addr_signer, fund_amount=fund_amount,
+                                            namespace=principal_namespace)
         # Each seat is IDEMPOTENT — skip if `addr` is already in the set (the pallet raises
         # NodeAlreadyExistsInChannelActantSet otherwise). This matters: a `create_book` requester is ALREADY an
         # actant of the governor's request book (that's how it filed the request), and re-granting an agent on a
@@ -1062,7 +1212,7 @@ class Stack:
                          "off-system backup path so a single lost file never orphans a book.", paths[0])
         written = []
         for p in paths:
-            self.keyring.save(p)
+            self.keyring.save(p, merge=True)        # never drop a key another process saved to the same file
             if verify:
                 reloaded = KeyRing.load(p)
                 for bu in self.keyring.book_uuids():
@@ -1264,7 +1414,9 @@ class Stack:
                        source_path: str = "", into_book: "tuple | None" = None,
                        app_id: "Optional[str]" = None, purpose: str = "",
                        bind_uuid: bool = True, inventory: Any = None,
-                       origin_request: Any = None) -> "tuple[int, str, bytes]":
+                       origin_request: Any = None, namespace_channel: "Optional[int]" = None,
+                       role: "Optional[str]" = None, namespace: "Optional[str]" = None,
+                       ledger: Any = None, placement: "Optional[dict]" = None) -> "tuple[int, str, bytes]":
         """THE one book-creation primitive — every content book (a fresh data book, a forked code book, a
         `create_book` request's grant book, a template) goes through the SAME steps, so the nuances live in
         ONE place instead of being re-remembered per call-site:
@@ -1285,6 +1437,16 @@ class Stack:
         loop / create_app flow): deliver the key to a principal (`content.keydelivery`), publish
         a channel_config data gate, or record runtime/infra ledgers. Creation is uniform; HANDOVER is the
         per-flow part.
+
+        `namespace_channel` / `role` (NS2a) ride through `create_book`: the new channel is placed under that
+        namespace on chain as soon as it exists, and its registration carries both. Ignored on the
+        `into_book` repair path (that book already exists; its caller re-asserts its placement).
+
+        `namespace` / `ledger` (NS6) ride through `create_book` too: where a book the system makes for itself
+        belongs (`/system`, `/directory`, a request's namespace, `ROOT`, or `UNNAMED` — none named, so pending),
+        resolved through `ledger` and placed, or provisioned unparented and recorded PENDING when the namespace
+        does not exist yet (see `create_book`; read the outcome back with `placement_of`). `placement` follows a
+        sibling book's placement instead of a second lookup (see `create_book`).
 
         `origin_request` (needs `app_id`) rides through `create_book` onto the `book_registration` as the
         at-least-once DEDUP key. This call itself is NOT idempotent on it — provisioning always provisions;
@@ -1386,11 +1548,21 @@ class Stack:
             channel_id, book_uuid = int(into_book[0]), str(into_book[1])
             key = self.key_for(book_uuid)              # raises if the ring lost it — never re-mint over
         else:                                          # sealed content; that is a different repair
-            # 1+2 · channel + uuid binding (+ app registration) and the book's OWN key
+            # 1+2 · channel + uuid binding (+ app registration) and the book's OWN key. The namespace kwargs
+            # are forwarded only when given, so a stack (or double) that predates them is called as before.
+            ns_kw: dict = {}
+            if namespace_channel is not None:
+                ns_kw.update(namespace_channel=namespace_channel, role=role)
+            if namespace is not None or placement is not None:
+                ns_kw.update(namespace=namespace, ledger=ledger)
+                if placement is not None:
+                    ns_kw["placement"] = placement
+                if role is not None:
+                    ns_kw["role"] = role
             channel_id, book_uuid = self.create_book(configurator, signer=signer, bind_uuid=bind_uuid,
                                                      app_id=app_id, committed_at=committed_at,
                                                      purpose=purpose, inventory=inventory,
-                                                     origin_request=origin_request)
+                                                     origin_request=origin_request, **ns_kw)
             key = self.mint_book_key(book_uuid)
             # 3+4 · seats — the creator first, then writers/readers (de-duplicated; a fresh channel has
             # no seats)
@@ -1463,19 +1635,26 @@ class Stack:
 
     def fork_book(self, source_book_uuid: str, source_channel_id: int, *, configurator: str,
                   signer: Any, committed_at: str, project_path: str = "",
-                  dest_label: str = "fork") -> "tuple[int, str, str]":
+                  dest_label: str = "fork", namespace: "Optional[str]" = None,
+                  ledger: Any = None) -> "tuple[int, str, str]":
         """Fork a book into a NEW, independent, RE-KEYED book — a thin wrapper over `provision_book` with a
         fork seed (kept for the established `(channel, uuid, root)` return shape; new callers can use
         `provision_book` directly and also receive the key). `project_path`/`dest_label` are retained for
-        signature compatibility; the re-file fork needs no replication project."""
+        signature compatibility; the re-file fork needs no replication project.
+
+        `namespace` (NS6, Q-A1): the namespace the request names; omitted, the fork is made unparented and recorded
+        PENDING with no namespace named (`placement_of`) — never inherited from the source."""
+        from physical.system_namespaces import UNNAMED
         channel_id, book_uuid, _key = self.provision_book(
             configurator, signer=signer, committed_at=committed_at,
-            source_book_uuid=source_book_uuid, source_channel_id=source_channel_id)
+            source_book_uuid=source_book_uuid, source_channel_id=source_channel_id,
+            namespace=namespace or UNNAMED, ledger=ledger)
         return channel_id, book_uuid, self._book(book_uuid, channel_id).root_kuri
 
     def create_template_app(self, *, configurator: str, signer: Any, committed_at: str,
                             key: "bytes | None" = None, data_model_types: Any = (),
-                            skills: Any = (), app_card: "dict | None" = None) -> "tuple[int, str, bytes]":
+                            skills: Any = (), app_card: "dict | None" = None,
+                            namespace: "Optional[str]" = None, ledger: Any = None) -> "tuple[int, str, bytes]":
         """Create + seed a CUSTODIAN-owned BOOTSTRAP TEMPLATE book — the default source `fork_book` copies
         when a new app is created with no explicit source. A schema-first seed, ALL book-local, anchored ONCE:
 
@@ -1491,13 +1670,18 @@ class Stack:
 
         NO connection settings are baked in — a forked app resolves its data gate (index/media) from the
         book's `channel_config` (published to functional_metadata) at startup, so the SAME code runs LOCAL or
-        REMOTE against one gate. `configurator` owns the template (seated as its actant to seed + anchor)."""
+        REMOTE against one gate. `configurator` owns the template (seated as its actant to seed + anchor).
+
+        `namespace` (NS6, Q-A1): the namespace the request names. With none named the template is made unparented
+        and recorded PENDING (`placement_of`) for NS5's sweep."""
+        from physical.system_namespaces import UNNAMED
         from content.book_local_types import define_local_type
         from content.project import install_skill
 
         if key is None:
             self.require_escrow("create_template_app")
-        ch, book_uuid = self.create_book(configurator, signer=signer)
+        ch, book_uuid = self.create_book(configurator, signer=signer, namespace=namespace or UNNAMED,
+                                         ledger=ledger)
         self.mnembook.add_actant(ch, configurator, signer=signer)      # write-ACL to seed + anchor
         k = key or self.mint_book_key(book_uuid)
         book = self._book(book_uuid, ch)
@@ -3762,7 +3946,8 @@ def build_stack(config: StackConfig, *, chain_client: Any = None, content_key: b
                 content_backend_factory: Any = None, vault_id: Any = None,
                 durable_backend_factory: Any = None, durable_store_ref: Any = None,
                 mnembook: Any = None, index_read_only: bool = False,
-                refresh_index_on_anchor: bool = True, escrow: Any = None) -> Stack:
+                refresh_index_on_anchor: bool = True, escrow: Any = None,
+                index_factories: Any = None) -> Stack:
     """Wire the stack for `config.mode`. Cloud mode stores content in a `cloud_object_store` (GCS) via
     `cloud_store_ref`; `object_store_client` may be injected (an in-memory fake in tests), else a real
     `GcsObjectStoreClient` is built lazily — so cloud assembly is testable without GCS or creds.
@@ -3790,7 +3975,12 @@ def build_stack(config: StackConfig, *, chain_client: Any = None, content_key: b
 
     `escrow` → `Stack.escrow`: a `content.escrow.EscrowConfig` to escrow every minted key on chain,
     False to opt out by name, None (default) = unconfigured — which a stack minting per-book keys (a per-book
-    `keyring`, or `keyring_paths`) refuses to mint under (see `Stack.mint_book_key`)."""
+    `keyring`, or `keyring_paths`) refuses to mint under (see `Stack.mint_book_key`).
+
+    `index_factories` (a `mnem_core.stack_surface.IndexFactories`) builds the index objects this stack holds (the
+    projection, the outbox, the pending heads, the Datastore client) and its inventory `PrincipalBook`. None (the
+    default) is the archivist's own, `bootstrap.core_wiring.INDEX_FACTORIES`, over `index` and `physical.inventory`:
+    the edges B11 wave c made injectable so the wiring around a stack could move to mnem-core without the index."""
     if config.mode not in ("local", "cloud"):
         raise NotImplementedError(f"mode must be 'local' or 'cloud', got {config.mode!r}")
 
@@ -3798,9 +3988,10 @@ def build_stack(config: StackConfig, *, chain_client: Any = None, content_key: b
     from content.keyring import KeyRing
     from content.serving import ContentServer
     from content.store import ContentStore, LocalDirBackend
-    from index.repository import InMemoryRepository, SqliteRepository
     from mnembook.client import MnembookClient
-    from physical.inventory import PrincipalBook
+
+    if index_factories is None:
+        from .core_wiring import INDEX_FACTORIES as index_factories
 
     # KEY MODEL: a single `content_key` is just a one-`default` keyring (every book → that key); a per-book
     # `keyring` maps each book to its own. One of the two must be supplied.
@@ -3868,34 +4059,15 @@ def build_stack(config: StackConfig, *, chain_client: Any = None, content_key: b
         # on push (content.index_sync.RemoteIndexRepository), NOT this repository. Outbox + pending-heads
         # are IN-MEMORY, never the shared ones: this stack must not drain the deployment's anchoring
         # queue nor race its committer's pending head (a fetch-compare-upsert that assumes one committer).
-        from index.datastore_repository import DatastoreRepository, GoogleDatastoreClient
-        from index.outbox import InMemoryOutbox
-        from index.pending_head import InMemoryPendingHeads
-        from index.read_through import ReadThroughIndexRepository
-        ds_client = datastore_client or GoogleDatastoreClient()
-        repository = ReadThroughIndexRepository(DatastoreRepository(ds_client))
-        outbox = InMemoryOutbox()
-        pending_heads = InMemoryPendingHeads()
+        ds_client = datastore_client or index_factories.datastore_client()
+        repository, outbox, pending_heads = index_factories.datastore_index(ds_client, read_only=True)
     elif use_datastore:
-        from index.datastore_repository import DatastoreRepository, GoogleDatastoreClient
-        from index.outbox import DatastoreOutbox
-        from index.pending_head import DatastorePendingHeads
-        ds_client = datastore_client or GoogleDatastoreClient()
-        repository = DatastoreRepository(ds_client)
-        outbox = DatastoreOutbox(ds_client)
-        pending_heads = DatastorePendingHeads(ds_client)
+        ds_client = datastore_client or index_factories.datastore_client()
+        repository, outbox, pending_heads = index_factories.datastore_index(ds_client, read_only=False)
     elif config.index_db_path:
-        from index.outbox import SqliteOutbox
-        from index.pending_head import SqlitePendingHeads
-        repository = SqliteRepository(os.path.expanduser(config.index_db_path))
-        outbox = SqliteOutbox(os.path.expanduser(config.index_db_path))
-        pending_heads = SqlitePendingHeads(os.path.expanduser(config.index_db_path))
+        repository, outbox, pending_heads = index_factories.sqlite_index(os.path.expanduser(config.index_db_path))
     else:
-        from index.outbox import InMemoryOutbox
-        from index.pending_head import InMemoryPendingHeads
-        repository = InMemoryRepository()
-        outbox = InMemoryOutbox()
-        pending_heads = InMemoryPendingHeads()
+        repository, outbox, pending_heads = index_factories.memory_index()
     # W2 write-through to the MASTER index: when a projection pusher is wired (a custodian writing to a
     # deployment whose master index lives on the content node), tee the repository so EVERY TreeBook
     # write-through (`put_book`) lands the non-secret path→kuri projection on the master index too — the
@@ -3925,12 +4097,12 @@ def build_stack(config: StackConfig, *, chain_client: Any = None, content_key: b
     # the inventory book is itself a persisted TreeBook: the SAME lookup-path projection +
     # write-through that backs every other book carries its path→kuri + root_kuri, so the inventory
     # survives restart (resume from the index, or load from the chain-anchored root).
-    inventory = PrincipalBook(Archiver(make_store(config.inventory_book_uuid), mnembook),
-                              channel_id=config.inventory_channel_id or 0,
-                              book_uuid=config.inventory_book_uuid,
-                              key=keyring.key_for(config.inventory_book_uuid),
-                              repository=repository, media_origin=config.serving_origin,
-                              chain_name=config.chain_name)
+    inventory = index_factories.principal_book(Archiver(make_store(config.inventory_book_uuid), mnembook),
+                                               channel_id=config.inventory_channel_id or 0,
+                                               book_uuid=config.inventory_book_uuid,
+                                               key=keyring.key_for(config.inventory_book_uuid),
+                                               repository=repository, media_origin=config.serving_origin,
+                                               chain_name=config.chain_name)
     # Phase 2c read-ACL: when a signature `verify` is provided, compose the index's resolve_principal hook
     # from the inventory read path (address -> its inventory channel -> the operator's principal ->
     # co-controlled addresses). The index assembler passes `stack.resolve_principal` to build_index_app.

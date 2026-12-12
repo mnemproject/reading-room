@@ -60,10 +60,13 @@ def mount_crossings(app: FastAPI, svc: CrossingService) -> None:
             return _err(e)
 
     @app.post("/api/archives/{archive}/crossings/commit")
-    def commit_all(archive: str, message: str = Form(""), include_others: str = Form("")):
-        """Signs: one commit per destination book, with the person's key. Only on their word."""
+    def commit_all(archive: str, message: str = Form(""), include_others: str = Form(""),
+                   confirm_unlinked: str = Form("")):
+        """Signs: one commit per destination book, with the person's key. Only on their word. `confirm_unlinked`
+        (one path per line) is the second confirmation for OTHER staged items with no edges (E3's soft gate)."""
         try:
-            return svc.commit_all(archive, message=message, include_others=_on(include_others))
+            return svc.commit_all(archive, message=message, include_others=_on(include_others),
+                                  confirm_unlinked=[p for p in confirm_unlinked.split("\n") if p.strip()] or None)
         except JoinError as e:
             return _err(e)
 

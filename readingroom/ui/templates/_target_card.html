@@ -8,8 +8,10 @@
       <td>{{ card.archive.permalink_host or "no permalink host" }} · {{ card.archive.genesis_short or "genesis not known" }}</td></tr>
     <tr><th style="text-align:left">Acting as</th>
       <td>{{ card.identity.name }}{% if card.identity.address_short %} <span class="faint">{{ card.identity.address_short }}</span>{% endif %}</td></tr>
+    <tr><th style="text-align:left">Namespace</th>
+      <td>{% if card.namespace %}{{ card.namespace.path }}{% if card.namespace.via == "the chain" %} <span class="faint">from the chain</span>{% endif %}{% else %}<span class="faint">not known</span>{% endif %}</td></tr>
     <tr><th style="text-align:left">Project</th>
-      <td>{% if card.project %}{{ card.project.project_id }}{% if card.project.project_uuid_short %} <span class="faint">{{ card.project.project_uuid_short }}</span>{% endif %}{% if card.project.roles %} · {{ card.project.roles | join(", ") }}{% endif %}{% else %}<span class="faint">not recorded</span>{% endif %}</td></tr>
+      <td>{% if card.project %}{{ card.project.project_id }}{% if card.project.project_uuid_short %} <span class="faint">{{ card.project.project_uuid_short }}</span>{% endif %}{% if card.project.roles %} · {{ card.project.roles | join(", ") }}{% endif %}{% elif card.namespace %}<span class="faint">none (a book in its namespace)</span>{% else %}<span class="faint">not recorded</span>{% endif %}</td></tr>
     <tr><th style="text-align:left">Data book</th>
       <td>ch{{ card.data_book.channel }} · {{ card.data_book.uuid_short }} · {{ card.data_book.label or "no label" }}</td></tr>
     <tr><th style="text-align:left">Code book</th>

@@ -6,6 +6,7 @@
   "additionalProperties": false,
   "required": ["location_id", "kind", "status"],
   "properties": {
+    "acting": { "type": "string", "pattern": "^[0-9a-hjkmnp-tv-z]{8}$", "description": "base 4.2.0 `acting` (YIP-0042): the opaque handle of the person on whose behalf the record was written, set when the signing key belongs to a group, role or shared machine. Eight characters of lowercase Crockford base32. Absent when the signer is the author." },
     "location_id": { "type": "string" },
     "kind": { "enum": ["cloud_object_store", "harddisk", "vault", "tape", "other"] },
     "status": { "enum": ["online", "offline", "archived", "lost", "decommissioned"] },

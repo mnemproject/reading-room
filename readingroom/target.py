@@ -10,6 +10,11 @@ acts (the actant's display name, else the identity's label — never an ss58 as 
 (its permalink and metarium:// link). It warns when the book or project is NAMED LIKE ANOTHER ARCHIVE this room
 holds — exactly the mistake it exists to catch.
 
+It names the NAMESPACE the book sits in (NS4): from a record the room holds (an ask or a reply named it, or the
+whoami names its project's), else from the chain's parent pointers through the namespace tree. The namespace is
+SHOWN and is NOT in the fingerprint (Q-A4, 2026-12-05): moving a book to another namespace does not change
+what a yes was given to, and putting it in would change every fingerprint already confirmed.
+
 Its FINGERPRINT is 8 hex characters over (genesis, channel, book, acting identity): the "where" a wrong-archive
 mistake changes. A write that carries `X-Mnem-Target: <fingerprint>` is refused when it resolves elsewhere
 (`target_api.py`), so a confirmed card is checked by code, not only by an agent's discipline. The folder is shown
@@ -65,8 +70,26 @@ def _clean_folder(path: Optional[str]) -> Optional[str]:
 
 
 class TargetService:
-    def __init__(self, books: BookService):
+    def __init__(self, books: BookService, namespaces=None):
         self.books = books
+        # the namespace tree (readingroom.namespaces.NamespaceService) — the chain's placement of a book whose
+        # namespace no record names; None leaves the card to what the records say
+        self.namespaces = namespaces
+
+    def _namespace(self, archive: str, book_ident: dict, channel) -> Optional[dict]:
+        """`{path, via}` — the namespace the card shows, or None when nothing says. A record first; else the
+        chain's placement (a namespace channel no record names shows as `(ch<N>)`, which is the truth)."""
+        if book_ident.get("namespace"):
+            return {"path": book_ident["namespace"], "via": "a record"}
+        if self.namespaces is None:
+            return None
+        try:
+            found = self.namespaces.namespace_of(archive, channel)
+        except Exception:  # noqa: BLE001 — the row is information; a read that fails says "not known"
+            return None
+        if not found:
+            return None
+        return {"path": found["path"], "via": "the chain" if found.get("source") == "chain" else "a record"}
 
     # ------------------------------------------------------------------ who acts
     def _actor(self, archive: str) -> dict:
@@ -101,6 +124,7 @@ class TargetService:
         ident = self.books.book_identity(archive, book)
         project_id = ident.get("project_id")
 
+        namespace = self._namespace(archive, ident, channel)
         code_book = None
         if project_id:
             try:
@@ -114,6 +138,17 @@ class TargetService:
                     if b.get("kind") == "code book" and b.get("uuid") != book:
                         code_book = {"channel": b.get("channel"), "uuid_short": (b.get("uuid") or "")[:8],
                                      "label": b.get("label")}
+        if code_book is None and namespace and self.namespaces is not None:
+            # NO PROJECT CODE BOOK: the namespace's repo, when the namespace holds exactly ONE this room can see —
+            # two would be a guess, and the card never guesses
+            try:
+                ns = self.namespaces.get(archive, namespace["path"])
+            except Exception:  # noqa: BLE001 — not found / not read: "no code book known" is honest
+                ns = {}
+            repos = [b for b in ns.get("repos") or [] if b.get("uuid") != book]
+            if len(repos) == 1:
+                code_book = {"channel": repos[0].get("channel"), "uuid_short": (repos[0].get("uuid") or "")[:8],
+                             "label": repos[0].get("label"), "via": "the namespace"}
 
         folder = _clean_folder(path)
         permalink = uri = None
@@ -140,6 +175,7 @@ class TargetService:
             "archive": {"name": archive, "permalink_host": permalink_host(archive),
                         "genesis": genesis, "genesis_short": short(genesis, 6, 4)},
             "identity": actor,
+            "namespace": namespace,
             "project": ({"project_id": project_id, "project_uuid_short": (ident.get("project_uuid") or "")[:8] or None,
                          "roles": ident.get("roles") or []} if project_id else None),
             "data_book": {"uuid": book, "uuid_short": book[:8], "channel": channel, "label": label,
@@ -186,11 +222,15 @@ class TargetService:
 # ---------------------------------------------------------------------- renders
 def _rows(c: dict) -> list:
     a, i, p, d, cb, f = c["archive"], c["identity"], c["project"], c["data_book"], c["code_book"], c["folder"]
+    ns = c.get("namespace")
     chain = " · ".join(x for x in (a.get("permalink_host"), a.get("genesis_short")) if x) or "chain not known"
     rows = [("Archive", a["name"]), ("Chain", chain),
             ("Acting as", i["name"] + (f" ({i['address_short']})" if i.get("address_short") else "")),
+            ("Namespace", (ns["path"] + (" (from the chain)" if ns.get("via") == "the chain" else ""))
+             if ns else "not known"),
             ("Project", (f"{p['project_id']}" + (f" · {p['project_uuid_short']}" if p.get("project_uuid_short") else "")
-                         + (f" · {', '.join(p['roles'])}" if p.get("roles") else "")) if p else "not recorded"),
+                         + (f" · {', '.join(p['roles'])}" if p.get("roles") else "")) if p
+             else "none (a book in its namespace)" if ns else "not recorded"),
             ("Data book", f"ch{d['channel']} · {d['uuid_short']} · {d.get('label') or 'no label'}"),
             ("Code book", f"ch{cb['channel']} · {cb['uuid_short']}" if cb else "no code book known")]
     if f:

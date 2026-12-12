@@ -70,9 +70,11 @@ class GraphService:
         except LinkError as e:
             raise JoinError(str(e)) from None
         if kind != BOOK:
+            # Q-A8 (entities plan, settled 2026-12-05): the one-edge sheet keeps its same-book rule; an edge to a
+            # record in ANOTHER book is written by the batch re-stage (`POST …/graph/batch`), metarium:// only
             raise JoinError(f"{target_path} is not a record in this book: this link sheet joins two records in the "
-                            "same book (a record elsewhere is linked by its metarium:// URI from the conversation "
-                            "or record that names it)")
+                            "same book. A record in another book is linked by its metarium:// URI through the batch "
+                            "re-stage (POST …/graph/batch)")
         if normalize_path(path) == normalize_path(target_path):
             raise JoinError(f"{path} cannot reference itself — an edge relates two records")
         if valid_from:
@@ -136,6 +138,203 @@ class GraphService:
             record["graph"] = kept
             out = self.staging.edit_record(archive, book, path, record)   # the real gate
         return {"removed": len(edges) - len(kept), "remaining": len(kept), "staged": out}
+
+    # ------------------------------------------------------------ batch (E3)
+
+    #: The fields of one batch item. Anything else is refused, never ignored: a caller that sent `graph`
+    #: expecting it to replace the edges must be told it did nothing.
+    BATCH_FIELDS = frozenset({"path", "label", "description", "add_edges", "remove_edges"})
+    BATCH_MAX = 2000
+
+    def _metarium(self):
+        from .metarium import MetariumService
+        return MetariumService(self.books, self.browse)
+
+    def _edge_target(self, archive: str, book: str, src: str, target, staged_here: dict) -> tuple:
+        """(the value the edge stores, the target record) for one batch edge — or a refusal naming why.
+
+        The target is READ, as `add_edge` reads it, so the edge carries the target's own ytype and label and never
+        points at nothing (graph review C.3). A plain path is a record in THIS book: its staged version (this batch's
+        own edit first, then the pending log) or its anchored one. A `metarium://` URI (Q-A8, through
+        `links.classify`) is a record in another book or on another chain that this room holds: located the way the
+        resolver locates it and read the same way, staged or anchored, so an entity staged in the entities volume a
+        moment ago is a valid target. An https page, a room address, a `.local` permalink and a book-uuid path are
+        refused by `classify`, naming what to store instead."""
+        from content.cascade import normalize_path
+
+        from .conversation import ConversationError, parse_uri
+        from .links import BOOK, METARIUM, LinkError, classify
+        try:
+            link = classify(target)
+        except LinkError as e:
+            raise JoinError(str(e)) from None
+        if link.kind == BOOK:
+            p = normalize_path(link.value)
+            if p == src:
+                raise JoinError(f"{src} cannot reference itself — an edge relates two records")
+            record = staged_here.get(p)
+            if record is None:
+                record = self.staging.current_record(archive, book, p)
+            return p, record
+        if link.kind != METARIUM:
+            raise JoinError(f"{link.value} is a page on the web, not a record: an edge points at a record in this "
+                            "book (`/…`) or in another book (its metarium:// URI)")
+        try:
+            parts = parse_uri(link.value)
+        except ConversationError as e:
+            raise JoinError(str(e)) from None
+        if parts.get("kuri"):
+            raise JoinError(f"{link.value}: an edge names the record, not one version of it — drop the #kuri pin")
+        # THIS BOOK is decided by the chain coordinates, never by which archive `locate` found first: two archives on
+        # this machine may hold the same chain and channel, and a URI naming this book through the other one is still
+        # this book (and through it a self-edge)
+        here_genesis = (self.books.join.join_response(archive) or {}).get("genesis")
+        try:
+            here_channel = int(self.books.coords(archive, book)["channel"])
+        except (JoinError, KeyError, TypeError, ValueError):
+            here_channel = None
+        if here_genesis == parts["genesis"] and here_channel == parts["channel"]:
+            raise JoinError(f"{link.value} names a record in THIS book: store its path, {parts['path']}, "
+                            "not a metarium:// URI")
+        where = self._metarium().locate(parts["genesis"], parts["channel"])   # JoinError names what is not held
+        record = self.staging.current_record(where["archive"], where["book"], parts["path"])
+        return self._canonical_uri(parts), record
+
+    @staticmethod
+    def _canonical_uri(parts: dict) -> str:
+        """ONE spelling per record, as a book path has one: `metarium://<genesis>/<channel>/<normalised path>`, no
+        label, no kuri, the path encoded the one way `format_uri` encodes it. `<uri>`, `<uri>?l=x`, `<uri>/` and a
+        %-escaped spelling are the same record, so they are the same edge (and a permanent record keeps no odd
+        spelling of it)."""
+        from content.cascade import normalize_path
+
+        from .conversation import format_uri
+        return format_uri(parts["genesis"], parts["channel"], normalize_path(parts["path"]))
+
+    def _stored_target(self, target) -> object:
+        """The form an edge's `yobj` takes for comparison: a book path normalised, a metarium:// URI canonical (see
+        `_canonical_uri`), anything else as it is (a removal of an odd edge an older writer stored)."""
+        from content.cascade import normalize_path
+
+        from .conversation import ConversationError, parse_uri
+        from .links import BOOK, METARIUM, LinkError, classify
+        try:
+            link = classify(target)
+        except LinkError:
+            return target
+        if link.kind == BOOK:
+            return normalize_path(link.value)
+        if link.kind == METARIUM:
+            try:
+                return self._canonical_uri(parse_uri(link.value))
+            except ConversationError:
+                return target
+        return link.value
+
+    def restage_batch(self, archive: str, book: str, items: list) -> dict:
+        """Label, describe and link MANY staged (or anchored) records in one call, all or nothing (graph review
+        round, plan C.5; E3).
+
+        Each item is `{path, label?, description?, add_edges?: [{predicate, target, valid_from?}],
+        remove_edges?: [{predicate, target, valid_from?}]}`. The records are READ and WRITTEN under one stage
+        lock (`staging.edit_records`), so a browser tab adding an edge to the same record waits instead of being
+        overwritten — the race of reading `/staged` and posting `/edit` as two calls. Everything is checked before
+        anything is staged: a closed predicate, a target that exists and declares a ytype, no self-edge, no edge
+        twice, a removal that matches an edge that is there. One refusal stages nothing.
+
+        Targets: a path in this book, or a `metarium://` URI to a record in another book or chain the room holds
+        (`_edge_target`). The one-edge sheet (`add_edge`) keeps its same-book rule (Q-A8)."""
+        from content.cascade import normalize_path
+        from content.predicates import CLOSED_PREDICATES
+        if not isinstance(items, list) or not items:
+            raise JoinError("the batch is a non-empty list of records to re-stage")
+        if len(items) > self.BATCH_MAX:
+            raise JoinError(f"a batch holds at most {self.BATCH_MAX} records; send it in parts")
+
+        def edges_of(item: dict, key: str, where: str) -> list:
+            raw = item.get(key)
+            if raw is None:
+                return []
+            if not isinstance(raw, list):
+                raise JoinError(f"{where}: `{key}` is a list of edges")
+            out = []
+            for e in raw:
+                if not isinstance(e, dict) or set(e) - {"predicate", "target", "valid_from"}:
+                    raise JoinError(f"{where}: each of `{key}` is {{predicate, target, valid_from?}}")
+                if not isinstance(e.get("predicate"), str) or e["predicate"] not in CLOSED_PREDICATES:
+                    raise JoinError(f"{where}: {e.get('predicate')!r} is not in the closed predicate vocabulary")
+                vf = e.get("valid_from") or None
+                if vf is not None:
+                    try:
+                        datetime.fromisoformat(str(vf).replace("Z", "+00:00"))
+                    except ValueError:
+                        raise JoinError(f"{where}: valid_from must be an RFC-3339 date-time, got {vf!r}") from None
+                out.append((e["predicate"], e.get("target"), vf))
+            return out
+
+        plan = []
+        for n, item in enumerate(items):
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                raise JoinError(f"item {n + 1}: each item is an object with a `path`")
+            extra = set(item) - self.BATCH_FIELDS
+            if extra:
+                raise JoinError(f"item {n + 1}: unknown field(s) {', '.join(sorted(extra))} — an item takes "
+                                f"{', '.join(sorted(self.BATCH_FIELDS))}; nothing was staged")
+            path = normalize_path(self.staging._canonical(item["path"], "record path"))
+            for k in ("label", "description"):
+                if k in item and (not isinstance(item[k], str) or not item[k].strip()):
+                    raise JoinError(f"{path}: `{k}` is a non-empty string when it is given")
+            adds, removes = edges_of(item, "add_edges", path), edges_of(item, "remove_edges", path)
+            if not (adds or removes or "label" in item or "description" in item):
+                raise JoinError(f"{path}: the item changes nothing (no label, description or edges)")
+            plan.append((path, item, adds, removes))
+
+        written, summary = [], []
+        with self.staging.stage_lock(archive, book):
+            records = {}
+            for path, item, _, _ in plan:
+                if path in records:
+                    raise JoinError(f"{path} is named twice in one batch; nothing was staged")
+                records[path] = self.staging.current_record(archive, book, path)
+                if not records[path].get("ytype"):
+                    raise JoinError(f"{path} declares no ytype; nothing was staged")
+                for k in ("label", "description"):
+                    if k in item:
+                        records[path][k] = item[k].strip()
+            for path, item, adds, removes in plan:
+                record = records[path]
+                edges = list(record.get("graph") or [])
+                for pred, target, vf in removes:
+                    stored = self._stored_target(target)
+                    keep = [e for e in edges
+                            if (e.get("predicate"), self._stored_target(e.get("yobj")), e.get("valid_from") or None)
+                            != (pred, stored, vf)]
+                    if len(keep) == len(edges):
+                        raise JoinError(f"{path} carries no {pred} edge to {target}; nothing was staged")
+                    edges = keep
+                added = []
+                for pred, target, vf in adds:
+                    stored, tgt = self._edge_target(archive, book, path, target, records)
+                    if not tgt.get("ytype"):
+                        raise JoinError(f"{target} declares no ytype — it cannot be an edge target; "
+                                        "nothing was staged")
+                    if any((e.get("predicate"), self._stored_target(e.get("yobj")), e.get("valid_from") or None)
+                           == (pred, stored, vf) for e in edges):
+                        raise JoinError(f"{path} already carries {pred} → {stored}; nothing was staged")
+                    edge = {"predicate": pred, "ytype": tgt["ytype"],
+                            "ytype_label": tgt.get("ytype_label") or tgt["ytype"], "yobj": stored,
+                            "yobj_label": tgt.get("label") or tgt.get("name") or stored.rsplit("/", 1)[-1]}
+                    if vf:
+                        edge["valid_from"] = vf
+                    edges.append(edge)
+                    added.append(edge)
+                record["graph"] = edges
+                written.append((path, record))
+                summary.append({"path": path, "added": added, "removed": len(removes), "edges": len(edges)})
+            out = self.staging.edit_records(archive, book, written)     # the real gate, all or nothing
+        return {"records": summary, "count": out["count"],
+                "edges_added": sum(len(s["added"]) for s in summary),
+                "edges_removed": sum(s["removed"] for s in summary)}
 
     def candidate(self, archive: str, book: str, path: str, kuri: Optional[str] = None) -> dict:
         """What the object-picker needs to show about a candidate target, read the way an edge write will

@@ -1,0 +1,40 @@
+/* The AI-session player: the presentation player's ground (present.css) plus a transport bar under the stage. */
+.play-page .pr-stage { width: min(100%, calc((100vh - var(--titlebar-h) - 130px) * 16 / 9)); }
+.play-page .pr-stage[data-aspect="9:16"] { width: min(100%, calc((100vh - var(--titlebar-h) - 130px) * 9 / 16)); }
+.play-page .pr-stage[data-aspect="4:3"] { width: min(100%, calc((100vh - var(--titlebar-h) - 130px) * 4 / 3)); }
+.play-page .pr-stage[data-aspect="16:10"] { width: min(100%, calc((100vh - var(--titlebar-h) - 130px) * 16 / 10)); }
+.play-page .pr-stage[data-aspect="1:1"] { width: min(100%, calc(100vh - var(--titlebar-h) - 130px)); }
+
+.pl-pick { display: flex; align-items: center; gap: 6px; font-size: 12px; min-width: 0; }
+.pl-pick select {
+  background: transparent; color: var(--ink-inverse); border: 1px solid var(--line-dark); padding: 4px 6px;
+  font: 12px var(--font-mono); max-width: 360px; border-radius: 0;
+}
+.pl-pick select option { color: initial; }
+.pl-tab {
+  color: var(--ink-inverse); border: 1px solid var(--line-dark); padding: 5px 10px; font: 12px var(--font-body);
+  text-decoration: none; white-space: nowrap;
+}
+.pl-tab:hover { border-color: var(--ink-faint); }
+
+.pl-controls { width: 100%; max-width: 720px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.pl-controls[hidden] { display: none; }
+.pl-controls button {
+  background: transparent; color: var(--ink-inverse); border: 1px solid var(--line-dark); padding: 5px 12px;
+  font: 12px var(--font-body); cursor: pointer; border-radius: 0; min-width: 44px;
+}
+.pl-controls button.pl-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); min-width: 64px; }
+.pl-controls button:focus-visible, .pl-controls input:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 1px; }
+.pl-controls input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent); }
+.pl-time { font-size: 12px; color: var(--ink-faint); white-space: nowrap; min-width: 80px; text-align: right; }
+.pl-loop { font-size: 12px; color: var(--ink-faint); display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.pl-about { font-size: 12px; max-width: 70ch; }
+
+@media (max-width: 520px) {
+  .pl-controls input[type="range"] { order: -1; flex: 1 1 100%; }
+  .pl-time { margin-left: auto; }
+}
+@media (max-width: 720px) {
+  .pl-pick select { max-width: 160px; }
+  .pl-tab { display: none; }
+}

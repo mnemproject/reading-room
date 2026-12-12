@@ -45,6 +45,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import uuid as _uuid
@@ -53,10 +54,20 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote, unquote
 
+from . import termout
+
 TYPES_DIR = Path(__file__).resolve().parent / "types"
 TYPE_NAME = "conversation"
 YTYPE = "/ytypes/conversation/"
 YTYPE_LABEL = "Conversation"
+
+# -- terminal output kept beside a record (docs/terminal-output-build-plan.md §3, T4)
+#: An action's outcome may END with one `[output oN]`: the id the room gave an uploaded output. After the split the
+#: room rewrites it to the output's file name in that chain's record, `[output <n>-<i>.cast]`.
+OUTPUT_TAG = re.compile(r"\[output (o[1-9][0-9]{0,5})\]\s*$")
+_ANY_OUTPUT_TAG = re.compile(r"\[output [^\]]{0,64}\]")
+_OUTPUT_ID = re.compile(r"o[1-9][0-9]{0,5}")
+OUTPUT_YTYPE = "/ytypes/document/"
 ROOT = "/conversations"
 
 # every pattern is used with `fullmatch`, and digits are spelt [0-9]: Python's `$` also matches before a trailing
@@ -408,6 +419,32 @@ def _genesis_of(target) -> Optional[str]:
     return None
 
 
+def output_tags(record: dict) -> dict:
+    """{output id: (exchange n, action position 1-based)} for every `[output oN]` tag in the record's action
+    outcomes. Refuses, naming the action: more than one tag on an action, a tag that is not at the END of its
+    outcome, or one id on two actions (two files would land at one path and one would be lost)."""
+    seen: dict = {}
+    for x in record.get("exchanges") or []:
+        if not isinstance(x, dict):
+            continue
+        acts = (x.get("agent") or {}).get("actions") if isinstance(x.get("agent"), dict) else None
+        for i, a in enumerate(acts or [], 1):
+            out = a.get("outcome") if isinstance(a, dict) else None
+            if not isinstance(out, str) or not _ANY_OUTPUT_TAG.search(out):
+                continue
+            m = OUTPUT_TAG.search(out)
+            if len(_ANY_OUTPUT_TAG.findall(out)) > 1 or not m:
+                raise ConversationError(f"exchange {x.get('n')} action {i}: an output is tied to its action by ONE "
+                                        "`[output oN]` at the END of the outcome")
+            oid = m.group(1)
+            if oid in seen:
+                raise ConversationError(f"output {oid} is tagged on two actions (exchange {seen[oid][0]} action "
+                                        f"{seen[oid][1]}, and exchange {x.get('n')} action {i}); each output "
+                                        "belongs to one action")
+            seen[oid] = (x.get("n"), i)
+    return seen
+
+
 def worked_on(record: dict) -> dict:
     """Which chains the conversation did room work on, read from the agent's actions: a ROOM action
     (`ROOM_KINDS`, and not refused or failed) whose target is a `metarium://` URI names a book on that chain. Returns {genesis: {"channels": [...], "exchanges": [n, ...]}}
@@ -691,9 +728,20 @@ class ConversationService:
                 from None
 
     # -- drafts
-    def save_draft(self, archive: str, path: str, record: dict, *, key: Optional[str] = None) -> dict:
+    @staticmethod
+    def _scrubbed(record: dict) -> dict:
+        """The record with lone surrogates replaced (`termout.scrub_deep`); a refusal, not a silent merge, when two
+        keys would become one."""
+        try:
+            return termout.scrub_deep(record)
+        except ValueError as e:
+            raise ConversationError(str(e)) from None
+
+    def save_draft(self, archive: str, path: str, record: dict, *, key: Optional[str] = None,
+                   outputs: Optional[dict] = None) -> dict:
         """Check and keep the draft locally. Called after every exchange; nothing is sealed or sent. `key` names
         the kept conversation it was made from (room-wide saves), so a staged record has exactly one owner."""
+        record = self._scrubbed(record)         # as in `keep`: nothing the draft holds may fail to be written
         here = self.here(archive)
         rec = check(build(record, path=path), path=path, here=here)
         if rec.get("status") != "draft":
@@ -709,7 +757,8 @@ class ConversationService:
                                         "new path")
             if os.path.exists(os.path.join(self._drafts_dir(archive, "done"), self._file_for(path))):
                 raise ConversationError(f"{path} was already pushed — the next window is a new path")
-            body = {"path": path, "record": rec, "updated_at": _now(), "uri": uri, **({"key": key} if key else {})}
+            body = {"path": path, "record": rec, "updated_at": _now(), "uri": uri, **({"key": key} if key else {}),
+                    **({"outputs": dict(outputs)} if outputs else {})}
             _write_json(os.path.join(self._drafts_dir(archive), self._file_for(path)), body)
         return {"path": path, "uri": uri, "permalink": _permalink(archive, here["channel"], path),
                 "exchanges": len(rec["exchanges"]),
@@ -797,10 +846,11 @@ class ConversationService:
             # written back below is exactly the body that was staged, and a resume can tell its own leaf
             body["staging"] = {"key": body.get("key"), "at": _now()}
             _write_json(draft_file, body)
-        mine = {path, local_type_path(TYPE_NAME)}
+        outputs = dict(body.get("outputs") or {})
+        mine = {path, local_type_path(TYPE_NAME)} | set(outputs)
         stored = False
         try:
-            types, staged = self._stage_locked(archive, book, path, rec, mine)
+            types, staged = self._stage_locked(archive, book, path, rec, mine, outputs)
             stored = True
         finally:
             if not stored:              # nothing reached the book: the draft is a plain draft again
@@ -817,9 +867,13 @@ class ConversationService:
         return {"book": book, "channel": here["channel"], "path": path, "type_staged": types,
                 "staged": staged, "uri": body.get("uri")}
 
-    def _stage_locked(self, archive: str, book: str, path: str, rec: dict, mine: set) -> tuple:
+    def _stage_locked(self, archive: str, book: str, path: str, rec: dict, mine: set,
+                      outputs: Optional[dict] = None) -> tuple:
         """The storage write, under the book's stage lock only (not the module lock): the stage lock serializes
-        stages into this book, and the pending-path refusal turns a racing second stage of `path` into a refusal."""
+        stages into this book, and the pending-path refusal turns a racing second stage of `path` into a refusal.
+        The record's terminal outputs are staged first, as raw bytes, and the record LAST, all in this one hold:
+        a record pending in the book means its outputs are pending too. Re-staging an output that a stopped run
+        left pending is idempotent (kilai keeps one action per path)."""
         from content.tree import canonical_json
 
         from .session import _call
@@ -839,6 +893,11 @@ class ConversationService:
                 raise ConversationError(f"{path} is already in the principal book — the next window is a new "
                                         "path")
             types = self._ensure_type_locked(kl)
+            for opath in sorted(outputs or {}):
+                if _call(kl.leaf_kuri_at, opath):
+                    raise ConversationError(f"{opath} is already in the principal book — the next window is a new "
+                                            "path")
+                _call(kl.stage, opath, str(outputs[opath]).encode("utf-8"), recorded_at=_now())
             _call(kl.stage, path, canonical_json(rec).encode(), recorded_at=_now(), ytype=YTYPE,
                   load=local_loader())
             self.staging._save(archive, book, kl)
@@ -846,6 +905,7 @@ class ConversationService:
 
     def done(self, archive: str, path: str) -> dict:
         """After the push: the record is anchored at its path, so the draft retires to drafts/done/."""
+        check_path(path)
         from .session import _call
         book = self.here(archive)["book"]
         with self.staging.stage_lock(archive, book):
@@ -855,11 +915,18 @@ class ConversationService:
         if not anchored or pending:
             raise ConversationError(f"{path} is not anchored in the principal book yet — push it first (an early "
                                     "read right after a push can lag; try again in a minute)")
+        self._retire(archive, path)
+        return {"path": path, "done": True, "leaf": anchored}
+
+    def _retire(self, archive: str, path: str) -> None:
+        """Move a per-archive draft to drafts/done/, without its cast text: the casts are anchored in the book."""
         with _lock:
             src = os.path.join(self._drafts_dir(archive), self._file_for(path))
             if os.path.exists(src):
+                kept = self._read(archive, path)
+                if kept and kept.pop("outputs", None) is not None:
+                    _write_json(src, kept)
                 os.replace(src, os.path.join(self._drafts_dir(archive, "done"), self._file_for(path)))
-        return {"path": path, "done": True, "leaf": anchored}
 
     # -- the conversation as a whole: kept once, saved to the principal of every chain it worked on
     #
@@ -965,12 +1032,192 @@ class ConversationService:
             raise ConversationError(f"the draft {key} is not readable JSON ({e}); discard it and keep it again") \
                 from None
 
+    # -- terminal output beside a record (plan §3): uploaded against the kept draft's key, gated HERE on the
+    # server (termout), kept in the room's own directory until every chain's record is anchored
+
+    def _outputs_dir(self, key: str) -> str:
+        self._room_read(key)                    # validates the key's shape (never a path)
+        return self._room_dir(os.path.join("outputs", key))
+
+    def _drop_outputs_dir(self, key: str) -> None:
+        import shutil
+        d = os.path.join(self.books.join.root, "conversations", "drafts", "outputs", key)
+        if re.fullmatch(r"[0-9]{8}T[0-9]{6}-(?:[0-9a-f]{8}|nosession)", key) and os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _output_metas(self, key: str) -> dict:
+        d = os.path.join(self.books.join.root, "conversations", "drafts", "outputs", key)
+        out: dict = {}
+        if not os.path.isdir(d):
+            return out
+        for name in os.listdir(d):
+            if name.endswith(".json") and _OUTPUT_ID.fullmatch(name[:-5]):
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    out[name[:-5]] = json.load(f)
+        return out
+
+    def _output_cast(self, key: str, oid: str) -> str:
+        if not _OUTPUT_ID.fullmatch(oid):
+            raise ConversationError(f"{oid!r} is not an output id")
+        with open(os.path.join(self._outputs_dir(key), f"{oid}.cast"), encoding="utf-8") as f:
+            return f.read()
+
+    @staticmethod
+    def _frozen(body: Optional[dict], key: str) -> None:
+        if body is None:
+            raise ConversationError(f"no draft {key} — keep the conversation first, then attach its outputs")
+        if body.get("saving") or body.get("staged_at"):
+            raise ConversationError(f"the draft {key} is being saved or is staged — its outputs cannot change now "
+                                    "(push it, or run the same save again to finish it)")
+
+    def add_output(self, key: str, *, command: str = "", text: Optional[str] = None, cast: Optional[str] = None,
+                   exit_code: Optional[int] = None, duration_s: Optional[float] = None, cwd: str = "") -> dict:
+        """Gate one terminal output and keep it for the draft `key`. `text` is plain output (timing none); `cast`
+        is a recorded asciicast v2 (its own header's command wins). A refused output is never written, and the
+        refusal names why, never what. Returns its id, to be tagged on its action as `[output <id>]`."""
+        if (text is None) == (cast is None):
+            raise ConversationError("send the output as text or as a cast, one of them")
+        for name, v in (("command", command), ("cwd", cwd)):
+            if not isinstance(v, str):
+                raise ConversationError(f"{name} is a string")
+        for name, v in (("text", text), ("cast", cast)):
+            if v is not None and not isinstance(v, str):
+                raise ConversationError(f"{name} is a string")
+        if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)
+                                      or not -2 ** 31 <= exit_code < 2 ** 31):
+            raise ConversationError("exit is a 32-bit integer")
+        if duration_s is not None and (isinstance(duration_s, bool) or not isinstance(duration_s, (int, float))
+                                       or not math.isfinite(duration_s) or duration_s < 0):
+            raise ConversationError("duration_s is a non-negative number")
+        from_cast = cast is not None
+        if cast is not None:
+            c, g = termout.gate_cast(cast)
+            if c is not None and g.ok and len(c.encode("utf-8")) > termout.CAST_CAP:
+                # a recording of very many tiny events stores several times its text: keep the text, drop the timing
+                hdr = json.loads(c.split("\n", 1)[0])["mnem"]       # NOT splitlines(): the header may hold U+2028
+                c = termout.to_cast(g, exit_code=hdr.get("exit"), duration_s=hdr.get("duration_s"))
+        else:
+            g = termout.gate(command, text, cwd=cwd)
+            c = termout.to_cast(g, exit_code=exit_code, duration_s=duration_s,
+                                timestamp=int(datetime.now(timezone.utc).timestamp())) if g.ok else None
+        if not g.ok or c is None:
+            raise ConversationError("output refused: " + (g.refused or "it is over the size limit (256 KB after the "
+                                                           "line cut)"))
+        stored = len(c.encode("utf-8"))                # what is kept AND staged: the cast, not its text
+        if stored > termout.CAST_CAP:
+            raise ConversationError(f"output refused: it is {stored // 1024} KB as a cast, above the "
+                                    f"{termout.CAST_CAP // 1024} KB limit")
+        with _lock:
+            self._frozen(self._room_read(key), key)
+            d = self._outputs_dir(key)
+            metas = self._output_metas(key)
+            over = termout.window_check([m["size"] for m in metas.values()] + [stored])
+            if over:
+                raise ConversationError(over)
+            ids = [int(m[1:]) for m in metas] + [int(x[1:]) for x in self._retired_ids(key)]
+            oid = f"o{max(ids, default=0) + 1}"
+            meta = {"id": oid, "command": g.command, "size": stored, "counts": g.counts,
+                    "truncated": g.truncated, "exit": exit_code, "at": _now(), "from_cast": from_cast,
+                    "timing": json.loads(c.split("\n", 1)[0])["mnem"].get("timing")}
+            with open(os.path.join(d, f"{oid}.cast"), "w", encoding="utf-8") as f:
+                f.write(c)
+            _write_json(os.path.join(d, f"{oid}.json"), meta)
+        return meta
+
+    def add_panel(self, key: str, text: str, *, prompt: Optional[str] = None) -> dict:
+        """A Terminal-panel tab the person named at save: refused WHOLE when any line touched key material (the
+        split is a heuristic and must never be what stands between a key and the record), else split by prompt and
+        each command kept through `add_output`. Returns per-command summaries only: never the tab's text, and a
+        refused command is reported without repeating it."""
+        with _lock:
+            self._frozen(self._room_read(key), key)
+        if len(text or "") > termout.RAW_CAP:
+            raise ConversationError("the tab is larger than the panel limit; nothing from it is kept")
+        why = termout.panel_refusal(text)
+        if why:
+            raise ConversationError("panel refused: " + why)
+        if prompt is not None and not isinstance(prompt, str):
+            raise ConversationError("--prompt is a regular expression, a string")
+        if prompt:
+            try:
+                re.compile(prompt)
+            except re.error as e:
+                raise ConversationError(f"--prompt is not a valid regular expression ({e})") from None
+            if "(?P<cmd>" not in prompt:
+                raise ConversationError("--prompt needs a named group `cmd` for the command")
+        parts = termout.split_panel(text, prompt or termout.PANEL_PROMPT)
+        if not parts:
+            raise ConversationError("no prompt lines found in that tab, so no commands were kept (try --prompt)")
+        rows = []
+        for cmd, body in parts:
+            try:
+                m = self.add_output(key, command=cmd, text=body)
+                rows.append({"id": m["id"], "command": m["command"], "size": m["size"], "counts": m["counts"]})
+            except ConversationError as e:
+                rows.append({"refused": str(e).replace("output refused: ", "")})
+        return {"key": key, "outputs": rows}
+
+    def _retired_ids(self, key: str) -> list:
+        p = os.path.join(self.books.join.root, "conversations", "drafts", "outputs", key, "retired.json")
+        if not os.path.exists(p):
+            return []
+        with open(p, encoding="utf-8") as f:
+            return list(json.load(f))
+
+    def outputs(self, key: str) -> list:
+        self._room_read(key)
+        return sorted(self._output_metas(key).values(), key=lambda m: int(m["id"][1:]))
+
+    def drop_output(self, key: str, oid: str) -> dict:
+        """Drop one kept output (to act on the window-cap message). Its id is never handed out again, so a tag
+        left on an action cannot quietly point at a different output."""
+        if not _OUTPUT_ID.fullmatch(str(oid or "")):
+            raise ConversationError(f"{oid!r} is not an output id")
+        with _lock:
+            self._frozen(self._room_read(key), key)
+            d = self._outputs_dir(key)
+            if not os.path.exists(os.path.join(d, f"{oid}.json")):
+                raise ConversationError(f"no output {oid} on the draft {key}")
+            for ext in (".cast", ".json"):
+                os.remove(os.path.join(d, oid + ext))
+            _write_json(os.path.join(d, "retired.json"), sorted(set(self._retired_ids(key)) | {oid}))
+        return {"key": key, "dropped": oid}
+
+    def _check_tags(self, key: str, rec: dict) -> None:
+        unknown = sorted(set(output_tags(rec)) - set(self._output_metas(key)))
+        if unknown:
+            raise ConversationError(f"the record tags output(s) this draft does not hold: {', '.join(unknown)} — "
+                                    "upload them first (converse.py output), or take the tag off the action")
+
+    def _bind_outputs(self, sub: dict, r: dict, path: str, metas: dict) -> dict:
+        """In ONE chain's record (after `split` renumbered it): each surviving `[output oN]` tag becomes
+        `[output <n>-<i>.cast]`, its file goes at `<record folder>/outputs/<n>-<i>.cast`, and the record gets one
+        rel:creates edge to it, a metarium:// URI into this chain only. Returns {output id: its book path}."""
+        folder = path[:-len(".yobj")]
+        bound: dict = {}
+        for x in sub.get("exchanges") or []:
+            for i, a in enumerate((x.get("agent") or {}).get("actions") or [], 1):
+                m = OUTPUT_TAG.search(str(a.get("outcome") or ""))
+                if not m:
+                    continue
+                oid, name = m.group(1), f"{x['n']}-{i}.cast"
+                rel = f"{folder}/outputs/{name}"
+                a["outcome"] = OUTPUT_TAG.sub(f"[output {name}]", a["outcome"])
+                cmd = (metas.get(oid) or {}).get("command") or ""
+                label = f"{x['n']}.{i} $ {cmd[:80]}" if cmd else f"{x['n']}.{i} terminal output"
+                sub.setdefault("graph", []).append(edge(
+                    "rel:creates", OUTPUT_YTYPE, "terminal output",
+                    format_uri(r["genesis"], r["principal_channel"], rel), label, source=path))
+                bound[oid] = rel
+        return bound
+
     def keep(self, record: dict) -> dict:
         """Check and keep the WHOLE conversation as one local draft, after every exchange. Nothing is sealed or
         sent. Returns its key and where a save would put it: a conversation that worked on no chain this room
         holds says so (`nothing`), and is not saved."""
         if not isinstance(record, dict):
             raise ConversationError("a conversation record is a JSON object")
+        record = self._scrubbed(record)         # a lone surrogate (JSON \ud83d) cannot be written to a UTF-8 file
         probe = propose_path(datetime.now(timezone.utc), str(record.get("label") or ""))
         rec = check(build(record, path=probe), path=probe)
         key = self.draft_key(rec)
@@ -989,6 +1236,7 @@ class ConversationService:
             if self._room_read(key, "done"):
                 raise ConversationError(f"the draft {key} was already saved — the next window is a new draft "
                                         "(a new window.opened_at)")
+            self._check_tags(key, rec)
             body = {"key": key, "record": rec, "updated_at": _now()}
             _write_json(os.path.join(self._room_dir(), f"{key}.json"), body)
         return {"key": key, "exchanges": len(rec["exchanges"]), "edges": len(rec.get("graph") or []),
@@ -1023,6 +1271,7 @@ class ConversationService:
             body = self._room_read(key)
             if body is not None:
                 os.remove(os.path.join(self._room_dir(), f"{key}.json"))
+            self._drop_outputs_dir(key)
         still, seen = [], set()
         for s_ in (body or {}).get("saved_to") or []:
             seen.add((s_["archive"], s_["path"]))
@@ -1038,17 +1287,35 @@ class ConversationService:
                 rows = self.route(body["record"])["save"]
             except Exception:  # noqa: BLE001 — a draft that no longer routes has nothing more to drop
                 rows = []
+            planned = ((body or {}).get("saving") or {}).get("planned") or {}
             for r in rows:
+                for rel in (planned.get(r["genesis"]) or {}).values():
+                    try:
+                        pending_out = self._in_book(r["archive"], r["principal_book"], rel)
+                    except Exception:  # noqa: BLE001 — unsure: say it may be pending
+                        pending_out = True
+                    if pending_out:
+                        # the discarded conversation's output is still staged: a push from this book would carry it
+                        still.append({"archive": r["archive"], "book": r["principal_book"], "path": rel,
+                                      "why": "an output of the discarded conversation; unstage it on the review sheet"})
                 if (r["archive"], saving_path) in seen:
                     continue
                 prior = self._read(r["archive"], saving_path)
                 if prior is None or not self._owns(prior, key):
                     continue
-                # a staging marker alone is a crash before the book was touched: only a leaf in the book counts
-                staged = prior.get("staged_at") or self._in_book(r["archive"], r["principal_book"], saving_path)
+                # only a leaf in the book counts: a staging marker is a crash before the book was touched, and a
+                # `staged_at` whose record was since unstaged on the review sheet is just as stale (keeping that
+                # draft would make "discard and keep again" refuse on the same path for ever)
+                unsure = False
+                try:
+                    staged = self._in_book(r["archive"], r["principal_book"], saving_path)
+                except Exception:  # noqa: BLE001 — unsure (the chain is unreachable): keep it, a re-save resumes it
+                    staged, unsure = True, True
                 if staged:
                     # its record is in the book: keep the draft (a re-save resumes it) and say where it is staged
-                    still.append({"archive": r["archive"], "book": r["principal_book"], "path": saving_path})
+                    still.append({"archive": r["archive"], "book": r["principal_book"], "path": saving_path,
+                                  **({"why": "could not reach the chain to check, so the draft is kept: "
+                                             "a re-save resumes it, or discard again later"} if unsure else {})})
                     continue
                 self.discard(r["archive"], saving_path)
         return {"key": key, "discarded": True, **({"still_staged": still} if still else {})}
@@ -1077,6 +1344,11 @@ class ConversationService:
         write fails, another writer stages in between) keeps what it staged in `saved_to` and stays `saving`:
         `keep` refuses meanwhile, and running the same save again (same path) stages only what is left."""
         check_path(path)
+        if closed_at is not None:                # checked before anything is written: a bad one used to 500 in _write_json
+            errs: list = []
+            _ts(closed_at, "closed_at", errs)
+            if errs:
+                raise ConversationError("; ".join(errs))
         with _lock:
             body = self._room_read(key)
             if body is None:
@@ -1089,7 +1361,9 @@ class ConversationService:
                                         "that path to finish it")
             body["saving"] = {"path": path, "at": (saving or {}).get("at") or _now(),
                               "closed_at": (saving or {}).get("closed_at")
-                              or (body["record"].get("window") or {}).get("closed_at") or closed_at or _now()}
+                              or (body["record"].get("window") or {}).get("closed_at") or closed_at or _now(),
+                              # a stopped save's outputs → paths: a re-run must stage exactly these (plan §3)
+                              **({"planned": saving["planned"]} if (saving or {}).get("planned") else {})}
             _write_json(os.path.join(self._room_dir(), f"{key}.json"), body)
         try:
             return self._save(key, path, body)
@@ -1100,6 +1374,16 @@ class ConversationService:
                                  for r in self.route(body["record"])["save"])
             except Exception:  # noqa: BLE001 — unsure means keep it marked: a resume is always safe
                 staged_any = True
+            if not staged_any:
+                # outputs go in before their record: a stop between them leaves outputs pending and no record, and
+                # the re-run must still know them as its own (`saving.planned`), so the save stays marked
+                try:
+                    plan = ((self._room_read(key) or {}).get("saving") or {}).get("planned") or {}
+                    staged_any = any(self._in_book(r["archive"], r["principal_book"], rel)
+                                     for r in self.route(body["record"])["save"]
+                                     for rel in (plan.get(r["genesis"]) or {}).values())
+                except Exception:  # noqa: BLE001 — unsure means keep it marked
+                    staged_any = True
             with _lock:
                 now = self._room_read(key)
                 if now is not None and now.get("saving") and not now.get("saved_to") and not staged_any:
@@ -1119,20 +1403,41 @@ class ConversationService:
         if bad:
             raise ConversationError("; ".join(f"{r['archive']}: {r['error']}" for r in bad))
         names = self._names(rec)
+        tags = output_tags(rec)
+        metas = self._output_metas(key)
+        unknown = sorted(set(tags) - set(metas))
+        if unknown:
+            raise ConversationError(f"the record tags output(s) this draft does not hold: {', '.join(unknown)} — "
+                                    "upload them, or take the tag off the action")
         parts = split(rec, names)
         by_words = [{"exchange": x.get("n"), "names": sorted(_named_by_person(x, names))}
                     for x in rec.get("exchanges") or [] if _named_by_person(x, names)]
-        plans = []
+        plans, planned = [], {}
         for r in route["save"]:
             sub = copy.deepcopy(parts[r["genesis"]])
             sub["window"] = {**sub["window"], "closed_at": closed}
             sub["environment"] = {**(sub.get("environment") or {}), "genesis": r["genesis"],
                                   "deployment": r["archive"], "identity": r["identity"]}
+            bound = self._bind_outputs(sub, r, path, metas)            # tags → this chain's <n>-<i>.cast + edges
+            casts = {rel: self._output_cast(key, oid) for oid, rel in bound.items()}
             self._refuse_other_chains(r, sub, rec, route)
-            plans.append((r, sub))
+            self._refuse_outputs(key, r, bound, casts, rec, route)
+            if bound:
+                planned[r["genesis"]] = bound          # chains with no outputs are not part of the plan (F3)
+            plans.append((r, sub, casts))
+        kept_ids = {oid for b in planned.values() for oid in b}
+        over = termout.window_check(metas[o]["size"] for o in kept_ids)
+        if over:
+            raise ConversationError(over)
+        prior_plan = (body.get("saving") or {}).get("planned")
+        if prior_plan is not None and prior_plan != planned:
+            raise ConversationError("the outputs this stopped save planned no longer match the draft — discard the "
+                                    "draft and keep it again")
+        if prior_plan is None:
+            body = self._update(key, saving={**body["saving"], "planned": planned})
         done = {s_["archive"] for s_ in body.get("saved_to") or []}
         todo = []
-        for r, sub in plans:
+        for r, sub, casts in plans:
             if r["archive"] in done:
                 continue
             prior = self._read(r["archive"], path)
@@ -1142,12 +1447,12 @@ class ConversationService:
                 with _lock:
                     prior.pop("staging", None)
                     _write_json(os.path.join(self._drafts_dir(r["archive"]), self._file_for(path)), prior)
-                todo.append((r, sub))
+                todo.append((r, sub, casts))
                 continue
             if prior and (prior.get("staged_at") or prior.get("staging")) and self._owns(prior, key):
                 # staged by this save's stopped run and not yet written down: take it over only when the
                 # principal book still holds exactly that record (and its type) pending
-                staged = self._pending_exactly(r["archive"], r["principal_book"], path)
+                staged = self._pending_exactly(r["archive"], r["principal_book"], path, extra=set(casts))
                 if prior.get("staging"):      # the storage write landed and the write-back did not: finish it
                     with _lock:
                         prior.pop("staging", None)
@@ -1158,20 +1463,28 @@ class ConversationService:
                            if (n_ := _named_by_person(x, names) - {r["genesis"]})]
                 self._record_saved(key, r, path, prior["record"], prior.get("uri"), staged=staged, carried=carried)
                 continue
-            todo.append((r, sub))
+            todo.append((r, sub, casts))
         # check every destination still to do before staging any of them
-        for r, sub in todo:
+        for r, sub, casts in todo:
             check(build(sub, path=path), path=path,
                   here={"genesis": r["genesis"], "channel": r["principal_channel"]})
-            self._clear_to_stage(r["archive"], r["principal_book"], path)
-        for r, sub in todo:
-            self.save_draft(r["archive"], path, sub, key=key)
+            self._clear_to_stage(r["archive"], r["principal_book"], path, extra=set(casts))
+        for r, sub, casts in todo:
+            self.save_draft(r["archive"], path, sub, key=key, outputs=casts)
             st = self.stage(r["archive"], path, closed_at=closed)
             carried = [{"exchange": x.get("n"), "names": sorted(n_)} for x in sub.get("exchanges") or []
                        if (n_ := _named_by_person(x, names) - {r["genesis"]})]
             self._record_saved(key, r, path, sub, st.get("uri"), staged=st["staged"], carried=carried)
         body = self._update(key, staged_at=_now(), saving=None)
+        dropped = sorted(set(tags) - kept_ids)
+        untagged = sorted(set(metas) - set(tags))
         return {"key": key, "path": path, "saved_to": body["saved_to"], "skip": route["skip"],
+                **({"outputs": planned,
+                    "outputs_info": {o: {k: metas[o].get(k) for k in ("size", "counts", "truncated", "timing",
+                                                                         "from_cast")} for o in kept_ids}}
+                   if kept_ids else {}),
+                **({"outputs_dropped": dropped} if dropped else {}),
+                **({"outputs_untagged": untagged} if untagged else {}),
                 **({"routed_by_the_persons_words": by_words} if by_words else {})}
 
     @staticmethod
@@ -1205,6 +1518,82 @@ class ConversationService:
                         if isinstance(v, str) and (h := (urlsplit(v).hostname or "").lower())
                         and h not in ("localhost", "127.0.0.1", "::1")}
         return set()
+
+    def _other_names(self, r: dict, whole: dict, route: dict) -> dict:
+        """{genesis: lowercase marks} for every OTHER chain this conversation worked on: its genesis, and the hosts
+        of the archive the room holds there (minus hosts this chain shares)."""
+        names = {g: {g.lower()} for g in worked_on(whole) if g != r["genesis"]}
+        mine = self._hosts(r["archive"])
+        for o in route["save"]:
+            if o["genesis"] != r["genesis"] and o["genesis"] in names:
+                names[o["genesis"]] |= self._hosts(o["archive"]) - mine
+        return names
+
+    def _refuse_outputs(self, key: str, r: dict, bound: dict, casts: dict, whole: dict, route: dict) -> None:
+        """An output that names another chain this conversation worked on cannot be staged in this chain's book.
+        Unlike record text it cannot be rewritten: the agent drops it and uploads a version that does not. Names
+        the output (by the id the agent holds) and the line."""
+        names = self._other_names(r, whole, route)
+        if not names:
+            return
+        for oid, rel in bound.items():
+            for where, text in self._cast_view(casts[rel]):
+                low = text.lower()
+                for g, marks in names.items():
+                    if any(m in low for m in marks):
+                        raise ConversationError(
+                            f"output {oid} names another chain this conversation worked on ({g[:10]}…) in {where} "
+                            f"— drop it (converse.py output {key} --drop {oid}), upload a version that does not "
+                            "name that chain, and save again; nothing was staged by this check")
+
+    @staticmethod
+    def _cast_view(cast: str) -> list:
+        """[(where, text)] for what a cast shows: its header's command, title and working folder, and each line of
+        its output as the person would read it: the `"o"` events decoded and joined (a name split across two events
+        is one name), colour and escape codes removed (one inside a name does not hide it). Line numbers are the
+        OUTPUT's, not the file's."""
+        rows = cast.split("\n")             # NOT splitlines(): NEL, U+2028 and friends are inside event lines
+        try:
+            head = json.loads(rows[0])
+        except (ValueError, IndexError):
+            head = {}
+        out = []
+        for label, v in (("its command", head.get("command")), ("its title", head.get("title")),
+                         ("its working folder", (head.get("mnem") or {}).get("cwd"))):
+            if isinstance(v, str) and v:
+                out.append((label, v))
+        body = []
+        for ln in rows[1:]:
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(ev, list) and len(ev) >= 3 and ev[1] == "o" and isinstance(ev[2], str):
+                body.append(ev[2])
+        raw = "".join(body)
+        shown = termout.strip_ansi(raw).replace("\r\n", "\n").split("\n")
+        for n, line in enumerate(shown, 1):
+            out.append((f"line {n} of its output", line))
+        # and the rows the viewer DRAWS (cursor moves, overwrites, tabs, wraps), where a name can be composed out of
+        # pieces that never sit side by side in the bytes
+        width = head.get("width") if isinstance(head, dict) else None
+        timing = ((head.get("mnem") or {}).get("timing") if isinstance(head, dict) else None)
+        frames = [] if timing == "recorded" and len(body) > 1 else None
+        bounds, total = [], 0
+        if frames is not None:
+            for ev in body:
+                total += termout.utf16_len(ev)
+                bounds.append(total)
+        drawn = termout.drawn_rows(raw, width, bounds, frames)
+        for n, row in enumerate(drawn, 1):
+            out.append((f"row {n} as the terminal draws it", row))
+        # a recorded cast is REPLAYED: a name can be on screen at one moment and overwritten by the next
+        seen = set(drawn)
+        for fr in frames or []:
+            if fr and fr not in seen:
+                seen.add(fr)
+                out.append(("a frame of its replay", fr))
+        return out
 
     def _refuse_other_chains(self, r: dict, sub: dict, whole: dict, route: dict) -> None:
         """Principal books on different chains can belong to different identities and custodians, so a chain's
@@ -1245,7 +1634,7 @@ class ConversationService:
             kl, _ = self.staging._kl(archive, book)
             return any(a.path == path for a in kl.pending_log.actions) or bool(_call(kl.leaf_kuri_at, path))
 
-    def _pending_exactly(self, archive: str, book: str, path: str) -> list:
+    def _pending_exactly(self, archive: str, book: str, path: str, extra: frozenset = frozenset()) -> list:
         from content.book_local_types import local_type_path
         with self.staging.stage_lock(archive, book):
             kl, _ = self.staging._kl(archive, book)
@@ -1253,11 +1642,17 @@ class ConversationService:
         if path not in pending:
             raise ConversationError(f"{archive}: {path} was staged by this save but is no longer pending (pushed or "
                                     "unstaged on the review sheet) — discard the draft and keep it again")
-        other = sorted(pending - {path, local_type_path(TYPE_NAME)})
+        other = sorted(pending - {path, local_type_path(TYPE_NAME)} - set(extra))
         if other:
             raise ConversationError(f"{archive}: other work is staged in the principal book, so the record would "
                                     f"be pushed with it: {', '.join(other[:5])}" + (" …" if len(other) > 5 else "")
                                     + " — push or unstage that first")
+        gone = sorted(set(extra) - pending)
+        if gone:
+            raise ConversationError(f"{archive}: the record is staged but its output(s) are no longer pending "
+                                    f"(unstaged on the review sheet?): {', '.join(gone[:5])} — unstage the record "
+                                    "too, then discard the draft and keep it again (re-attach the outputs with "
+                                    "converse.py output), so it never points at an output the book lacks")
         return sorted(pending)
 
     def _record_saved(self, key: str, r: dict, path: str, sub: dict, uri: Optional[str],
@@ -1274,14 +1669,14 @@ class ConversationService:
             body["saved_to"] = rows
             _write_json(os.path.join(self._room_dir(), f"{key}.json"), body)
 
-    def _clear_to_stage(self, archive: str, book: str, path: str) -> None:
+    def _clear_to_stage(self, archive: str, book: str, path: str, extra: frozenset = frozenset()) -> None:
         from content.book_local_types import local_type_path
 
         from .session import _call
         with self.staging.stage_lock(archive, book):
             kl, _ = self.staging._kl(archive, book)
             pending = {a.path for a in kl.pending_log.actions}
-            other = sorted(pending - {path, local_type_path(TYPE_NAME)})
+            other = sorted(pending - {path, local_type_path(TYPE_NAME)} - set(extra))
             if other:
                 raise ConversationError(f"{archive}: other work is staged in the principal book, so the record "
                                         f"would be pushed with it: {', '.join(other[:5])}"
@@ -1307,4 +1702,5 @@ class ConversationService:
             src = os.path.join(self._room_dir(), f"{key}.json")
             if os.path.exists(src):
                 os.replace(src, os.path.join(self._room_dir("done"), f"{key}.json"))
+            self._drop_outputs_dir(key)         # every chain is anchored: the kept copies have done their job
         return {"key": key, "done": done}

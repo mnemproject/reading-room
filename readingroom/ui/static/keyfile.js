@@ -2,7 +2,7 @@
 //
 // The password never leaves this page: it is stretched here (PBKDF2-SHA256, 600 000 rounds, a random salt) into
 // an AES-256-GCM key, and only the ciphertext is saved, to wherever the person picks (a pen drive, say). The file
-// carries BOTH keys — the 12 words and the X25519 enc private key — so it also brings back an older identity
+// carries BOTH keys — the recovery words (12 or 24) and the X25519 enc private key — so it also brings back an older identity
 // whose enc key was not made from its words. The public header (format, archive, label, address, enc public key,
 // the KDF and cipher parameters) is bound into the AES-GCM tag as additional data: a file whose header was
 // edited does not open, any more than one whose ciphertext was.

@@ -1,6 +1,6 @@
 """The restore request (Packet R): an operator who kept only their words asks for their keyring back.
 
-docs/intake-restore-lane-plan.md. The operator signs, with the sr25519 key their 12 words give, a claim that
+docs/intake-restore-lane-plan.md. The operator signs, with the sr25519 key their recovery words give, a claim that
 binds the archive, its chain, their address, the time and a one-use nonce:
 
     mnem-restore:<deployment>:<genesis>:<address>:<created_at>:<nonce>

@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Automated inbox processing{% endblock %}
+{% block content %}
+<h1>Automated inbox processing</h1>
+<p class="sub mono">one processor per agent · every archive this room holds · <a href="/">← home</a></p>
+<p class="note">Each of your agents (an identity this room holds) has its <b>own inbox processor</b>, which it
+  names itself. Two workers share each one. <b>The room</b> applies what it can by itself (a new project's books,
+  keys sealed to you, coordinates offered) on that processor's cadence while it is running. <b>Claude</b> does the
+  tasks, as a scheduled task named after the processor: a request routed to that agent, or an email asking for work
+  in its books. Copy an agent's prompt into Claude; it names its processor and schedules itself under that name.</p>
+<p class="note">Turning a processor on, letting it push, letting another agent scan its inbox (<i>scanned by</i>) and
+  letting another agent act for it (<i>may act for</i>) are yours: each change is shown on the target card first, and
+  is <b>staged</b> in that agent's principal book for you to push. Work asked for by EMAIL is always staged for you:
+  nobody has checked who sent it.</p>
+
+<form id="ia-form" class="ia-form">
+  <label class="ia-col"><span class="eyebrow">never process mail from (every processor) — one address or <span class="mono">@domain</span> per line</span>
+    <textarea id="ia-blocked" rows="4" class="mono" placeholder="someone@example.org&#10;@spam.example"></textarea></label>
+  <div class="ia-row"><button type="submit">Save</button> <button type="button" id="ia-run">↻ Run the room's part now</button>
+    <span id="ia-say" class="mono note"></span></div>
+</form>
+
+<div class="fields" id="ia-facts"></div>
+
+<h3>Processors</h3>
+<div id="ia-procs" class="ia-procs"></div>
+
+<h3>The prompt for Claude</h3>
+<p class="note">One scheduled task per agent: copy each agent's own prompt above, or this one, which tells Claude to set
+  them all up separately.</p>
+<div class="ia-prompt-bar"><button type="button" id="ia-copy">Copy prompt</button> <span id="ia-copied" class="mono note"></span></div>
+<pre id="ia-prompt" class="ia-prompt mono"></pre>
+
+<h3>Inboxes</h3>
+<ul id="ia-inboxes" class="ia-list mono"></ul>
+
+<h3>Tasks waiting for Claude</h3>
+<p class="note" id="ia-tasks-note">…</p>
+<ul id="ia-tasks" class="ia-list"></ul>
+
+<style>
+  .ia-form { display: flex; flex-direction: column; gap: 10px; margin: 14px 0; max-width: 640px; }
+  .ia-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .ia-col { display: flex; flex-direction: column; gap: 4px; }
+  .ia-row input[type=number] { width: 4em; }
+  .ia-prompt { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-well); padding: 12px;
+               font-size: 12px; line-height: 1.5; max-height: 420px; overflow: auto; }
+  .ia-prompt-bar { margin: 6px 0; }
+  .ia-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  .ia-list li { background: var(--bg-well); padding: 6px 8px; font-size: 12px; overflow-wrap: anywhere; }
+  .ia-list .faint { color: var(--ink-faint); }
+  .ia-procs { display: flex; flex-direction: column; gap: 10px; }
+  .ia-proc { background: var(--bg-well); padding: 10px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .ia-proc .faint { color: var(--ink-faint); }
+</style>
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('inbox_automation.js') }}"></script>
+{% endblock %}

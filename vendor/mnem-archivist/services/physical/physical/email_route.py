@@ -36,12 +36,52 @@ ACTIONS = ("file", "drop")
 # hard-deletes; a retired address is free to be re-issued to anyone (the redirection wall only guards LIVE
 # addresses).
 STATUSES = ("active", "retired")
+# who the route delivers to (organization build plan D2): a PERSON (`principal`, the v1 shape and the default
+# when the field is absent) or a NAMESPACE inbox (`namespace`, a department's own book). Exactly one of the two
+# target fields is set; a record carrying both, or neither, is refused at build AND at file time.
+TARGET_KINDS = ("principal", "namespace")
 
 
 class EmailRouteError(ValueError):
     """The redirection wall (or a vocab / scoping re-check) rejected a change to an email route — re-mapping
     a LIVE address to a DIFFERENT principal is refused (mail redirection is a visible two-step: retire, then
     re-issue). A `ValueError` so callers that catch the inventory's validation errors catch this too."""
+
+
+def route_target_kind(route: dict) -> str:
+    """The route's target kind — `principal` when the field is ABSENT (every route filed before D2), else the
+    stored value. An unknown stored value raises `EmailRouteError`: a reader must never guess where mail goes."""
+    kind = route.get("target_kind", "principal")
+    if kind not in TARGET_KINDS:
+        raise EmailRouteError(f"target_kind={kind!r} not in {TARGET_KINDS}")
+    return kind
+
+
+def route_target(route: dict) -> tuple:
+    """`(kind, who)` — the principal's SS58 or the namespace path. What the redirection wall compares."""
+    kind = route_target_kind(route)
+    return (kind, route.get("principal") if kind == "principal" else route.get("namespace"))
+
+
+def check_route_shape(route: dict) -> None:
+    """The target fields agree with `target_kind` — re-checked at FILE time (the schema cannot express it):
+    a principal route has a non-empty `principal` and no `namespace`; a namespace route has a valid namespace
+    path and no `principal`. Raises `EmailRouteError`."""
+    from .app_registry import validate_namespace_path
+    kind = route_target_kind(route)
+    principal, namespace = route.get("principal"), route.get("namespace")
+    if kind == "principal":
+        if not isinstance(principal, str) or not principal.strip():
+            raise EmailRouteError("a principal email_route needs a non-empty principal (the operator's SS58)")
+        if namespace is not None:
+            raise EmailRouteError("a principal email_route must not also name a namespace")
+        return
+    if principal is not None:
+        raise EmailRouteError("a namespace email_route must not also name a principal")
+    try:
+        validate_namespace_path(namespace)
+    except ValueError as e:
+        raise EmailRouteError(f"a namespace email_route needs a valid namespace path: {e}") from e
 
 
 def normalize_address(address: str) -> str:
@@ -69,7 +109,7 @@ def normalize_address(address: str) -> str:
 
 EMAIL_ROUTE_LOCAL_TYPE: dict = {
     "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
-    "$version": "1.0.0",
+    "$version": "1.1.0",
     "$role": "type-definition",
     "name": "email_route",
     "label": "Email Route",
@@ -78,7 +118,9 @@ EMAIL_ROUTE_LOCAL_TYPE: dict = {
         "inventory book. address is local@mail_domain (the record's identity — deterministic uuid5 on the "
         "normalized address, one route per address). mail_domain is the domain the address lives under; "
         "root_domain is the held apex it sits under; principal is the operator's SS58 the address maps to — "
-        "inbound mail delivers into THEIR principal book's correspondence, sealed to their enc_key. action "
+        "inbound mail delivers into THEIR principal book's correspondence, sealed to their enc_key. "
+        "target_kind (1.1.0) is principal (the default when absent) or namespace, in which case namespace "
+        "names the department inbox and principal is absent — exactly one target. action "
         "is file / drop (webhook reserved). status DEFAULTS active; retiring keeps the record (append-only). "
         "The REDIRECTION WALL is re-checked at FILE time: re-mapping a LIVE address to a DIFFERENT principal "
         "is refused (retire first, then re-issue — redirection is always a visible two-step). Book-local + "
@@ -105,7 +147,14 @@ EMAIL_ROUTE_LOCAL_TYPE: dict = {
                                            "domain the custodian actually holds (a held_domain record)."},
             "principal": {"type": "string",
                           "description": "The operator's SS58 the address maps to. Inbound mail delivers "
-                                         "into THIS principal's book correspondence, sealed to their enc_key."},
+                                         "into THIS principal's book correspondence, sealed to their enc_key. "
+                                         "Absent on a namespace route."},
+            "target_kind": {"type": "string", "x:enum": list(TARGET_KINDS),
+                            "description": "Optional (1.1.0) — principal (a person, the default when absent) "
+                                           "or namespace (a department inbox named by namespace)."},
+            "namespace": {"type": "string",
+                          "description": "Optional (1.1.0) — the namespace path (/acme/hr) whose own book "
+                                         "holds this inbox; set only when target_kind is namespace."},
             "action": {"type": "string", "x:enum": list(ACTIONS),
                        "description": "What happens to a matching message: file (into the operator's "
                                       "correspondence) / drop (black-hole). webhook is reserved for a later "
@@ -120,13 +169,15 @@ EMAIL_ROUTE_LOCAL_TYPE: dict = {
             "created_at": {"type": "string",
                            "description": "Optional — ISO date/datetime the record was authored."},
         },
-        "required": ["address", "mail_domain", "root_domain", "principal", "action", "status"],
+        # `principal` left `required` at 1.1.0 (a namespace route has none); check_route_shape enforces ONE target
+        "required": ["address", "mail_domain", "root_domain", "action", "status"],
     },
 }
 
 
-def build_email_route(address: str, principal: str, *, root_domain: str, action: str = "file",
-                      status: str = "active", issued_via: Optional[str] = None,
+def build_email_route(address: str, principal: Optional[str] = None, *, root_domain: str,
+                      action: str = "file", status: str = "active", target_kind: str = "principal",
+                      namespace: Optional[str] = None, issued_via: Optional[str] = None,
                       created_at: Optional[str] = None, name: Optional[str] = None,
                       label: Optional[str] = None, description: Optional[str] = None) -> dict:
     """A schema-valid `email_route` yObj. Closed vocabularies (action / status) are checked HERE at build
@@ -135,12 +186,22 @@ def build_email_route(address: str, principal: str, *, root_domain: str, action:
     and required to be the `root_domain` or a subdomain of it (`mail_domain == root` or ends in `.<root>`) —
     `EmailRouteError` otherwise. `principal` must be a non-empty string (the operator's SS58). `uuid` is a
     deterministic uuid5 of the normalized address, so re-filing the same address supersedes its record (one
-    route per address, versioned by the tree)."""
-    for field, value, allowed in (("action", action, ACTIONS), ("status", status, STATUSES)):
+    route per address, versioned by the tree).
+
+    `target_kind="namespace"` (D2) routes the address to a department inbox: pass `namespace` (a namespace
+    path) and NO principal. A principal route's record is byte-for-byte the pre-D2 shape (no `target_kind`,
+    no `namespace` keys), so every existing route stays valid and behaves as before."""
+    for field, value, allowed in (("action", action, ACTIONS), ("status", status, STATUSES),
+                                  ("target_kind", target_kind, TARGET_KINDS)):
         if value not in allowed:
             raise EmailRouteError(f"{field}={value!r} not in {allowed}")
-    if not isinstance(principal, str) or not principal.strip():
-        raise EmailRouteError("an email_route needs a non-empty principal (the operator's SS58)")
+    if target_kind == "principal":
+        if not isinstance(principal, str) or not principal.strip():
+            raise EmailRouteError("an email_route needs a non-empty principal (the operator's SS58)")
+        if namespace is not None:
+            raise EmailRouteError("a principal email_route must not also name a namespace")
+    elif principal is not None:
+        raise EmailRouteError("a namespace email_route must not also name a principal")
     norm_addr = normalize_address(address)
     mail_domain = norm_addr.partition("@")[2]
     root = normalize_host(root_domain)
@@ -154,16 +215,21 @@ def build_email_route(address: str, principal: str, *, root_domain: str, action:
         "ytype_label": "Email Route",
         "name": name or norm_addr,
         "label": label or name or norm_addr,
-        "description": description or f"{norm_addr} → {principal} ({action}, {status})",
+        "description": description or f"{norm_addr} → {principal or namespace} ({action}, {status})",
         "uuid": str(uuid5(_UUID_NAMESPACE, f"email_route:{norm_addr}")),
         "address": norm_addr,
         "mail_domain": mail_domain,
         "root_domain": root,
-        "principal": principal.strip(),
         "action": action,
         "status": status,
         "graph": [],
     }
+    if target_kind == "principal":
+        yobj["principal"] = principal.strip()
+    else:
+        yobj["target_kind"] = "namespace"
+        yobj["namespace"] = namespace
+    check_route_shape(yobj)
     for k, v in (("issued_via", issued_via), ("created_at", created_at)):
         if v is not None:
             yobj[k] = v
@@ -192,15 +258,17 @@ def check_route_change(existing: Optional[dict], new: dict, *,
     for field, allowed in (("action", ACTIONS), ("status", STATUSES)):
         if new.get(field) not in allowed:
             raise EmailRouteError(f"{field}={new.get(field)!r} not in {allowed}")
+    check_route_shape(new)                         # target_kind vocab + exactly one target (D2)
     if held_domains is not None and new.get("root_domain") not in held_domains:
         raise EmailRouteError(
             f"root_domain {new.get('root_domain')!r} is not a domain the custodian holds "
             f"({sorted(held_domains)}) — an email route must sit under a held apex")
     if (existing is not None and existing.get("status") == "active"
-            and new.get("principal") != existing.get("principal")):
+            and route_target(new) != route_target(existing)):
+        # the target is (kind, who): a principal↔namespace switch is a redirect too
         raise EmailRouteError(
-            f"address {new.get('address')} is LIVE and mapped to {existing.get('principal')} — re-mapping "
-            f"it to {new.get('principal')} requires retiring it FIRST (mail redirection is a visible "
+            f"address {new.get('address')} is LIVE and mapped to {route_target(existing)[1]} — re-mapping "
+            f"it to {route_target(new)[1]} requires retiring it FIRST (mail redirection is a visible "
             f"two-step: retire, then re-issue)")
     # everything else — a re-file supersedes in place (retire, re-activate to the same principal, re-issue a
     # retired address to anyone, action/metadata updates). Allowed.
@@ -259,7 +327,12 @@ def fulfil_issue_email_address(inventory, request: dict, *, signer, committed_at
                                    signer=signer, committed_at=committed_at,
                                    action="file", status="active",
                                    issued_via=request.get("uuid"), created_at=committed_at)
-    (request_book if request_book is not None else inventory).update_request_status(
-        request["uuid"], "done", created_at=request["created_at"], signer=signer,
-        committed_at=committed_at, result={"address": route["address"]})
+    from .inventory import RequestChangedConcurrently
+    try:
+        (request_book if request_book is not None else inventory).update_request_status(
+            request["uuid"], "done", created_at=request["created_at"], signer=signer,
+            committed_at=committed_at, result={"address": route["address"]}, expect_status=request.get("status"))
+    except RequestChangedConcurrently as exc:
+        # THE ROUTE IS FILED: say so. The leaf keeps the decision that landed meanwhile; the caller reports it.
+        return {**route, "leaf_unsettled": f"the route was filed but the leaf was decided meanwhile ({exc})"}
     return route

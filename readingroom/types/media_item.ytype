@@ -1,0 +1,172 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.1.0",
+  "$role": "type-definition",
+  "name": "media_item",
+  "label": "Media item",
+  "description": "One piece of media the person keeps: a track, a video, a GIF, a picture. The record names its file(s) by address (never a copy), with its title, creator, content hash, duration or size, cover and a reference to its license (license_ref, nullable until a license is set). Each medium is a kind that inherits this one (audio_item, video_item, gif_item, image_item); a media list holds items of ONE kind (mnembyte-hosting-design §11b, §11d). Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "title",
+      "files",
+      "license_ref"
+    ],
+    "properties": {
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200,
+        "description": "What the person calls it."
+      },
+      "creator": {
+        "type": "string",
+        "maxLength": 200,
+        "description": "Who made it (an artist, a director, a photographer)."
+      },
+      "files": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": [
+            "mime_type"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "The tree path of the media leaf in this book (the uploaded file's record), when the file has one."
+            },
+            "ypath": {
+              "type": "string",
+              "description": "The bytes in the book's store by content address (/<book>/files/blake3/…)."
+            },
+            "kuri": {
+              "type": "string",
+              "description": "blake3://<hash> of the bytes."
+            },
+            "name": {
+              "type": "string",
+              "description": "The file's name as the person knows it (track.mp3)."
+            },
+            "mime_type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "description": "The item's file(s), first is the one that plays; every one is named by address. References, never copies: the bytes stay where they were uploaded."
+      },
+      "content_hash": {
+        "type": "string",
+        "pattern": "^blake3:[0-9a-f]{64}$",
+        "description": "The first file's content hash (blake3:<hex>): what makes two items the same media."
+      },
+      "duration": {
+        "type": "number",
+        "minimum": 0,
+        "description": "Playing time in seconds (audio, video, an animated GIF)."
+      },
+      "size": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Bytes of all the item's files together."
+      },
+      "dimensions": {
+        "type": "object",
+        "properties": {
+          "width": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "cover": {
+        "type": "object",
+        "description": "The picture shown for it (an album cover, a poster): a file by path or address.",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "ypath": {
+            "type": "string"
+          },
+          "kuri": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          }
+        }
+      },
+      "license_ref": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "The path or metarium:// URI of the item's license yObj (design §11e), or null when none is set yet. Every right (stream, save, port, derive, commercial, resell) is read from it."
+      },
+      "created_at": {
+        "type": "string",
+        "description": "When the item record was first made (UTC, ISO 8601)."
+      },
+      "copy_of": {
+        "type": "object",
+        "description": "Set when this record is a COPY saved from someone else's share link (mnembyte-hosting-design §11c): where the original is and the license it was saved under. Provenance only: a copy's own fields never decide a right; the license check reads the original from the licensor's book.",
+        "required": [
+          "source_uri",
+          "saved_at"
+        ],
+        "properties": {
+          "source_uri": {
+            "type": "string",
+            "pattern": "^metarium://",
+            "description": "The ORIGINAL record, by metarium:// URI."
+          },
+          "license_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The original's license, by metarium:// URI (null when it had none)."
+          },
+          "content_hash": {
+            "type": "string",
+            "description": "The original's content hash, so a grant on the original still matches the copy."
+          },
+          "saved_at": {
+            "type": "string",
+            "description": "When it was saved (UTC, ISO 8601)."
+          },
+          "allowed_by": {
+            "type": "string",
+            "description": "What allowed the save: license, grant, licensor (the license check's answer)."
+          },
+          "grant": {
+            "type": "string",
+            "description": "The metarium:// URI of the grant that allowed it, when one did."
+          },
+          "share_link": {
+            "type": "string",
+            "description": "The metarium:// URI of the share-link record it was saved through."
+          }
+        }
+      }
+    }
+  }
+}

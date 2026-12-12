@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}People by department{% endblock %}
+{% block content %}
+<nav class="mono ns-crumbs" aria-label="Path"><a href="/n/{{ archive }}">Namespaces</a> <span class="sep">›</span> People by department</nav>
+<h1>People by department</h1>
+<p class="sub">A department is a namespace channel. A person is in it when an active address of theirs holds a seat there
+  (actant or listener), read from the chain — a person in several departments appears under each. Read only.</p>
+<p id="dp-directory" class="note" hidden></p>
+<p id="dp-error" class="danger" hidden></p>
+
+<div class="ns-tabs" role="tablist">
+  <button role="tab" data-dtab="active" aria-selected="true">Departments</button>
+  <button role="tab" data-dtab="archived" aria-selected="false" id="dp-archived-tab">Archived</button>
+</div>
+<div id="dp-active"></div>
+<div id="dp-archived" hidden></div>
+
+<style>
+  .dp-dept { margin: 18px 0; padding: 10px 12px; border-radius: 8px; box-shadow: 0 0 0 1px var(--line-strong); }
+  .dp-dept h3 { margin: 0 0 6px; font-family: var(--font-mono); font-size: 14px; }
+  .dp-table { width: 100%; border-collapse: collapse; margin: 6px 0; }
+  .dp-table th, .dp-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .dp-tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; box-shadow: 0 0 0 1px var(--line-strong); margin-left: 4px; }
+  .dp-kind { font-style: italic; }
+  .dp-kind-agent { color: var(--danger, #b3261e); }
+  .dp-addr { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
+  .dp-warn { color: var(--danger, #b3261e); font-size: 12px; }
+  .dp-matrix td.cell { text-align: center; font-family: var(--font-mono); }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.DP = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('departments.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{% if selected %}{{ selected.name }} · {% endif %}{{ name }}</title>
+  <link rel="stylesheet" href="{{ base }}/static/tokens.css">
+  <link rel="stylesheet" href="{{ base }}/static/viewer.css">
+</head>
+<body class="cv" data-base="{{ base }}" data-folder="{{ folder }}">
+  <header class="cv-bar">
+    <span class="cv-name">{{ name }}</span>
+    <span class="cv-ro mono faint">read only</span>
+  </header>
+
+  <nav class="cv-crumbs mono" aria-label="folder">
+    {% for label, f in crumbs %}{% if not loop.first %}<span class="cv-sep">/</span>{% endif %}<a href="{{ base }}/?folder={{ f | urlencode }}">{{ label }}</a>{% endfor %}
+  </nav>
+
+  {% if error %}<p class="cv-error" role="alert">{{ error }}</p>{% endif %}
+
+  <main class="cv-main">
+    <section class="cv-list" aria-label="items in this folder">
+      {% if listing %}
+      <ul id="cv-entries">
+        {% for e in listing.entries %}
+        <li class="{{ 'cv-folder' if e.is_folder else 'cv-file' }}{% if selected and selected.path == e.path %} cv-on{% endif %}">
+          {% if e.is_folder %}
+          <a href="{{ base }}/?folder={{ e.folder | urlencode }}">{{ e.name }}/</a>
+          {% else %}
+          <a href="{{ base }}/?folder={{ folder | urlencode }}&select={{ e.path | urlencode }}{% if cursor %}&cursor={{ cursor | urlencode }}{% endif %}">{{ e.name }}</a>
+          <span class="cv-size mono faint">{{ e.size_label }}</span>
+          {% endif %}
+        </li>
+        {% else %}
+        <li class="faint">This folder is empty.</li>
+        {% endfor %}
+      </ul>
+      <div class="cv-paging mono">
+        {% if cursor %}<a href="{{ base }}/?folder={{ folder | urlencode }}">« first page</a>{% endif %}
+        {% if listing.next_cursor %}<a id="cv-next" rel="next" href="{{ base }}/?folder={{ folder | urlencode }}&cursor={{ listing.next_cursor | urlencode }}">next page »</a>{% endif %}
+      </div>
+      {% endif %}
+    </section>
+
+    {% if selected %}
+    {% set media_url = base ~ "/media?path=" ~ (selected.path | urlencode) %}
+    <section class="cv-item" aria-label="{{ selected.name }}">
+      <div class="cv-item-head">
+        <span class="cv-item-name">{{ selected.name }}</span>
+        <a class="cv-dl mono" href="{{ media_url }}&download=1">download</a>
+      </div>
+      {% set k = selected.kind %}
+      {% if k == "markdown" %}
+      <div class="cv-tabs" role="tablist">
+        <button type="button" role="tab" data-tab="rendered" aria-selected="true">Rendered</button>
+        <button type="button" role="tab" data-tab="raw" aria-selected="false">Raw</button>
+      </div>
+      <div id="cv-md-rendered" class="cv-md" data-path="{{ selected.path }}"></div>
+      <pre id="cv-md-raw" class="cv-text" hidden>{{ selected.text }}</pre>
+      {% elif k == "text" %}
+      <pre class="cv-text">{{ selected.text }}</pre>
+      {% elif k == "image" %}
+      <img class="cv-img" src="{{ media_url }}" alt="{{ selected.name }}">
+      {% elif k == "video" %}
+      <video class="cv-player" controls preload="metadata" src="{{ media_url }}"></video>
+      {% elif k == "audio" %}
+      <audio class="cv-player" controls preload="metadata" src="{{ media_url }}"></audio>
+      {% elif k == "pdf" %}
+      <iframe class="cv-pdf" src="{{ media_url }}" title="{{ selected.name }}"></iframe>
+      {% elif k == "reading" %}
+      <article class="cv-reading">
+        <h2>{{ selected.title }}</h2>
+        {% if selected.ytype %}<p class="mono faint">{{ selected.ytype }}</p>{% endif %}
+        {% if selected.description %}<p>{{ selected.description }}</p>{% endif %}
+        {% set mk = selected.media_kind %}
+        {% if mk == "image" %}<img class="cv-img" src="{{ media_url }}" alt="{{ selected.title }}">
+        {% elif mk == "video" %}<video class="cv-player" controls preload="metadata" src="{{ media_url }}"></video>
+        {% elif mk == "audio" %}<audio class="cv-player" controls preload="metadata" src="{{ media_url }}"></audio>
+        {% elif mk == "pdf" %}<iframe class="cv-pdf" src="{{ media_url }}" title="{{ selected.title }}"></iframe>
+        {% endif %}
+        {% if selected.is_list %}
+        <ol class="cv-list-items">
+          {% for it in selected["items"] %}
+          <li>{% if it.path %}<a href="{{ base }}/?select={{ it.path | urlencode }}">{{ it.title or it.path }}</a>{% else %}{{ it.title }}{% endif %}</li>
+          {% endfor %}
+        </ol>
+        {% endif %}
+        <details><summary class="mono">record</summary><pre class="cv-text">{{ selected.json }}</pre></details>
+      </article>
+      {% else %}
+      <p class="faint">This file doesn't open in the browser. <a href="{{ media_url }}&download=1">Download it</a>.</p>
+      {% endif %}
+    </section>
+    {% endif %}
+  </main>
+  <script src="{{ base }}/static/markdown.js"></script>
+  <script src="{{ base }}/static/viewer.js"></script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ (identity.project_id if identity and identity.project_id else book[:8]) }}{% if identity and identity.kind %} · {{ identity.kind }}{% endif %} · Browse{% endblock %}
+{% block title %}{{ (identity.project_id if identity and identity.project_id else (identity.namespace if identity and identity.namespace else book[:8])) }}{% if identity and identity.kind %} · {{ identity.kind }}{% endif %} · Browse{% endblock %}
 {% block body_class %}workstation{% endblock %}
 {% block main_class %}ws{% endblock %}
 {% block content %}
@@ -7,19 +7,24 @@
   <div class="min0">
     {% if identity and identity.project_id %}
     <h1 id="book-title" title="{{ book }}">{{ identity.project_id }}{% if identity.kind %} <span class="book-kind mono" id="book-kind">{{ identity.kind }}</span>{% endif %}</h1>
-    <div class="ws-sub mono">book <span class="mono" title="{{ book }}">{{ book }}</span> · Channel ID: <span id="book-channel">…</span>{% if identity.project_uuid %} · project <span title="{{ identity.project_uuid }}">{{ identity.project_uuid }}</span>{% endif %} · {{ archive }} · Chain: <span id="book-chain">…</span></div>
+    <div class="ws-sub mono">book <span class="mono" title="{{ book }}">{{ book }}</span> · Channel ID: <span id="book-channel">…</span>{% if identity.project_uuid %} · project <span title="{{ identity.project_uuid }}">{{ identity.project_uuid }}</span>{% endif %}{% if identity.namespace %} · namespace <span id="book-namespace">{{ identity.namespace }}</span>{% endif %} · {{ archive }} · Chain: <span id="book-chain">…</span></div>
     {% else %}
     <h1 id="book-title" class="mono" title="{{ book }}">{{ book }}</h1>
-    <div class="ws-sub mono">{% if identity and identity.kind %}<span id="book-kind" class="book-kind">{{ identity.kind }}</span> · {% endif %}{{ archive }} · Channel ID: <span id="book-channel">…</span> · Chain: <span id="book-chain">…</span></div>
+    <div class="ws-sub mono">{% if identity and identity.kind %}<span id="book-kind" class="book-kind">{{ identity.kind }}</span> · {% endif %}{% if identity and identity.namespace %}namespace <span id="book-namespace">{{ identity.namespace }}</span> · no project · {% endif %}{{ archive }} · Channel ID: <span id="book-channel">…</span> · Chain: <span id="book-chain">…</span></div>
     {% endif %}
     <!-- is this book on the archive's drive? the drive's own word, read at page load and kept a minute -->
     <div class="ws-drive"><button type="button" id="book-drive" class="chip drive-chip" hidden>mnemdrive …</button></div>
   </div>
+  <!-- KEYS ON REQUEST (readingroom/keyrequests.py): shown only when this address holds a seat here and the room
+       holds no key; asking is a chain write, so it is a sheet and a button, never automatic (keyrequest.js) -->
+  <!-- ☆ star this book: stages one record in the principal book's /lists/starred/ (filled by star.js) -->
+  <span id="book-star" data-archive="{{ archive }}" data-book="{{ book }}"></span>
   <a class="btn" href="/digest/{{ archive }}/{{ book }}" title="a short reel cut from this book's videos">Digest</a>
   <a class="btn" href="/map/{{ archive }}/{{ book }}" title="every record on this channel that links, drawn as one graph">Map</a>
   <a class="btn" href="/qrcards/{{ archive }}/{{ book }}" title="printable QR placeholders for files to be uploaded later">QR cards</a>
   <a class="btn" href="/">← Back to archives</a>
 </header>
+<section id="key-panel" class="key-panel" aria-live="polite" hidden></section>
 
 <!-- TWO VIEWS of one book. A codebook (kilai's /repo/meta/repo.yobj) opens as a repository; every
      other book opens as folders. The server has already chosen `view`, so the served HTML IS the
@@ -510,7 +515,10 @@
 <script src="{{ static('links.js') }}"></script>
 <script src="{{ static('windows.js') }}"></script>
 <script src="{{ static('mint.js') }}"></script>
+<script src="{{ static('terminal.js') }}"></script>
 <script src="{{ static('browse.js') }}"></script>
+<script src="{{ static('keyrequest.js') }}"></script>
+<script src="{{ static('star.js') }}"></script>
 <script src="{{ static('highlight.js') }}"></script>
 <script src="{{ static('markdown.js') }}"></script>
 <script src="{{ static('reading.js') }}"></script>

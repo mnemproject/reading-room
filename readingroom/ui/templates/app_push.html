@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Confirm a push{% endblock %}
+{% block content %}
+<h1>{{ push.app }} asks you to push</h1>
+<p class="sub mono">An app you installed staged these changes. Nothing reaches the chain until you confirm here; the room
+signs with YOUR key.</p>
+
+{% if card %}{% include "_target_card.html" %}{% endif %}
+
+<table class="mono">
+  <tr><th style="text-align:left;padding-right:16px">App</th><td>{{ push.app }}</td></tr>
+  <tr><th style="text-align:left">Book</th><td>{{ push.archive }} / {{ push.book }}</td></tr>
+  <tr><th style="text-align:left">Message</th><td id="ap-message">{{ push.message }}</td></tr>
+  <tr><th style="text-align:left">Status</th><td id="ap-status">{{ push.status }}</td></tr>
+</table>
+
+<h2>Changes ({{ (push.actions or []) | length }})</h2>
+<p class="sub">Exactly these changes are pushed. If the app changes any of them after you look, the push is refused.</p>
+<table class="mono" id="ap-paths">
+  <thead><tr><th style="text-align:left">change</th><th style="text-align:left">path</th><th></th></tr></thead>
+  <tbody>{% for a in (push.actions or []) %}<tr><td>{{ a[0] }}</td><td>{{ a[1] }}</td>
+    <td>{% if a[0] == "add" %}<button type="button" class="ap-show" data-i="{{ loop.index0 }}">show what is pushed</button>{% endif %}</td></tr>
+    <tr class="ap-content" data-i="{{ loop.index0 }}" hidden><td colspan="3"><pre class="mono" style="white-space:pre-wrap;max-height:24em;overflow:auto"></pre></td></tr>{% endfor %}</tbody>
+</table>
+<p class="mono" id="ap-graph" hidden></p>
+<p class="mono" id="ap-problem" style="color:var(--danger)" hidden></p>
+<p class="sub">"Show what is pushed" reads the exact bytes this request pinned. If the app changes any of them, this request
+is withdrawn and it must ask again.</p>
+
+<div id="ap-actions">
+  <button id="ap-confirm" disabled>Confirm &amp; push — signed by YOUR key</button>
+  <button id="ap-cancel">Cancel — unstage these paths</button>
+</div>
+<p class="mono" id="ap-result"></p>
+{% endblock %}
+{% block scripts %}
+<script>window.APP_PUSH = {id: {{ pid | tojson }}};</script>
+<script src="{{ static('app_push.js') }}"></script>
+{% endblock %}

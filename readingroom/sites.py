@@ -78,7 +78,8 @@ class Site:
     folder: str          # "/" or "/a/b/" — the folder holding index.html
     ref: str = ""        # "" = the book's tree (uploads, a code book's working copy); else a code ref
     kind: str = ""       # "" = a website (Open as website); "deck" = a presentation, framed by the room's player
-                         # under a stricter policy (docs/presentations-plan.md §3) — its own origin either way
+                         # under a stricter policy (docs/presentations-plan.md §3) — its own origin either way;
+                         # "reel" = an AI session's version folder, framed by the reel player under that same policy
 
     @property
     def label(self) -> str:
@@ -86,7 +87,9 @@ class Site:
 
 
 #: the kinds a site host may be; anything else in a hand-edited registry row is dropped
-SITE_KINDS = ("", "deck")
+SITE_KINDS = ("", "deck", "reel")
+#: the kinds framed by a room player under the deck host's stricter policy (sites_api.deck_headers)
+FRAMED_KINDS = ("deck", "reel")
 
 
 def site_label(archive: str, book: str, folder: str, ref: str = "", kind: str = "") -> str:
@@ -161,6 +164,107 @@ class SiteRegistry:
         with self._lock:
             return self._sites.get(label)
 
+    # what the person agreed to: label -> digest of the host list they were shown. A site whose manifest changes
+    # no longer matches, so its new hosts are not added until the person is shown them.
+    def consented(self, label: str) -> str:
+        try:
+            with open(self.path + ".consent", encoding="utf-8") as f:
+                return str((json.load(f) or {}).get(label, ""))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return ""
+
+    def consent(self, label: str, digest: str) -> None:
+        with self._lock:
+            try:
+                with open(self.path + ".consent", encoding="utf-8") as f:
+                    rows = json.load(f) or {}
+            except (OSError, ValueError):
+                rows = {}
+            rows[label] = digest
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            tmp = self.path + ".consent.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(rows, f, indent=1, sort_keys=True)
+            os.replace(tmp, self.path + ".consent")
+
+
+#: a website declares the other hosts it talks to in this file, in its own folder: {"hosts": ["https://api.example.com"]}.
+#: The room shows them to the person before opening the site; only then do they join `connect-src` and `img-src`.
+SITE_MANIFEST = "mnem-site.json"
+MAX_DECLARED_HOSTS = 8
+_PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".corp", ".intranet",
+                     ".test", ".invalid", ".example", ".onion", ".arpa")
+_DNS_NAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}")
+
+
+def declared_origin(raw) -> str:
+    """`https://host[:port]` for one declared host, or raise ValueError saying why it is refused: https only, a plain
+    DNS name with a dot (no IPs, no localhost, no private or single-label names), no wildcard, no path, no credentials."""
+    from urllib.parse import urlsplit
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 253:
+        raise ValueError("not a host")
+    raw = raw.strip()
+    if "*" in raw:
+        raise ValueError("wildcards are not allowed")
+    if any(c <= " " or c in "\\;,'\"<>`" for c in raw):
+        raise ValueError("not a host")
+    u = urlsplit(raw)
+    if u.scheme != "https":
+        raise ValueError("the scheme must be https")
+    if "@" in u.netloc:
+        raise ValueError("no credentials")
+    if u.path not in ("", "/") or u.query or u.fragment:
+        raise ValueError("an origin only: no path, query or fragment")
+    try:
+        port = u.port
+    except ValueError:
+        raise ValueError("bad port")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("port out of range")
+    name = (u.hostname or "").rstrip(".").lower()
+    if not name or u.netloc.startswith("["):
+        raise ValueError("no IP addresses")
+    if re.fullmatch(r"[0-9a-fx.:]+", name) and re.search(r"\d", name) and not _DNS_NAME.fullmatch(name):
+        raise ValueError("no IP addresses")
+    if name == "localhost" or name.endswith(_PRIVATE_SUFFIXES) or "." not in name:
+        raise ValueError("no localhost, private or single-label names")
+    if not _DNS_NAME.fullmatch(name):
+        raise ValueError("not a public DNS name")
+    return f"https://{name}" + (f":{port}" if port and port != 443 else "")
+
+
+def parse_declared(raw) -> Tuple[list, list]:
+    """(accepted origins, [(entry, reason)] refused) from a `mnem-site.json`; nothing declared → ([], [])."""
+    if not raw:
+        return [], []
+    try:
+        doc = json.loads(bytes(raw)[:65536])
+    except (ValueError, TypeError):
+        return [], [("mnem-site.json", "is not valid JSON")]
+    hosts = doc.get("hosts") if isinstance(doc, dict) else None
+    if hosts is None:
+        return [], []
+    if not isinstance(hosts, list):
+        return [], [("hosts", "must be a list")]
+    ok, bad = [], []
+    for h in hosts:
+        try:
+            o = declared_origin(h)
+        except ValueError as e:
+            bad.append((str(h)[:80], str(e)))
+            continue
+        if o in ok:
+            continue
+        if len(ok) >= MAX_DECLARED_HOSTS:
+            bad.append((o, f"more than {MAX_DECLARED_HOSTS} hosts"))
+            continue
+        ok.append(o)
+    return sorted(ok), bad
+
+
+def hosts_digest(hosts: list) -> str:
+    return hashlib.sha256("\n".join(sorted(hosts)).encode()).hexdigest()[:32]
+
 
 class _Missing(Exception):
     pass
@@ -183,6 +287,25 @@ class SiteService:
             raise JoinError(f"{where} holds no index.html — a folder opens as a website when it has one")
         self.registry.add(site)
         return site
+
+    def declared(self, site: Site) -> Tuple[list, list]:
+        """The hosts the site's `mnem-site.json` declares: (accepted, refused). Websites only."""
+        if site.kind:
+            return [], []
+        try:
+            got = self.lookup(site, site.folder + SITE_MANIFEST)
+        except JoinError:
+            return [], []
+        if got is None or got == "folder" or isinstance(got, ChunkedMedia):
+            return [], []
+        return parse_declared(bytes(got))
+
+    def granted_hosts(self, site: Site) -> list:
+        """The declared hosts the person has been shown and agreed to (matched by digest), else none."""
+        hosts, _ = self.declared(site)
+        if hosts and self.registry.consented(site.label) == hosts_digest(hosts):
+            return hosts
+        return []
 
     # ------------------------------------------------------------------ the book as a file tree
 

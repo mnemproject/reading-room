@@ -29,6 +29,7 @@ import uuid
 from typing import Optional
 
 from .session import JoinError
+from .staging import UnlinkedItems
 
 _LIST = re.compile(r"^/[^\x00-\x1f]+$")
 STATES = ("planned", "staged", "committed", "waiting")
@@ -166,7 +167,8 @@ class CrossingService:
                         "others": sorted(pend - ours)})
         return out
 
-    def commit_all(self, archive: str, message: str = "", include_others: bool = False) -> dict:
+    def commit_all(self, archive: str, message: str = "", include_others: bool = False,
+                   confirm_unlinked: Optional[list] = None) -> dict:
         """Push every book that holds staged crossings: one commit per book, one after another, each
         pushing exactly the batch read just before it. A book whose batch also carries changes not from
         the crossings is refused unless `include_others`; a book whose crossing paths went missing is
@@ -174,7 +176,19 @@ class CrossingService:
         results = []
         with self._lock:
             rows = self._load(archive)
-            for b in self._book_states(archive, rows):
+            states = self._book_states(archive, rows)
+            # THE CONFIRMATION IS EXACT ACROSS BOOKS TOO (E3): each book gets its own share of the list below, so a
+            # path that is in NO book's batch would otherwise be dropped unseen. The person confirmed a list that is
+            # not these batches: refuse before anything is signed
+            named = sorted({p.strip() for p in (confirm_unlinked or []) if p and p.strip()})
+            batched = {p for b in states if not b.get("error") for p in b.get("others", [])} | {
+                p for r in rows if r["state"] == "staged" for p in r["staged_paths"]}
+            stray = [p for p in named if p not in batched]
+            if stray:
+                raise JoinError(f"you confirmed {', '.join(stray[:8])}{' …' if len(stray) > 8 else ''}, which is not "
+                                "staged in any book these crossings push; look at the batches again and confirm the "
+                                "items that have no edges now. Nothing was pushed.")
+            for b in states:
                 book = b["book"]
                 mine = [r for r in rows if r["dst_book"] == book and r["state"] == "staged"]
                 if b.get("error"):
@@ -195,9 +209,22 @@ class CrossingService:
                 n = sum(len(r["items"]) for r in mine)
                 msg = (message.strip() or
                        f"crossings: {n} item(s) into {', '.join(lists)}")
-                expect = sorted({p for r in mine for p in r["staged_paths"]} | set(b["others"]))
+                own = sorted({p for r in mine for p in r["staged_paths"]})
+                expect = sorted(set(own) | set(b["others"]))
                 try:
-                    res = self.staging.approve(archive, book, message=msg, expect_paths=expect)
+                    # THE EXEMPTION IS THE CROSSING'S OWN PATHS ONLY (E3): records filed earlier, carried here. What
+                    # else is staged in this book (`include_others`) is intake like any other and meets the soft
+                    # gate: items with no edges go only with `confirm_unlinked` naming exactly them
+                    res = self.staging.approve(archive, book, message=msg, expect_paths=expect,
+                                               graph_exempt="crossing: records filed earlier, carried to "
+                                                            "another book",
+                                               graph_exempt_paths=own,
+                                               # the confirmation names paths across books: this book's share of it
+                                               confirm_unlinked=[p for p in (confirm_unlinked or []) if p in expect]
+                                               or None)
+                except UnlinkedItems as e:
+                    results.append({"book": book, "ok": False, **e.payload()})
+                    continue
                 except JoinError as e:
                     results.append({"book": book, "ok": False, "error": str(e)})
                     continue

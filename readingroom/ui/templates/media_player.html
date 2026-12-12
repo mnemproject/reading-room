@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% set names = {"audio": "Audio player", "video": "Video player", "gif": "GIF player", "gallery": "Image gallery"} %}
+  <title>{% if info %}{{ info.label or record }}{% else %}{{ names.get(player, "Player") }}{% endif %} · mnem</title>
+  <link rel="stylesheet" href="{{ static('tokens.css') }}">
+  <link rel="stylesheet" href="{{ static('present.css') }}">
+  <link rel="stylesheet" href="{{ static('media_player.css') }}">
+</head>
+<body class="present-page media-page" data-player="{{ player }}">
+  <header class="pr-bar">
+    {% if share %}
+    <span class="pr-back mono faint" title="opened from a share link: read-only">shared with you</span>
+    {% else %}
+    <a class="pr-back mono" href="/browse/{{ archive | urlencode }}/{{ book | urlencode }}?folder={{ folder | urlencode }}&select={{ record | urlencode }}" title="back to the list's record">← browse</a>
+    {% endif %}
+    <span class="pr-title" id="mp-title">{% if info %}{{ info.label or record }}{% else %}{{ names.get(player, "Player") }}{% endif %}</span>
+    <span class="mp-kind mono faint">{{ names.get(player, player) }}{% if info %} · {{ info["items"] | length }} item{{ "" if info["items"] | length == 1 else "s" }}{% endif %}</span>
+    {% if info and player == "gif" %}
+    <span class="pr-tools" role="group" aria-label="layout">
+      <button type="button" data-layout="sequence">One after another</button>
+      <button type="button" data-layout="wall">Wall</button>
+    </span>
+    {% endif %}
+  </header>
+
+  {% if error %}
+  <main class="pr-error">
+    {% if share %}<p>This share link can't be opened.</p>{% else %}
+    <p>This record can't be opened in the {{ names.get(player, player) | lower }}.</p>{% endif %}
+    <p class="mono faint" id="mp-error">{{ error }}</p>
+  </main>
+  {% else %}
+  <main class="pr-main mp-main">
+    <section class="pr-center mp-center">
+      <div class="mp-stage" id="mp-stage"></div>
+      <div class="pl-controls mp-controls" id="mp-controls">
+        <button type="button" id="mp-prev" title="previous (←)">‹ Prev</button>
+        <button type="button" id="mp-next" title="next (→)">Next ›</button>
+        <span class="mp-now mono" id="mp-now"></span>
+        <label class="mono" title="start again from the first at the end"><input type="checkbox" id="mp-loop"{% if info.view.loop %} checked{% endif %}> loop</label>
+        {% if player == "gif" %}
+        <label class="mono" title="how long each GIF shows before the next">every
+          <select id="mp-secs"><option>3</option><option selected>5</option><option>8</option><option>15</option></select> s</label>
+        {% endif %}
+      </div>
+      <div class="pr-under"><div class="pr-note mono faint" id="mp-note"></div></div>
+      {% if share and share_ctx and share_ctx.save %}
+      <div class="mp-save" id="mp-save">
+        <button type="button" id="mp-save-open">Save to my mnembyte</button>
+        <span class="mono faint">each item is saved only if its license allows it; nothing is pushed until you say so</span>
+        <div id="mp-save-form" hidden>
+          <label class="mono">into <select id="mp-save-dest"></select></label>
+          <button type="button" id="mp-save-go">Stage the copies</button>
+        </div>
+        <ol class="mono" id="mp-save-out"></ol>
+      </div>
+      {% endif %}
+    </section>
+    <aside class="pr-rail mp-rail" aria-label="items">
+      <div class="eyebrow">{{ info.item_ytype | replace("/ytypes/", "") | replace("/", "") }} · in order</div>
+      <ol id="mp-list"></ol>
+    </aside>
+  </main>
+  <script>window.MEDIA = {{ {"info": info, "archive": archive, "book": book, "share": share_ctx if share else None} | tojson }};</script>
+  <script src="{{ static('media_player.js') }}"></script>
+  {% endif %}
+</body>
+</html>

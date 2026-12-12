@@ -59,8 +59,18 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
 }
 
 $v = "vendor\mnem-archivist\services"
-Say "Installing the archivist packages (vendored) and the Reading Room"
+$w = "$v\_wheels"
+Say "Installing mnem-core (the vendored wheel, by hash), the archivist packages (vendored) and the Reading Room"
 Invoke-Checked $venvPython @("-m", "pip", "install", "--quiet", "--upgrade", "pip")
+# mnem-core FIRST, from the vendored wheel only, checked against the sha256 in mnem-core.txt: content and
+# mnembook declare mnem-core==<version>, which is on no public index. --no-deps: its three dependencies
+# (blake3, cryptography, certifi) come with content, below.
+if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "$w\mnem-core.txt"))) {
+    Write-Host "$w\mnem-core.txt is missing - this does not look like a full clone of the Reading Room." -ForegroundColor Red
+    exit 1
+}
+Invoke-Checked $venvPython @("-m", "pip", "install", "--quiet", "--no-index", "--find-links", $w, "--no-deps",
+    "--require-hashes", "-r", "$w\mnem-core.txt")
 Invoke-Checked $venvPython @("-m", "pip", "install", "--quiet",
     "-e", "$v\content[media]",
     "-e", "$v\mnembook",

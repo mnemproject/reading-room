@@ -2,8 +2,8 @@
 {% block title %}Home{% endblock %}
 {% block content %}
 <h1>Reading Room</h1>
-<p class="sub">Your archives, the projects you are on, and the asks you've filed.
-<a href="/join">Join an archive →</a> · <a href="/drafts">Drafts →</a> · <a href="/services">Services →</a> · <a href="/studio">Studio →</a> · <a href="/headset">Headset →</a></p>
+<p class="sub">Your archives, your books by namespace, and the asks you've filed.
+<a href="/join">Join an archive →</a> · <a href="/drafts">Drafts →</a> · <a href="/services">Services →</a></p>
 
 <div id="archives"></div>
 <!-- ON THIS MACHINE: archives the operator vault holds and this room does not yet — the person's own archive
@@ -20,76 +20,87 @@
        PrincipalChannelOf binding every inbound lane resolves first), and when the custodian last said
        what it may do. Read from the join state and the vault whoami; never assembled from a stray keyfile. -->
   <p class="mono note" id="you"></p>
-  <p class="mono"><a id="feed-link" class="hash" href="#">feed →</a> · <a id="mail-link" class="hash" href="#">mailbox →</a> · <a id="ns-link" class="hash" href="#">namespaces →</a> · <a id="usage-link" class="hash" href="#">usage →</a> <span id="mail-badge" class="chip pending" hidden></span></p>
+  <!-- THE ROOM (lists plan, L2): the principal book as lists — stored lists, starred books, and the derived ones -->
+  <p><a id="room-link" class="btn" href="#">Open your room →</a></p>
+  <!-- THE ROOM, SIMPLIFIED (actants design §13): one place per job. The home names the namespaces, the mailbox and
+       me and my machines; the pages that belong to a book or a record are reached from there (Q14: none removed),
+       and the rest sit in the footer line below. -->
+  <p class="mono"><a id="ns-link" class="hash" href="#">namespaces →</a> · <a id="mail-link" class="hash" href="#">mailbox →</a> · <a id="machines-link" class="hash" href="#">me and my machines →</a> <span id="mail-badge" class="chip pending" hidden></span></p>
 
-  <h3>Projects</h3>
+  <h3>Books, by namespace</h3>
+  <!-- NO ROLES AND NO PROJECTS (organization plan O17): your books grouped by the namespace the chain places them in,
+       each with your own SEAT there (actant: read and write; listener: read). ARCHIVED BOOKS AND NAMESPACES ARE NOT
+       LISTED (O11): the Archived tab reads nothing until it is opened (archived.js), and its Activate only opens the
+       request form below; nothing is filed until you submit it. -->
+  <div class="proj-tabs" role="tablist" id="book-tabs">
+    <button type="button" role="tab" data-btab="active" aria-selected="true">Active</button>
+    <button type="button" role="tab" data-btab="archived" aria-selected="false" id="books-archived-tab">Archived</button>
+  </div>
+  <div id="holdings-archived" class="ns-archived" hidden></div>
+  <div id="holdings-active">
+  <!-- "TRY MNEMBYTE" (hosting design §1a): drawn only when the holdings say the person writes in no namespace
+       (`mnembyte_offer` in the holdings answer); opens mnembyte.net in a new tab, never makes an account -->
+  <div id="mnembyte-offer" hidden></div>
   <p class="note" id="holdings-note"></p>
-  <!-- PROJECTS FIRST. Each project the whoami names (and each one a curated share put in front of you)
-       is a group: your roles on it, the books under it with their access, and the ask each row can file —
-       read or write on THAT book, join THAT project — so no uuid is ever typed by hand. -->
   <div id="holdings"></div>
-  <!-- offered coordinates ride inside the project groups; this block is kept for the rare share that
-       names no project at all -->
+  </div>
+  <!-- books your custodian shared that this identity does not hold yet -->
   <div id="offered" hidden>
     <h3>Shared with you</h3>
-    <p class="note">Coordinates your custodian shared that name no project. The ask that acts on each one
+    <p class="note">Books your custodian shared that you do not hold yet. The ask that acts on each one
       is in your <a id="offered-mail" class="hash" href="#">inbox</a>.</p>
     <div id="offered-body"></div>
   </div>
 
   <h3>Request access</h3>
-  <p class="note">Project-level asks. Access to a particular book is asked for on its row above.</p>
+  <p class="note">Namespace and book asks: a new book or namespace, MAI, archiving a book or namespace. Access to a particular book is asked for on its row above.</p>
   <form id="request-form">
     <!-- the identity this page acts as, read when the archive was chosen: the room refuses the ask when it now
          acts as another (a switch in another tab), rather than filing it in the wrong name -->
     <input type="hidden" name="identity" id="req-identity" value="">
     <select name="kind">
-      <option value="discover">discover — what can I join?</option>
-      <option value="join_project">join_project — join an existing project</option>
-      <option value="new_project">new_project — start a new project</option>
-      <option value="create_book">create_book — a new book in a project</option>
+      <option value="create_book">create_book — a new book in a namespace</option>
+      <!-- offered only when the vendored archivist's validator knows the kind (the vocabulary's `kinds`) -->
+      <option value="create_namespace" id="req-kind-create-namespace" hidden disabled>create_namespace — a new namespace</option>
+      <option value="grant_balance">grant_balance — ask for MAI</option>
+      <!-- archive / activate a book or a namespace (organization plan O17, archivist R3): offered only when the
+           vendored archivist's validator knows the kind -->
+      <option value="archive" id="req-kind-archive" hidden disabled>archive — archive a book or a namespace (everyone keeps their seat)</option>
+      <option value="activate" id="req-kind-activate" hidden disabled>activate — make an archived book or namespace active again</option>
     </select>
-    <!-- create_book: a book belongs to a project (physical.requests._validate_create_book_params), so the
-         project is required; the NAME is the ask's subject. "Connect it to the drive" sets params.drive and is
-         offered only when a drive URL is set for this archive and the archivist knows connect_drive. -->
+    <select name="lc_scope" id="req-lc-scope" hidden disabled><option value="book">a book</option><option value="namespace">a namespace</option></select>
+    <input name="lc_key" id="req-lc-key" placeholder="the book's uuid, or the namespace's path" hidden disabled>
+    <input name="lc_reason" id="req-lc-reason" placeholder="why — your namespace's members read it (at most 500 characters)" maxlength="500" hidden disabled>
+    <p class="note" id="req-lc-note" hidden>Your custodian approves every archive and activate. Archiving changes only
+      where a book or namespace shows; everyone keeps the seat they have, and nothing is deleted.</p>
+    <!-- grant_balance: how many MAI, sent as the request's own `amount` in plancks (10^12 a MAI), which is what the
+         custodian's console and the request processor read; the address funded is yours. -->
+    <input name="gb_mai" id="req-gb-mai" placeholder="how many MAI — e.g. 2" inputmode="decimal" hidden>
+    <input name="amount" id="req-amount" hidden disabled>
+    <!-- create_book: the NAME is the ask's subject. Every book has one NAMESPACE (D7), named here as
+         params.namespace; there is no project to name. The custodian approves a book in a namespace by hand (Q-A3).
+         "Connect it to the drive" sets params.drive and is offered only when a drive URL is set for this archive and
+         the archivist knows connect_drive. -->
     <input name="cb_label" id="req-cb-label" placeholder="the book's name (the ask's subject)" hidden>
-    <input name="cb_project" id="req-cb-project" placeholder="project id or uuid it belongs to" hidden>
+    <input name="cb_namespace" id="req-cb-namespace" list="req-ns-list" placeholder="namespace — e.g. /team" hidden>
+    <p class="note" id="req-cb-noproject-note" hidden>Your custodian approves a new book in a namespace by hand.</p>
+    <p class="note" id="req-cb-project-required-note" hidden>This archive's validator still asks every book for a
+      project, which this room no longer files — ask your custodian to update the archive.</p>
     <input name="cb_purpose" id="req-cb-purpose" placeholder="purpose — e.g. data (optional)" hidden>
     <label class="note" id="req-cb-drive-row" hidden><input type="checkbox" name="cb_drive" id="req-cb-drive" disabled>
       Connect it to mnemdrive</label>
     <p class="note" id="req-cb-drive-note" hidden>mnemdrive's seat will write this book and hold its key, so the
       people you give links to can reach the folders you share.</p>
-    <!-- join_project: name the project by id or by the uuid a share gave you; the role is the closed
-         vocabulary the custodian confirms or overrides. Naming nothing asks for your personal default
-         project. -->
-    <input name="jp_project" id="req-jp-project" placeholder="project id or uuid (blank = my personal default project)" hidden>
-    <select name="jp_role" id="req-jp-role" title="the role you ask for on the project" hidden>
-      <option value="">role — let the custodian decide</option>
-    </select>
-    <!-- new_project: the custodian creates the record + a code book + a data book and seats you. Every
-         param is optional by contract (physical.requests._validate_new_project_params); the NAME is the
-         ask's subject (target) and travels as params.display, the way the operator skill files it. The
-         role and codebook choices are the validators' own closed sets, served by /api/requests/vocabulary
-         — a role typed from memory is refused with a list the form could have shown. -->
-    <input name="np_display" id="req-np-display" placeholder="project name (the ask's subject)" hidden>
-    <input name="np_project_id" id="req-np-id" placeholder="project id (optional — the custodian derives one)" hidden>
-    <select name="np_role" id="req-np-role" title="the role you ask for on the new project" hidden>
-      <option value="">role — let the custodian decide</option>
-    </select>
-    <select name="np_source" id="req-np-source" title="how the project's code book starts" hidden>
-      <option value="">code book — custodian default</option>
-    </select>
-    <input name="np_template_id" id="req-np-template" placeholder="template id — e.g. starter" hidden>
-    <span class="note" id="req-np-template-note" hidden>a template id is a name your custodian
-      registered, not a book — to start from a book you can see, choose “fork an existing book”</span>
-    <input name="np_source_book" id="req-np-fork-book" placeholder="book uuid to fork" hidden>
-    <input name="np_source_channel" id="req-np-fork-ch" placeholder="its channel (optional)" inputmode="numeric" hidden>
-    <select name="scope" id="req-scope" title="what the discover ask is about">
-      <option value="projects">scope: projects — which projects can I join?</option>
-      <option value="books">scope: books — which books live under one project?</option>
-      <option value="domains">scope: domains — which apexes are on offer?</option>
-    </select>
-    <input name="project_uuid" id="req-project" placeholder="project uuid (the project whose books you ask about)" hidden>
+    <!-- create_namespace: target = the NEW namespace's path; params are exactly {display, sealed, admin}
+         (physical.requests._validate_create_namespace_params). NON-DELEGABLE: the custodian approves it. -->
+    <input name="cn_path" id="req-cn-path" list="req-ns-list" placeholder="the new namespace's path — e.g. /team/events" hidden>
+    <input name="cn_display" id="req-cn-display" placeholder="its name for people — e.g. Team events" hidden>
+    <label class="note" id="req-cn-sealed-row" hidden><input type="checkbox" name="cn_sealed" id="req-cn-sealed" disabled>
+      Sealed — inherits governance, not membership</label>
+    <label class="note" id="req-cn-admin-row" hidden><input type="checkbox" name="cn_admin" id="req-cn-admin" disabled>
+      Make me an admin of it</label>
+    <p class="note" id="req-cn-note" hidden>Your custodian approves every new namespace by hand.</p>
+    <datalist id="req-ns-list"></datalist>
     <input name="target" id="req-target" placeholder="target" hidden>
     <input name="params" id="req-params" placeholder="params JSON" hidden>
     <!-- THE OPERATOR'S OWN WORDS, and the only part of an ask written for a person to read: `label` and
@@ -163,6 +174,7 @@
     <thead><tr><th>filed</th><th>kind</th><th>target</th><th>status</th></tr></thead>
     <tbody id="requests"></tbody>
   </table>
+  <p class="mono note" id="more-links">more: <a id="feed-link" class="hash" href="#">feed</a> · <a class="hash" href="/inbox-automation">inbox automation</a> · <a id="usage-link" class="hash" href="#">usage</a> · <a id="nfts-link" class="hash" href="#">my NFTs</a></p>
 </section>
 
 <!-- raised by the status check when an ask that was open comes back settled -->
@@ -181,5 +193,10 @@
 {% endblock %}
 {% block scripts %}
 <script src="{{ static('links.js') }}"></script>
+<script src="{{ static('mai.js') }}"></script>
+<script src="{{ static('archived.js') }}"></script>
+<script src="{{ static('star.js') }}"></script>
+<script src="{{ static('services.js') }}"></script>
+<script src="{{ static('mnembyte_offer.js') }}"></script>
 <script src="{{ static('home.js') }}"></script>
 {% endblock %}

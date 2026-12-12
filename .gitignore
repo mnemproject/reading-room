@@ -7,3 +7,5 @@ __pycache__/
 .preview/
 .claude/worktrees/
 /build/
+# written by the build (readingroom.write_build), never committed
+readingroom/_build.py

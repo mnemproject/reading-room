@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}New agent{% endblock %}
+{% block content %}
+<h1>New agent</h1>
+<p class="sub">An agent is an identity with its own environment: this same Reading Room, pointed at its own wallet and
+  folder under <span class="mono">~/.mnem-agents</span>. Its seed is disposable: it is written only to the agent's
+  own vault, with no backup step. This page does not register the agent on chain or schedule it.</p>
+{% if agent %}<p class="note">You are in an agent's room. Make new agents from <a href="{{ home_room_url }}/agents/new">your own room</a>.</p>{% endif %}
+<p id="an-error" class="danger" hidden></p>
+
+<section class="an-step">
+  <h3>1 · Department</h3>
+  <label>Department <select id="an-dept">{% for d in departments %}<option value="{{ d }}">{{ d }}</option>{% endfor %}</select></label>
+  <label>Archive <select id="an-dep"></select></label>
+  <button id="an-offer" type="button">Show names</button>
+</section>
+
+<section class="an-step" id="an-pick-step" hidden>
+  <h3>2 · Pick a name</h3>
+  <p class="sub">Each name is a first name plus the last 4 characters of a freshly made address. Only the one you
+    pick is kept; the others are dropped.</p>
+  <div id="an-cands" role="radiogroup"></div>
+  <label>Or type a first name (the 4 characters stay) <input id="an-name" maxlength="16" pattern="[a-z]{2,16}" placeholder="optional"></label>
+  <button id="an-create" type="button" disabled>Create environment</button>
+</section>
+
+<section class="an-step" id="an-done" hidden>
+  <h3>3 · Created</h3>
+  <dl id="an-summary" class="mono"></dl>
+  <p class="sub">Next (not on this page): register the agent on chain, then ask Claude to schedule
+    <span class="mono" id="an-task"></span> from the run prompt in its AGENT.md.</p>
+  <button id="an-open" type="button">Open its room</button>
+</section>
+
+<style>
+  .an-step { margin: 18px 0; padding: 10px 12px; border-radius: 8px; box-shadow: 0 0 0 1px var(--line-strong); }
+  .an-step h3 { margin: 0 0 8px; font-size: 14px; }
+  .an-step label { display: inline-flex; gap: 6px; align-items: center; margin-right: 12px; }
+  #an-cands label { display: flex; gap: 8px; padding: 4px 0; }
+  #an-cands .addr { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); }
+  #an-summary dt { font-weight: 600; } #an-summary dd { margin: 0 0 6px; overflow-wrap: anywhere; }
+</style>
+{% endblock %}
+{% block scripts %}<script src="{{ static('agents_new.js') }}"></script>{% endblock %}

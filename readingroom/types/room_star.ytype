@@ -1,0 +1,43 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "room_star",
+  "label": "Starred book",
+  "description": "One starred book in a Reading Room's `/lists/starred/` list (a keyed list, flat: `/lists/starred/<key>.yobj`, where `key` is 16 hex of sha256 of the book's `<genesis>/<channel>`). `book` is the book's metarium:// URI (its root); `label` is what the room shows. Un-starring deletes the record. Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": ["book"],
+    "properties": {
+      "book": {
+        "type": "string",
+        "pattern": "^metarium://",
+        "description": "The starred book's metarium:// URI: metarium://<genesis>/<channel>/ (the book's root)."
+      },
+      "book_uuid": {
+        "type": "string",
+        "description": "The book's uuid in the starring room's keyring, so the room opens it without a lookup. The URI is the canonical name."
+      },
+      "kind": {
+        "type": "string",
+        "enum": ["namespace"],
+        "description": "Absent for a book. `namespace` when the star is on a namespace: `book` is then the namespace channel's root URI (a namespace is a channel, so the key is the same rule) and there is no `book_uuid`."
+      },
+      "namespace": {
+        "type": "string",
+        "description": "The namespace's path as the room showed it when starred (a star on a namespace only)."
+      },
+      "starred_at": {
+        "type": "string",
+        "description": "When the book was starred (UTC, ISO 8601)."
+      }
+    }
+  }
+}

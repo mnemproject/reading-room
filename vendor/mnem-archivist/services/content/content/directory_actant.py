@@ -79,15 +79,14 @@ from . import residents_settings as _rsettings
 from .addresses import _SS58_RE, is_ss58, normalize_email  # noqa: F401 — re-exported; their home is the leaf module
 from .book_paths import BOOK_FOLDER_PATTERN, check_book_folder, is_book_folder  # noqa: F401 — re-exported
 from .book_local_types import _semver, local_type_path
+from .directory_common import ACTANT_YTYPE, ACTANTS_FOLDER, _envelope, _s, _shard_ss58  # noqa: F401 — their home is the leaf
 from .schema import YObjValidationError, _load as _load_global, validate_yobj_strict, ytype_name
 
-ACTANT_YTYPE = "/ytypes/actant/"
 ACTANT_INDEX_YTYPE = "/ytypes/actant_index/"
 ACTANT_MEMORY_YTYPE = "/ytypes/actant_memory/"
 MEMORY_NOTE_YTYPE = "/ytypes/memory_note/"
 YTYPE_LEAF_YTYPE = "/ytypes/ytype/"
 
-ACTANTS_FOLDER = "actants"
 MEMORY_FOLDER = ".memory/actants"
 INDEX_PATH = f"/{ACTANTS_FOLDER}/index.yobj"
 #: Where the custodian files each actant's COPY of its record — in the actant's OWN principal book, beside
@@ -118,10 +117,6 @@ _SUBJECT_TAG_RE = re.compile(rf"^\s*\[({_TAG_BODY})\]")
 
 
 # ---- the book-local type documents (the YIP-0031 `actant`, same fields, stricter enums; the three working types) ----
-
-def _s(desc: str) -> dict:
-    return {"type": "string", "description": desc}
-
 
 def _list(desc: str, items: Optional[dict] = None) -> dict:
     return {"type": "array", "items": items or {"type": "string"}, "description": desc}
@@ -446,12 +441,6 @@ def slugify(text: str) -> str:
     return s
 
 
-def _shard_ss58(address: str) -> str:
-    if not is_ss58(address):
-        raise ValueError(f"not an ss58 address: {address!r}")
-    return address[1:3]
-
-
 def _shard_slug(slug: str) -> str:
     if not _SLUG_RE.match(slug or ""):
         raise ValueError(f"not a slug: {slug!r} (use slugify())")
@@ -530,11 +519,6 @@ def parse_subject_tag(subject: str) -> Optional[str]:
 
 
 # ---- builders (pure) -----------------------------------------------------------------------------------
-
-def _envelope(ytype: str, label: str, name: str, display: str, description: str, uuid: str) -> dict:
-    return {"ytype": ytype, "ytype_label": label, "name": name, "label": display,
-            "description": description, "uuid": uuid, "graph": []}
-
 
 def _names(env: dict, label: Optional[str], aliases: Iterable[str]) -> dict:
     """`env` with its `label` and `aliases`, each checked: a label is one line of at most LABEL_CHARS; an

@@ -9,6 +9,7 @@ bookmarks (`ops/nft-archive.py`) compute and verify CIDs with it and refuse to r
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import platform
 import shutil
@@ -57,6 +58,19 @@ def _import(name: str) -> tuple:
     return YES, os.path.dirname(getattr(mod, "__file__", "") or "") or "(namespace)"
 
 
+def _mnem_core() -> tuple:
+    """mnem-core, the wheel setup installs first (vendor/VENDORED.json `mnem_core`): its version and the yettagam
+    schema snapshot it carries, which `content.schema` is an alias of."""
+    try:
+        from importlib.metadata import version
+        from mnem_core import schema
+        with open(os.path.join(schema._BUNDLE, "index.json"), encoding="utf-8") as fh:
+            snap = json.load(fh)["version"]
+        return YES, f"{version('mnem-core')} (yettagam schema {snap})"
+    except Exception as e:  # noqa: BLE001 — the failure IS the reading
+        return NO, f"{type(e).__name__}: {e}"
+
+
 def _tool(name: str) -> tuple:
     path = shutil.which(name)
     if not path:
@@ -77,7 +91,7 @@ def _root() -> tuple:
     except SystemExit as e:
         return NO, str(e)
     if os.environ.get("MNEM_ARCHIVIST_ROOT"):
-        # the ops scripts come from the named tree; the services were installed from wherever pip put
+        # files read by path come from the named tree; the services were installed from wherever pip put
         # them — two different trees is two commits of one codebase in one process
         installed = archivist._installed_checkout()
         if installed and os.path.realpath(installed) != os.path.realpath(r):
@@ -93,7 +107,7 @@ def checks() -> list:
     """(name, state, detail, required) for every row."""
     from . import archivist
 
-    rows = [("archivist root", *_root(), True)]
+    rows = [("archivist root", *_root(), True), ("mnem-core", *_mnem_core(), True)]
     for s in archivist._SERVICES:
         rows.append((f"import {s}", *_import(s), True))
     rows.append(("import PIL (Pillow)", *_import("PIL"), True))

@@ -1,0 +1,55 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.1.0",
+  "$role": "type-definition",
+  "name": "room_list",
+  "label": "List",
+  "description": "A Reading Room list marker. The list IS the folder this record sits in (as `<folder>/list.yobj`); its members are the records and folders under that folder, so nothing is copied into `items`. The marker says what the room shows (`label`), what the room does with the list (`role`), how it is shown (`view`, the folder view by default) and in what order (`sort`). `source`, when set, says the list's members live elsewhere (a metarium:// URI of another book or folder). Lists nest: a folder inside a list may carry its own marker. A TIMELINE (1.1.0) is a list whose view is `timeline`, whose `item_ytype` names the ONE yType every entry is, and whose `dated` entries live in date shards (`<folder>/YYYY/MM/DD/<name>.yobj`, or `…/DD/HH/<name>.yobj` for a day over 1000), read newest first; it lives at `/timeline/` or `/timelines/<name>/`. Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/list/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "properties": {
+      "role": {
+        "type": "string",
+        "enum": ["my-feed", "likes", "bookmarks", "subscriptions", "starred", "ingress", "actants", "ai-sessions", "custom"],
+        "default": "custom",
+        "description": "What the room does with this list: the actions it offers and where members come from. `custom` is a plain list."
+      },
+      "view": {
+        "type": "string",
+        "enum": ["folder", "timeline", "feed", "inbox", "cards", "table"],
+        "default": "folder",
+        "description": "How the room shows the list. A room that does not know a view shows the folder view."
+      },
+      "sort": {
+        "type": "string",
+        "enum": ["name", "newest"],
+        "description": "Member order: by name (the folder view's default) or newest first (the default for the other views)."
+      },
+      "source": {
+        "type": "string",
+        "pattern": "^metarium://",
+        "description": "Optional: a metarium:// URI where the list's members live, when they are not under this folder (for example a feed kept in its own book)."
+      },
+      "item_ytype": {
+        "type": ["string", "null"],
+        "pattern": "^/ytypes/[a-z0-9][a-z0-9_-]*/$",
+        "description": "1.1.0, a timeline's ONE yType: every entry under the folder is exactly this type, fixed when the timeline is made. Absent or null: any type (every 1.0.0 list)."
+      },
+      "dated": {
+        "type": "boolean",
+        "description": "1.1.0: entries live in date shards under the folder and are read newest first. Absent or false: not dated (every 1.0.0 list)."
+      },
+      "created_at": {
+        "type": "string",
+        "description": "When the marker was first made (UTC, ISO 8601)."
+      }
+    }
+  }
+}

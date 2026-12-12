@@ -1,0 +1,216 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.1.0",
+  "$role": "type-definition",
+  "name": "license_grant",
+  "label": "License grant",
+  "description": "Rights on one item given by the item's licensor to another identity, kept in the holder's (the buyer's) book at /licenses/grants/YYYY/MM/DD/HHMM-<slug>-<6hex>.yobj (6hex: sha256 of the purchase reference). A purchase makes one: which item, which rights, from whom, to whom, when, for how much, and the purchase it came from. It counts only when `from` is the license's licensor (by address) and `license` is the item's license_ref; a purchase grant is capped at the rights the license put on sale. It adds to the item's license (it never takes away) and goes with the holder if they leave. Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "item",
+      "rights",
+      "from",
+      "to",
+      "granted_at"
+    ],
+    "properties": {
+      "item": {
+        "type": "object",
+        "description": "The item the grant is for: its metarium:// URI and, so a saved copy still matches, its content hash.",
+        "required": [
+          "uri"
+        ],
+        "properties": {
+          "uri": {
+            "type": "string",
+            "pattern": "^metarium://"
+          },
+          "content_hash": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "license": {
+        "type": "string",
+        "description": "metarium:// of the license the grant was made under (its price_terms)."
+      },
+      "rights": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "stream",
+            "save",
+            "port",
+            "derive",
+            "commercial",
+            "resell"
+          ]
+        },
+        "minItems": 1,
+        "description": "The rights granted."
+      },
+      "from": {
+        "type": "object",
+        "description": "Who granted it (the licensor or the seller).",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          }
+        }
+      },
+      "to": {
+        "type": "object",
+        "description": "Who holds it.",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          }
+        }
+      },
+      "granted_at": {
+        "type": "string",
+        "description": "RFC 3339, when it was granted."
+      },
+      "expires_at": {
+        "type": "string",
+        "description": "RFC 3339; absent means for good."
+      },
+      "territories": {
+        "type": "object",
+        "description": "Where the license holds. `include` empty or absent means worldwide; `exclude` wins over `include`. ISO 3166-1 alpha-2 codes.",
+        "properties": {
+          "include": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Z]{2}$"
+            }
+          },
+          "exclude": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Z]{2}$"
+            }
+          }
+        }
+      },
+      "price": {
+        "type": "object",
+        "description": "An amount in the currency's minor units (cents for USD), so no float ever carries money.",
+        "required": [
+          "amount_minor",
+          "currency"
+        ],
+        "properties": {
+          "amount_minor": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          }
+        }
+      },
+      "purchase": {
+        "type": "object",
+        "description": "Where the money moved, by the provider's own reference. Never a card or bank number.",
+        "required": [
+          "provider",
+          "reference"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "description": "e.g. stripe, or gift for a grant with no payment."
+          },
+          "reference": {
+            "type": "string",
+            "description": "The provider's id (a Stripe checkout session or payment intent id)."
+          }
+        }
+      },
+      "revoked_at": {
+        "type": "string",
+        "description": "RFC 3339, when the grantor withdrew it (a refund, a chargeback)."
+      },
+      "notes": {
+        "type": "string"
+      },
+      "sold_in": {
+        "type": "object",
+        "description": "When the purchase was made in a mnembyte store: the store and the store_price version it was sold under (design §11h). The grant's own price is what was paid; a later price change never touches it.",
+        "required": [
+          "store",
+          "effective_from",
+          "store_price",
+          "store_price_version",
+          "store_price_commit"
+        ],
+        "properties": {
+          "store": {
+            "type": "string",
+            "enum": [
+              "music-store",
+              "book-store",
+              "video-store",
+              "digital-image-store",
+              "photography-store"
+            ]
+          },
+          "effective_from": {
+            "type": "string",
+            "description": "RFC 3339: the effective_from of the store price the sale used."
+          },
+          "store_price": {
+            "type": "string",
+            "pattern": "^metarium://",
+            "description": "metarium:// of the store_price record the sale used (one record per price change)."
+          },
+          "store_price_version": {
+            "type": "string",
+            "description": "That record's uuid: the version the sale used. may() caps the grant at that record's rights."
+          },
+          "store_price_commit": {
+            "type": "string",
+            "description": "The kuri of the commit in the licensor's book that wrote that version. may() reads the version from that commit (it must be in the book's history and verifiably signed), so a past purchase never depends on how far back it is."
+          }
+        }
+      }
+    }
+  }
+}

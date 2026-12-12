@@ -18,6 +18,14 @@ In the nfts channel (all paths are book paths in that channel):
     /collections/<c>/items/<i>.yobj           the item's record (nft_item)
     /ledger/<yyyy>/<mm>/<dd>/<hhmmss>-<op>-<c>[-<i>].yobj   one nft_ledger_entry per chain action, append-only
 
+EDITIONS (T7): an edition is N numbered copies (1 of N … N of N) of one record, minted into a collection of its
+own whose `max_supply` is N, fixed when it is created: the chain then refuses copy N+1 (`MaxSupplyReached`), and the
+room refuses it before anything is signed. Copy n is item n-1, so a number is never issued twice (a burned copy's
+id keeps its record in the nfts book and is never minted over). The collection's record carries `edition_size`,
+each copy's record `edition_number` and `edition_size`, and both a nullable `license_ref` (the license record it is
+offered under; the `license` yType is its own). Records minted before editions carry none of these and read as
+before (the types grew additively: 1.0.0 → 1.1.0).
+
 Each record holds its metadata JSON by content address (`source`, the room's preservation model: the folder holds
 the record, the store holds the file), and names the JSON's exact bytes by IPFS CID. The JSON keeps the NFT
 convention's own `name` (a display name), which a yObj's `name` cannot carry (a yObj name is a path-safe slug), so
@@ -101,6 +109,11 @@ def validate(record: dict) -> dict:
         S.validate_yobj_strict(record, load=local_loader())
     except Exception as e:  # noqa: BLE001 — the validator's own error types vary; the message is what matters
         raise NftMintError(f"{record.get('ytype')} record does not validate: {e}") from None
+    if record.get("ytype") == ytype_of("nft_item") and \
+            ("edition_number" in record or "edition_size" in record) and \
+            edition_label(record.get("edition_number"), record.get("edition_size")) is None:
+        raise NftMintError("an edition's copy carries both edition_number and edition_size, the number from 1 to "
+                           f"the size — not {record.get('edition_number')!r} of {record.get('edition_size')!r}")
     return record
 
 
@@ -313,6 +326,78 @@ def edited(derived: dict, edits: Optional[dict], *, allowed: Iterable[str]) -> d
 
 
 ITEM_EDITABLE = ("name", "description", "image", "animation_url", "external_url")
+
+# ------------------------------------------------------------------ editions (pure)
+MAX_EDITION_SIZE = 10_000      # copies in one edition
+MAX_EDITION_BATCH = 50         # copies minted in one signing (two extrinsics each: mint + set_metadata)
+_BOOK_PATH_RE = re.compile(r"/[^\s\x00-\x1f\x7f]{1,511}")
+
+
+def check_edition_size(size: Any) -> int:
+    if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= MAX_EDITION_SIZE:
+        raise NftMintError(f"an edition's size must be a whole number from 1 to {MAX_EDITION_SIZE}, not {size!r}")
+    return size
+
+
+def check_license_ref(ref: Any) -> Optional[str]:
+    """A license reference: None, an absolute book path (`/licenses/cc-by.yobj`), or an ipfs:// / metarium:// /
+    https:// URI. Nothing else, and nothing with whitespace or control characters."""
+    if ref is None or (isinstance(ref, str) and not ref.strip()):
+        return None
+    if not isinstance(ref, str):
+        raise NftMintError(f"license_ref must be a path or a URI, not {type(ref).__name__}")
+    r = ref.strip()
+    if r.startswith("/"):
+        if not _BOOK_PATH_RE.fullmatch(r) or "//" in r or any(x in (".", "..") for x in r.split("/")):
+            raise NftMintError(f"license_ref {ref!r} is not a clean absolute book path")
+        return r
+    return safe_uri(r, "license_ref")
+
+
+def edition_numbers(size: int, taken: Iterable[int], count: int) -> list[int]:
+    """The next `count` copy numbers of an edition of `size` that `taken` (numbers already minted, or whose id
+    holds a record) leaves free, lowest first. Refuses a count that would go past `size`: minting more than N is
+    never planned."""
+    check_edition_size(size)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise NftMintError(f"how many copies to mint must be a whole number of at least 1, not {count!r}")
+    if count > MAX_EDITION_BATCH:
+        raise NftMintError(f"at most {MAX_EDITION_BATCH} copies are minted in one signing; mint the rest after")
+    taken = set(taken)
+    free = [n for n in range(1, size + 1) if n not in taken]
+    if not free:
+        raise NftMintError(f"this edition is complete: all {size} of {size} are minted, and an edition is never "
+                           "minted past its size")
+    if count > len(free):
+        raise NftMintError(f"this edition of {size} has {len(free)} cop{'y' if len(free) == 1 else 'ies'} left; "
+                           f"{count} cannot be minted (an edition is never minted past its size)")
+    return free[:count]
+
+
+def edition_label(number: Any, size: Any) -> Optional[str]:
+    """"3 of 10", or None when the two do not make an edition (absent, not whole numbers, or 3 of 2)."""
+    ok = all(isinstance(v, int) and not isinstance(v, bool) and v >= 1 for v in (number, size))
+    return f"{number} of {size}" if ok and number <= size else None
+
+
+def edition_copy(meta_doc: dict, *, number: int, size: int, license_ref: Optional[str] = None) -> dict:
+    """Copy `number` of an edition of `size`: the item metadata JSON with its name numbered ("Sun (3 of 10)") and
+    the edition said the NFT convention's way (attributes), and the license named in `properties` when there is
+    one. Each copy's JSON is its own bytes, so its own CID."""
+    if edition_label(number, size) is None:
+        raise NftMintError(f"{number!r} of {size!r} is not a copy of an edition")
+    out = dict(meta_doc)
+    out["name"] = f"{meta_doc['name']} ({number} of {size})"
+    out["attributes"] = [a for a in meta_doc.get("attributes") or []
+                         if a.get("trait_type") not in ("edition_number", "edition_size")] + [
+        {"trait_type": "edition_number", "value": number, "display_type": "number"},
+        {"trait_type": "edition_size", "value": size, "display_type": "number"}]
+    props = dict(meta_doc.get("properties") or {})
+    if license_ref:
+        props["license_ref"] = license_ref
+    out["properties"] = props
+    return out
+
 COLLECTION_EDITABLE = ("name", "description", "image", "external_url")
 
 
@@ -359,7 +444,7 @@ def parse_pointer(raw: bytes | str) -> Optional[dict]:
 
 # ------------------------------------------------------------------ the records (pure)
 def _record(name: str, meta_doc: dict, *, slug: str, record_path: str, genesis: str, nfts_channel: int,
-            chain: dict, fields: tuple, source: Optional[dict]) -> dict:
+            chain: dict, fields: tuple, source: Optional[dict], extra: Optional[dict] = None) -> dict:
     data = metadata_bytes(meta_doc)
     cid = cid_of(data)
     ipfs = f"ipfs://{cid}"
@@ -370,6 +455,7 @@ def _record(name: str, meta_doc: dict, *, slug: str, record_path: str, genesis: 
     rec["metadata"] = {"cid": cid, "ipfs": ipfs, "size": len(data)}
     rec["metadata_onchain"] = on_chain.decode("utf-8")
     rec["source"] = dict(source) if source else {"mime_type": "application/json"}
+    rec.update(extra or {})
     return {"record_path": record_path, "json_bytes": data, "record": validate(rec), "onchain": on_chain}
 
 
@@ -379,31 +465,48 @@ def with_source(files: dict, source: dict) -> dict:
     return dict(files, record=validate(rec))
 
 
+def _edition_fields(edition: Optional[dict], *, number: bool) -> dict:
+    """The record fields of an edition ({size, license_ref?, number?}), checked; {} when it is not one."""
+    if not edition:
+        return {}
+    size = check_edition_size(edition.get("size"))
+    out = {"edition_size": size, "license_ref": check_license_ref(edition.get("license_ref"))}
+    if number:
+        n = edition.get("number")
+        if edition_label(n, size) is None:
+            raise NftMintError(f"copy {n!r} is not a number from 1 to {size}")
+        out["edition_number"] = n
+    return out
+
+
 def collection_files(meta_doc: dict, *, genesis: str, nfts_channel: int, collection: int,
-                     source: Optional[dict] = None) -> dict:
+                     source: Optional[dict] = None, edition: Optional[dict] = None) -> dict:
     """The collection's record for the nfts channel, its metadata JSON's exact bytes, and what the chain is set
-    to: {record_path, json_bytes, record, onchain}. `source` names where the JSON was put (A2 puts it first)."""
+    to: {record_path, json_bytes, record, onchain}. `source` names where the JSON was put (A2 puts it first).
+    `edition` ({size, license_ref?}) makes it an edition's collection: its record carries both."""
     return _record("nft_collection", meta_doc, slug=f"collection-{collection}",
                    record_path=collection_record_path(collection), genesis=genesis, nfts_channel=nfts_channel,
                    chain={"genesis": genesis, "collection": collection, "pallet": PALLET},
-                   fields=("description", "image", "external_url", "properties"), source=source)
+                   fields=("description", "image", "external_url", "properties"), source=source,
+                   extra=_edition_fields(edition, number=False))
 
 
 def item_files(meta_doc: dict, *, genesis: str, nfts_channel: int, collection: int, item: int,
-               source: Optional[dict] = None) -> dict:
-    """The item's record, its metadata JSON's exact bytes, and what the chain is set to (see `collection_files`)."""
+               source: Optional[dict] = None, edition: Optional[dict] = None) -> dict:
+    """The item's record, its metadata JSON's exact bytes, and what the chain is set to (see `collection_files`).
+    `edition` ({number, size, license_ref?}) makes it an edition's copy: its record carries all three."""
     return _record("nft_item", meta_doc, slug=f"item-{collection}-{item}",
                    record_path=item_record_path(collection, item), genesis=genesis, nfts_channel=nfts_channel,
                    chain={"genesis": genesis, "collection": collection, "item": item, "pallet": PALLET},
                    fields=("description", "image", "animation_url", "external_url", "attributes", "properties"),
-                   source=source)
+                   source=source, extra=_edition_fields(edition, number=True))
 
 
 def ledger_entry(op: str, *, genesis: str, collection: int, item: Optional[int] = None, signer: str,
                  params: dict, deposit: int = 0, record: Optional[str] = None, subject: Optional[str] = None,
                  metadata_onchain: Optional[str] = None, status: str = "planned",
                  extrinsic: Optional[dict] = None, at: Optional[str] = None,
-                 nonce: Optional[str] = None) -> tuple[str, dict]:
+                 nonce: Optional[str] = None, edition: Optional[dict] = None) -> tuple[str, dict]:
     """One nft_ledger_entry and its path. `params` are the call's as submitted: addresses, ids and bytes, never
     key material (the caller passes what it composed)."""
     at = at or now()
@@ -421,6 +524,8 @@ def ledger_entry(op: str, *, genesis: str, collection: int, item: Optional[int] 
                  ("extrinsic", extrinsic)):
         if v:
             rec[k] = v
+    if edition and edition_label(edition.get("number"), edition.get("size")):
+        rec["edition"] = {"number": edition["number"], "size": edition["size"]}
     return path, validate(rec)
 
 
@@ -431,18 +536,27 @@ def metadata_deposit(n_bytes: int, deposits: dict) -> int:
 
 def mint_calls(*, signer: str, collection: int, item: int, new_collection: bool,
                collection_onchain: Optional[bytes], item_onchain: bytes,
-               deposits: Optional[dict] = None) -> list[dict]:
-    """The extrinsics, in order, each {module, call, params, deposit, what}. A new collection is `create`d with the
-    signer as admin (so it holds Issuer + Admin + Freezer) and minting restricted to the issuer; then `mint` to the
-    signer, then the two metadata sets. `collection_onchain` is None when an existing collection's metadata is
-    left as it is."""
+               deposits: Optional[dict] = None, max_supply: Optional[int] = None,
+               more_items: Iterable[tuple[int, bytes]] = ()) -> list[dict]:
+    """The extrinsics, in order, each {module, call, key, params, deposit, what}. A new collection is `create`d
+    with the signer as admin (so it holds Issuer + Admin + Freezer) and minting restricted to the issuer (and
+    `max_supply` items at most, an edition's size, LOCKED: its settings disable UnlockedMaxSupply, so
+    `set_collection_max_supply` cannot raise it later); then `mint` to the signer, then the two metadata sets, then a
+    `mint` + `set_metadata` for each of `more_items` ((item, its pointer), an edition's further copies).
+    `collection_onchain` is None when an existing collection's metadata is left as it is. `key` names each call
+    uniquely within the batch (the push's resume rule keys on it): the call's name, `:<item>` for item calls after
+    the first."""
     dep = dict(REFERENCE_DEPOSITS, **(deposits or {}))
+    if max_supply is not None:
+        check_edition_size(max_supply)
     calls = []
     if new_collection:
-        calls.append({"module": PALLET, "call": "create", "what": f"create collection {collection}",
+        calls.append({"module": PALLET, "call": "create", "what": f"create collection {collection}"
+                      + (f" (at most {max_supply} items)" if max_supply is not None else ""),
                       "deposit": int(dep["collection"]),
                       "params": {"admin": signer,
-                                 "config": {"settings": 0, "max_supply": None,
+                                 "config": {"settings": SETTING_LOCKED_MAX_SUPPLY if max_supply is not None
+                                            else 0, "max_supply": max_supply,
                                             "mint_settings": {"mint_type": "Issuer", "price": None,
                                                               "start_block": None, "end_block": None,
                                                               "default_item_settings": 0}}}})
@@ -457,7 +571,22 @@ def mint_calls(*, signer: str, collection: int, item: int, new_collection: bool,
     calls.append({"module": PALLET, "call": "set_metadata", "what": f"point item {collection}/{item} at its metadata",
                   "deposit": metadata_deposit(len(item_onchain), dep),
                   "params": {"collection": collection, "item": item, "data": item_onchain.decode("utf-8")}})
+    for i, onchain in more_items:
+        calls.append({"module": PALLET, "call": "mint", "key": f"mint:{i}", "what": f"mint item {collection}/{i}",
+                      "deposit": int(dep["item"]),
+                      "params": {"collection": collection, "item": i, "mint_to": signer, "witness_data": None}})
+        calls.append({"module": PALLET, "call": "set_metadata", "key": f"set_metadata:{i}",
+                      "what": f"point item {collection}/{i} at its metadata",
+                      "deposit": metadata_deposit(len(onchain), dep),
+                      "params": {"collection": collection, "item": i, "data": onchain.decode("utf-8")}})
+    for c in calls:
+        c.setdefault("key", c["call"])
     return calls
+
+
+def call_key(call: dict) -> str:
+    """A call's key in its batch (a state file written before editions has none: its call names were unique)."""
+    return call.get("key") or call["call"]
 
 
 #: What each extrinsic's fee is assumed NOT to exceed when the room asks "can this identity afford the batch". The
@@ -490,6 +619,34 @@ def _key_id(k: Any) -> Optional[int]:
         return None
 
 
+def account_key_ids(key_hex: str, prefix_len: int) -> tuple[int, int]:
+    """(collection, item) from a RAW `Account` storage key: after the `prefix_len`-byte prefix (pallet, map and the
+    account's Blake2_128Concat) come `blake2_128(c) ‖ c_le32 ‖ blake2_128(i) ‖ i_le32`. Raises on any other shape."""
+    try:
+        b = bytes.fromhex(str(key_hex).removeprefix("0x"))
+    except ValueError:
+        raise NftMintError(f"{key_hex!r} is not a hex storage key") from None
+    tail = b[prefix_len:]
+    if len(tail) != 40:
+        raise NftMintError(f"an Account storage key has a {len(tail)}-byte tail, not 40 (Blake2_128Concat of two "
+                           "u32 ids) — this chain's pallet_nfts is not the one the room reads")
+    return int.from_bytes(tail[16:20], "little"), int.from_bytes(tail[36:40], "little")
+
+
+def _key_ids(k: Any) -> Optional[tuple[int, int]]:
+    """(collection, item) from an `Account` map key as a `query_map` client hands it back already decoded: the ids
+    left after the account prefix ([collection, item]) or the whole key ([account, collection, item]). None for
+    anything else (the caller refuses it rather than dropping the row)."""
+    k = _v(k)
+    if not isinstance(k, (list, tuple)) or len(k) < 2:
+        return None
+    try:
+        c, i = int(_v(k[-2])), int(_v(k[-1]))
+    except (TypeError, ValueError):
+        return None
+    return (c, i) if 0 <= c <= _U32 and 0 <= i <= _U32 else None
+
+
 def roles_of(value: Any) -> dict:
     """CollectionRoles as {issuer, admin, freezer}: the decoder hands back an int bitmask, a list of role names,
     or a {name: bool} map depending on its version."""
@@ -510,7 +667,9 @@ def roles_of(value: Any) -> dict:
 
 
 # CollectionSetting / ItemSetting bitflags hold the DISABLED settings (0 = all enabled).
+SETTING_TRANSFERABLE = 1          # CollectionSetting::TransferableItems / ItemSetting::Transferable
 SETTING_UNLOCKED_METADATA = 2
+SETTING_LOCKED_MAX_SUPPLY = 8     # CollectionSetting::UnlockedMaxSupply DISABLED: max_supply can never change
 
 
 def _bits(v: Any) -> int:
@@ -626,6 +785,54 @@ class NftReader:
             out.append(c)
         return sorted(out, key=lambda c: c["collection"])
 
+    #: items listed from `Account` for one address; more is said (`held_truncated`), never silently cut
+    MAX_HELD = 200
+    _KEYS_PAGE = 200
+
+    def held_by(self, address: str) -> list[tuple[int, int]]:
+        """Every (collection, item) `address` HOLDS, in anyone's collection: pallet_nfts' `Account` index
+        (AccountId, CollectionId, ItemId) → (), read by its first key. `collections_of` lists only the collections
+        an address owns; this is what it holds. At most `MAX_HELD` (`held_truncated` says when there were more).
+
+        On a node (substrateinterface) the keys are read RAW: `query_map` on a 3-key NMap with one prefix param
+        mis-decodes the key remainder (substrate-interface 1.9: it indexes past the decoded tuple, and with
+        `ignore_decoding_errors` every row comes back as None), so it would list nothing without saying so. The
+        tail after the account prefix is `blake2_128(c) ‖ c_le32 ‖ blake2_128(i) ‖ i_le32`. Any other client (the
+        relay, a double) goes through `query_map`; a key that does not decode raises rather than being dropped."""
+        self.held_truncated = False
+        c = self.client
+        if callable(getattr(c, "create_storage_key", None)) and callable(getattr(c, "rpc_request", None)):
+            return self._held_raw(address)
+        out = set()
+        for k, _ in c.query_map(PALLET, "Account", [address]) or []:
+            ids = _key_ids(k)
+            if ids is None:
+                raise NftMintError(f"an Account key for {address} did not decode ({_v(k)!r}) — the items it "
+                                   "holds cannot be listed through this client")
+            out.add(ids)
+            if len(out) > self.MAX_HELD:
+                self.held_truncated = True
+                break
+        return sorted(out)[:self.MAX_HELD]
+
+    def _held_raw(self, address: str) -> list[tuple[int, int]]:
+        c = self.client
+        prefix = c.create_storage_key(PALLET, "Account", [address]).to_hex()
+        plen = len(bytes.fromhex(prefix.removeprefix("0x")))
+        at = c.get_block_hash(None)                    # one block: the pages agree with each other
+        out, start = [], prefix
+        while True:
+            got = c.rpc_request("state_getKeysPaged", [prefix, self._KEYS_PAGE, start, at])
+            keys = (got or {}).get("result") or []
+            for k in keys:
+                out.append(account_key_ids(k, plen))
+                if len(out) > self.MAX_HELD:
+                    self.held_truncated = True
+                    return sorted(out)[:self.MAX_HELD]
+            if len(keys) < self._KEYS_PAGE:
+                return sorted(set(out))
+            start = keys[-1]
+
     def item_ids(self, collection: int) -> list[int]:
         ids = [_key_id(k) for k, _ in self.client.query_map(PALLET, "Item", [check_id(collection, "collection")])
                or []]
@@ -637,6 +844,26 @@ class NftReader:
         record for (`MintService.plan`)."""
         ids = self.item_ids(collection)
         return ids[-1] + 1 if ids else 0
+
+    def transfer_block(self, collection: int, item: int) -> Optional[str]:
+        """Why pallet_nfts would refuse to transfer the item, or None when it can move. The collection's
+        `TransferableItems` setting disabled → `ItemsNonTransferable`; the item's `Transferable` setting disabled
+        (`lock_item_transfer`, or the collection's default for new items) → `ItemLocked`. A config the chain does not
+        hold cannot be checked, and is refused rather than assumed open."""
+        c, i = check_id(collection, "collection"), check_id(item, "item")
+        cfg = self._q("CollectionConfigOf", [c])
+        if not isinstance(_v(cfg), dict):
+            return f"the chain holds no config for collection {c}, so whether its items can move cannot be checked"
+        if _bits(_v(cfg).get("settings")) & SETTING_TRANSFERABLE:
+            return (f"collection {c}'s items are non-transferable — its creator disabled transfers for the whole "
+                    "collection (pallet_nfts ItemsNonTransferable)")
+        icfg = self._q("ItemConfigOf", [c, i])
+        if icfg is None:
+            return f"the chain holds no config for item {c}/{i}, so whether it can move cannot be checked"
+        if _bits(icfg) & SETTING_TRANSFERABLE:
+            return (f"item {c}/{i} is locked: its transfer was locked by its collection's freezer or set "
+                    "non-transferable when it was minted (pallet_nfts ItemLocked)")
+        return None
 
     def item(self, collection: int, item: int) -> Optional[dict]:
         """The item's owner and what its metadata says, read back after a mint."""
@@ -660,4 +887,6 @@ __all__ = [
     "edited", "item_files", "item_record_path", "ledger_entry", "ledger_path", "media_uri",
     "metadata_bytes", "metarium_uri", "mint_calls", "parse_pointer", "pointer", "roles_of", "subject_of",
     "total_deposit", "type_doc", "validate", "with_source", "safe_uri", "config_of",
+    "MAX_EDITION_BATCH", "MAX_EDITION_SIZE", "call_key", "check_edition_size", "check_license_ref",
+    "edition_copy", "edition_label", "edition_numbers",
 ]

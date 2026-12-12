@@ -6,7 +6,7 @@ once-only rules. Different book TYPES have different taxonomies (`inventoryBook`
 
 `load_taxonomy(book_type)` resolves a taxonomy from the IN-REPO bundled snapshot (`taxonomies/`, refreshed
 by `ops/mirror-taxonomy.py`), so it works in production with no taxonomy checkout — exactly like the
-yettagam schema gate (`content.schema`) resolves a ytype from `schemas/yettagam/`. The source of truth is
+yettagam schema gate (`mnem_core.schema`, re-exported as `content.schema`) resolves a ytype from the bundle inside the mnem-core wheel (`mnem_core/schemas/yettagam/`). The source of truth is
 the upstream taxonomy source; the bundle is a mirrored, versioned snapshot with a drift test.
 
 Inventory was the first consumer (its seven folders were hardcoded in `physical/inventory.py`); the

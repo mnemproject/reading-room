@@ -1,0 +1,98 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "store_price",
+  "label": "Store price",
+  "description": "One creator's price for everything they sell in one mnembyte store (design §11h): the Music, Book, Video, Digital image or Photography store. The App Store is not one of them (apps keep their own per-app terms), and free feeds have no price. Kept in the creator's book at /licenses/store-prices/<store>/YYYY-MM-DD-HHMM-<6hex>.yobj, one record per change, so a price set for later never hides the one in effect now; effective_from is now or later, never in the past. A sale in the store uses the price in effect INSTEAD of the price in the item license's price_terms, and grants this record's rights capped at the rights the license put on sale (price_terms.rights). The grant names this record (sold_in: URI and uuid) and may() caps it at this record's rights. A store price counts only when read from the creator's own book and written by its creator. Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "store",
+      "creator",
+      "price",
+      "rights",
+      "effective_from"
+    ],
+    "properties": {
+      "store": {
+        "type": "string",
+        "enum": [
+          "music-store",
+          "book-store",
+          "video-store",
+          "digital-image-store",
+          "photography-store"
+        ],
+        "description": "Which store the price is for."
+      },
+      "creator": {
+        "type": "object",
+        "description": "The creator who sets it, by SS58 address: the licensor of the items it prices.",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          }
+        }
+      },
+      "price": {
+        "type": "object",
+        "description": "An amount in the currency's minor units (cents for USD, yen for JPY), so no float ever carries money. A store is paid: at least 1 minor unit.",
+        "required": [
+          "amount_minor",
+          "currency"
+        ],
+        "properties": {
+          "amount_minor": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          }
+        }
+      },
+      "rights": {
+        "type": "array",
+        "uniqueItems": true,
+        "minItems": 1,
+        "items": {
+          "type": "string",
+          "enum": [
+            "stream",
+            "save",
+            "port",
+            "derive",
+            "commercial",
+            "resell"
+          ]
+        },
+        "description": "The rights a sale grants, capped at sale time by the rights the item's license put on sale."
+      },
+      "effective_from": {
+        "type": "string",
+        "description": "RFC 3339, when this price starts to apply."
+      },
+      "notes": {
+        "type": "string"
+      }
+    }
+  }
+}

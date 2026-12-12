@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Entities{% endblock %}
+{% block content %}
+<h1>Entities</h1>
+<p class="sub mono">{{ archive }} / {{ book }} ·
+  <a href="/browse/{{ archive }}/{{ book }}">← browse</a> ·
+  <a href="/review/{{ archive }}/{{ book }}">review &amp; push →</a></p>
+<p class="note">Reuse before minting: find the person, place, thing or event a record shows, and copy the
+  metarium:// URI its edge stores. A near match is a candidate; nothing here merges, mints or stages.</p>
+<form id="ent-form" class="ent-form" autocomplete="off">
+  <input id="ent-q" type="search" placeholder="a name, alias or canonical key">
+  <select id="ent-kind">
+    <option value="">any kind</option>
+    <option value="people">people</option>
+    <option value="organisations">organisations</option>
+    <option value="places">places</option>
+    <option value="things">things</option>
+    <option value="events">events</option>
+  </select>
+  <input id="ent-lat" type="text" inputmode="decimal" placeholder="lat" size="9">
+  <input id="ent-lon" type="text" inputmode="decimal" placeholder="lon" size="9">
+  <input id="ent-date" type="date">
+  <button id="ent-go" type="submit">Search</button>
+</form>
+<p id="ent-note" class="mono faint"></p>
+<table class="ent-results"><tbody id="ent-rows"></tbody></table>
+{% endblock %}
+{% block scripts %}
+<script>window.ENTITIES = {archive: {{ archive | tojson }}, book: {{ book | tojson }}};</script>
+<script src="{{ static('entities.js') }}"></script>
+{% endblock %}

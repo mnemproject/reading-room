@@ -26,6 +26,8 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Optional
 
+from .acting import attributed
+
 
 def _canon(yobj: dict) -> bytes:
     return json.dumps(yobj, sort_keys=True, separators=(",", ":")).encode()
@@ -134,6 +136,7 @@ class Databook:
         self._pending.append(record)
         return record
 
+    @attributed
     def file_record(self, yobj: dict, path: str, *, signer: Any, ytype: Optional[str] = None,
                     public: bool = False, anchor: bool = False,
                     committed_at: Optional[str] = None) -> tuple:

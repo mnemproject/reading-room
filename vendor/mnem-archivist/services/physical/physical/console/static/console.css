@@ -1,19 +1,40 @@
-/* mnem archivist chain console. mnem round-3e tokens: white ground, electric blue, flat (no radii, no
+/* Archivist chain console. mnem round-3e tokens: white ground, electric blue, flat (no radii, no
    shadows), hierarchy drawn with rules and type. Dense, like a tool screen. */
+/* Colour lives only in these tokens, so any section (yours too) gets dark mode by using them.
+   Light is the default; dark comes from the system, or from the header's Light / Dark / System switch
+   (theme.js sets <html data-theme> before first paint). Text, badges and rules meet WCAG AA in both. */
 :root {
-  --ground: #ffffff; --sunken: #f4f7f5; --ink: #101a1c; --muted: #4d5b56; --faint: #8b968f;
-  --hair: #dfe6e2; --accent: #1717f4; --accent-hover: #1111e8;
-  --ok: #3f9a51; --ok-wash: rgba(63,154,81,.12); --warn: #8a6510; --warn-wash: rgba(182,132,21,.12);
-  --critical: #c9564a; --critical-wash: rgba(201,86,74,.12);
+  color-scheme: light;
+  --ground: #ffffff; --sunken: #f4f7f5; --ink: #101a1c; --muted: #4d5b56; --faint: #66726c;
+  --hair: #dfe6e2; --rule: var(--ink); --field: #ffffff; --accent: #1717f4; --accent-hover: #1111e8; --on-accent: #ffffff;
+  --ok: #2a7338; --ok-wash: rgba(63,154,81,.12); --warn: #8a6510; --warn-wash: rgba(182,132,21,.12);
+  --critical: #b5443a; --critical-wash: rgba(201,86,74,.12);
   --body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   --display: "SF Pro Display", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+/* dark: the same flat tool screen, inverted; the electric blue is lifted to a lavender-blue that reads on black */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ground: #0e1315; --sunken: #161d20; --ink: #e4ebe8; --muted: #a6b3ae; --faint: #818e89;
+    --hair: #2a3437; --rule: #5b6a66; --field: #0a0f11; --accent: #8f8fff; --accent-hover: #b0b0ff; --on-accent: #0e1315;
+    --ok: #6cc97c; --ok-wash: rgba(108,201,124,.14); --warn: #e3b54a; --warn-wash: rgba(227,181,74,.14);
+    --critical: #f2867a; --critical-wash: rgba(242,134,122,.14);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #0e1315; --sunken: #161d20; --ink: #e4ebe8; --muted: #a6b3ae; --faint: #818e89;
+  --hair: #2a3437; --rule: #5b6a66; --field: #0a0f11; --accent: #8f8fff; --accent-hover: #b0b0ff; --on-accent: #0e1315;
+  --ok: #6cc97c; --ok-wash: rgba(108,201,124,.14); --warn: #e3b54a; --warn-wash: rgba(227,181,74,.14);
+  --critical: #f2867a; --critical-wash: rgba(242,134,122,.14);
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--ground); color: var(--ink); font: 13px/1.45 var(--body); }
 a { color: var(--accent); text-decoration: none; }
 a:hover { color: var(--accent-hover); text-decoration: underline; }
-header { display: flex; align-items: baseline; gap: 14px; padding: 9px 16px; border-bottom: 2px solid var(--ink); }
+header { display: flex; align-items: baseline; gap: 14px; padding: 9px 16px; border-bottom: 2px solid var(--rule); }
 header .brand { font: 600 15px var(--display); color: var(--ink); letter-spacing: -.01em; }
 header .machine { font: 12px var(--mono); color: var(--muted); }
 header .grow { flex: 1; }
@@ -29,7 +50,7 @@ nav li.soon a { color: var(--faint); }
 nav .pr, h1 .pr { font: 10px var(--mono); color: var(--faint); }
 main { flex: 1; min-width: 0; padding: 14px 22px 40px; }
 h1 { font: 600 20px var(--display); margin: 2px 0 10px; letter-spacing: -.01em; }
-h2 { font: 600 14px var(--display); margin: 22px 0 6px; padding-bottom: 3px; border-bottom: 1px solid var(--ink); }
+h2 { font: 600 14px var(--display); margin: 22px 0 6px; padding-bottom: 3px; border-bottom: 1px solid var(--rule); }
 h2 .src { font: 11px var(--mono); color: var(--faint); font-weight: 400; }
 .lede { color: var(--muted); max-width: 78ch; margin: 0 0 10px; }
 .crumb { margin: 0 0 4px; color: var(--muted); }
@@ -37,7 +58,7 @@ h2 .src { font: 11px var(--mono); color: var(--faint); font-weight: 400; }
 .foot, .opt { color: var(--faint); font-size: 12px; }
 code, .m { font-family: var(--mono); font-size: 12px; }
 table.grid { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
-table.grid th { text-align: left; font-weight: 600; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--ink); padding: 4px 8px; white-space: nowrap; }
+table.grid th { text-align: left; font-weight: 600; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--rule); padding: 4px 8px; white-space: nowrap; }
 table.grid td { border-bottom: 1px solid var(--hair); padding: 3px 8px; vertical-align: top; }
 table.grid tbody tr:hover { background: var(--sunken); }
 table.grid .n, table.grid th.n { text-align: right; font-family: var(--mono); font-size: 12px; }
@@ -51,16 +72,23 @@ table.kv td { padding: 2px 0; }
 .st-degraded { color: var(--warn); background: var(--warn-wash); }
 .st-down { color: var(--critical); background: var(--critical-wash); }
 .st-unknown { color: var(--faint); }
+.st-off, .st-not-installed { color: var(--faint); }
+.console-card { border-top: 1px solid var(--hair); margin-top: 12px; padding-top: 8px; }
+.console-card h3 { margin: 4px 0 6px; }
+.console-card ul.sheet form.inline { display: inline; margin: 0 0 0 8px; }
+.st-paused { color: var(--faint); background: var(--warn-wash); }
 ul.headlines { list-style: none; padding: 0; margin: 0 0 12px; font-size: 14px; }
 ul.headlines li { padding: 4px 0; border-bottom: 1px solid var(--hair); }
 form.plain { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; max-width: 640px; align-items: center; }
 form.plain label { display: contents; color: var(--muted); }
 form.plain input { font: 12px var(--mono); padding: 4px 6px; border: 1px solid var(--hair); border-radius: 0; }
+input, select, textarea { background: var(--field); color: var(--ink); accent-color: var(--accent); }
+input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
 form.plain input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 form.plain button { grid-column: 2; justify-self: start; }
 form.inline { margin: 6px 0 4px; }
 button { font: 600 12px var(--body); background: var(--ground); color: var(--accent); border: 1px solid var(--accent); padding: 4px 12px; border-radius: 0; cursor: pointer; }
-button:hover { background: var(--accent); color: var(--ground); }
+button:hover { background: var(--accent); color: var(--on-accent); }
 details.raw { margin-top: 18px; }
 details.raw pre { background: var(--sunken); padding: 10px; overflow: auto; font: 11px/1.4 var(--mono); max-height: 480px; }
 @media (max-width: 720px) {
@@ -68,3 +96,53 @@ details.raw pre { background: var(--sunken); padding: 10px; overflow: auto; font
   nav ul { display: flex; flex-wrap: wrap; } main { padding: 12px 16px; overflow-x: auto; }
   header { flex-wrap: wrap; }
 }
+/* F2.1: the signed-in bar, sign-in buttons and confirmation sheets */
+header form.inline { display: inline; margin: 0; }
+.card-head form.card-act { margin: 0; }
+.card-acts { display: flex; gap: 8px; align-items: center; }
+button.link { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; }
+button.link:hover { background: none; color: var(--accent-hover); text-decoration: underline; }
+button.secondary { color: var(--muted); border-color: var(--hair); }
+button.secondary:hover { background: var(--sunken); color: var(--ink); }
+ul.sheet { margin: 4px 0 10px; padding-left: 18px; max-width: 78ch; }
+ul.sheet li { padding: 2px 0; }
+pre.m { background: var(--sunken); padding: 8px 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+.sheet-buttons { display: flex; gap: 10px; margin: 12px 0 6px; }
+.sheet-buttons form.inline { margin: 0; }
+#signin-status[data-kind="error"] { border-left-color: var(--critical); }
+table.grid td button { white-space: nowrap; }
+/* F5: services */
+.svc-acts { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0 2px; }
+.svc-acts form.inline { margin: 0; }
+.svc-acts label { color: var(--muted); font-size: 12px; margin-right: 6px; }
+pre.log { max-height: 70vh; overflow: auto; white-space: pre-wrap; font-size: 11px; }
+button[disabled] { opacity: .4; cursor: default; }
+button[disabled]:hover { background: var(--ground); color: var(--accent); }
+/* the theme switch (theme.js adds it to the header; without script the system setting still applies) */
+.theme { display: inline-flex; border: 1px solid var(--hair); }
+.theme button { font: 11px var(--body); color: var(--muted); background: none; border: 0; padding: 1px 7px; }
+.theme button + button { border-left: 1px solid var(--hair); }
+.theme button:hover { background: var(--sunken); color: var(--ink); }
+.theme button[aria-pressed="true"] { background: var(--sunken); color: var(--ink); font-weight: 600; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* the minimal home (2026-12-07): one card per archive, and the way to its custodian console */
+.card { border: 1px solid var(--hair); background: var(--ground); padding: 16px 18px; margin: 0 0 16px; }
+.card h2 { margin: 0 0 6px; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.card-head h2 { margin: 0; }
+.card-why { color: var(--muted); margin: 6px 0 10px; }
+button.primary { background: var(--accent); color: var(--on-accent); }
+button.primary:hover { background: var(--accent-hover); color: var(--on-accent); }
+button.big { font-size: 14px; padding: 8px 18px; }
+button.primary[disabled]:hover { background: var(--accent); color: var(--on-accent); }
+.card.soon { color: var(--muted); background: var(--sunken); }
+a.button { display: inline-block; padding: 8px 14px; background: var(--accent); color: var(--on-accent); text-decoration: none; }
+a.button:hover { background: var(--accent-hover); color: var(--on-accent); text-decoration: none; }
+.copy { display: flex; gap: 8px; align-items: flex-start; }
+.copy pre { flex: 1; margin: 0; }
+table.sheet th { width: 160px; vertical-align: top; text-align: left; }
+
+.secret { user-select: all; font-size: 1.3em; padding: 10px 12px; }
+
+[hidden] { display: none !important; }   /* a later display rule (form.inline) must not undo the hidden attribute */

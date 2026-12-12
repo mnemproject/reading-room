@@ -198,8 +198,11 @@ def mount_draft_push(app: FastAPI, push) -> None:
     app.state.draft_push = push
 
     def guard(fn):
+        from .staging import UnlinkedItems
         try:
             return fn()
+        except UnlinkedItems as e:          # the soft gate: the sheet asks a second time, naming the items
+            return JSONResponse(status_code=409, content=e.payload())
         except (DraftError, JoinError) as e:
             return _err(e)
 
@@ -225,9 +228,11 @@ def mount_draft_push(app: FastAPI, push) -> None:
         return guard(lambda: push.stage(did, pid))
 
     @app.post("/api/drafts/{did}/push/{pid}/confirm")
-    def confirm(did: str, pid: str, message: str = Form("")):
-        """SIGNS with the person's key: one commit per book. Only on their word."""
-        return guard(lambda: push.confirm(did, pid, message))
+    def confirm(did: str, pid: str, message: str = Form(""), confirm_unlinked: str = Form("")):
+        """SIGNS with the person's key: one commit per book. Only on their word. `confirm_unlinked` (one path per
+        line) is the second confirmation for items with no edges (E3's soft gate)."""
+        named = [p for p in confirm_unlinked.split("\n") if p.strip()]
+        return guard(lambda: push.confirm(did, pid, message, confirm_unlinked=named or None))
 
     @app.post("/api/drafts/{did}/push/{pid}/cancel")
     def cancel(did: str, pid: str):

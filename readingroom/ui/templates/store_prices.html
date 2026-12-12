@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ archive }} · Your store prices{% endblock %}
+{% block content %}
+<h1>Your store prices <span class="faint">· {{ archive }}</span></h1>
+<p class="sub">One price for everything you sell in a store. It replaces the price in each item's license, and a sale
+  grants the rights you tick here, never more than the item's license puts on sale. Changing a price applies from
+  then on; past purchases keep what was paid. The App Store keeps its own per-app terms, and free feeds have no
+  price.</p>
+{% if card %}
+{% include "_target_card.html" %}
+<p class="note">Prices are staged in this book. Nothing is pushed until you say so on the review sheet.</p>
+{% else %}
+<p class="danger">The target card for this book could not be made, so nothing can be staged from this page.</p>
+{% endif %}
+
+<section class="card">
+  <table class="sp-table" id="sp-table">
+    <thead><tr><th>Store</th><th>Now</th><th>New price</th><th>Currency</th><th>A sale grants</th><th></th></tr></thead>
+    <tbody id="sp-rows"></tbody>
+  </table>
+  <p id="sp-error" class="danger" hidden></p>
+  <p class="mono"><a class="hash" id="sp-review" href="/review/{{ archive }}/{{ book }}">Review and push the staged batch →</a></p>
+</section>
+
+<style>
+  .sp-table { width: 100%; border-collapse: collapse; }
+  .sp-table th, .sp-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .sp-table input.sp-amount { width: 7em; }
+  .sp-table input.sp-cur { width: 4.5em; text-transform: uppercase; }
+  .sp-rights label { margin-right: 8px; white-space: nowrap; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.SP = {archive: {{ archive | tojson }}, book: {{ book | tojson }},
+  target: {{ (card.fingerprint if card else "") | tojson }}};</script>
+<script src="{{ static('store_prices.js') }}"></script>
+{% endblock %}
