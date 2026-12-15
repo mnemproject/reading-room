@@ -365,7 +365,10 @@ def _when(rec: dict, name: str) -> datetime:
         t = None
     if t is None or t.tzinfo is None:
         raise UpdateError(f"the release record names no valid {name} ({raw!r})")
-    return t.astimezone(timezone.utc)
+    try:
+        return t.astimezone(timezone.utc)
+    except OverflowError:                 # 9999-12-31T23:59:59-14:00 does not fit in UTC
+        raise UpdateError(f"the release record names no valid {name} ({raw!r})") from None
 
 
 def released_at(rec: dict) -> datetime:

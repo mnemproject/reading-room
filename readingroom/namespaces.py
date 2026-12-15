@@ -148,6 +148,7 @@ class NamespaceService:
                  identity: Optional[Callable[[str], Any]] = None,
                  states: Any = None, address: Optional[Callable[[str], Optional[str]]] = None,
                  grants: Optional[Callable[[str], list]] = None,
+                 grants_pending: Optional[Callable[[str], bool]] = None,
                  services: Optional[Callable[[str], list]] = None) -> None:
         # `holdings(archive)` is BookService.holdings; `chain(archive)` is BookService.namespace_reader —
         # `(reader, None)` or `(None, why)`. Both injected so the logic runs against the archivist's chain double.
@@ -159,6 +160,9 @@ class NamespaceService:
         # `grants(archive)` is JoinService.invite_grants: the checked rows an invite brought. A `namespace` row names a
         # namespace channel this address was seated on, so it shows on the home before a book in it is held.
         self._grants = grants
+        # `grants_pending(archive)` is JoinService.invite_grants_pending: True only while the grant rows still come from the
+        # accepted Packet 2. Without it nothing is `invited`: no promise is made on a guess.
+        self._grants_pending = grants_pending
         # `services(archive)` is MailboxService.delivered_services: the service copies in my principal book (design §4).
         # Shown only under a code book I hold an ACTANT seat over, on the book or on a namespace above it.
         self._services = services
@@ -457,11 +461,14 @@ class NamespaceService:
         for n in nodes.values():
             c = n.get("channel")
             n.update(seats(c, above(c) if c else []))
-            if c in grant_seat and not n.get("seat_known") and grant_seat[c] in ("actant", "listener"):
-                # the chain's member sets were not read for it: the invite's grant says what it was MEANT to seat, which
-                # is a claim, not a seat. It is kept apart (`invited_as`) and grants nothing: no seat, no write, no
-                # seating (`may_of`); the chain's member sets are the only proof of a seat.
-                n.update(invited_as=grant_seat[c])
+            if c in grant_seat and grant_seat[c] in ("actant", "listener"):
+                # what the invite's grant says it was MEANT to seat: a claim, not a seat. It is always kept apart
+                # (`granted_as`) and grants nothing: no seat, no write, no seating (`may_of`); the chain's member sets
+                # are the only proof of a seat. Only `home_groups`' `invited` list and `your_folder` read it.
+                n.update(granted_as=grant_seat[c])
+                if not n.get("seat_known"):
+                    # the chain's member sets were not read for it: shown in `unconfirmed` (unchanged)
+                    n.update(invited_as=grant_seat[c])
         return {"nodes": nodes, "source": source, "note": note, "unread": unread,
                 "failed": {str(k): v for k, v in failed.items()},
                 "anc": anc, "parent": parent, "members": members, "address": address, "svc_ok": svc_ok,
@@ -715,6 +722,16 @@ class NamespaceService:
                             " The chain was not read here, so nothing is hidden and nothing is listed.")),
                 }
 
+    def _invites_pending(self, archive: str) -> bool:
+        """Whether the invite's grants are still the accepted Packet 2's (see `JoinService.invite_grants_pending`). A read
+        that fails, or no reader, is False."""
+        if self._grants_pending is None:
+            return False
+        try:
+            return self._grants_pending(archive) is True
+        except Exception:  # noqa: BLE001 — no answer, no promise
+            return False
+
     def home_groups(self, archive: str, holdings: dict, starred: Optional[Any] = None) -> dict:
         """THE HOME: the namespaces the person is SEATED in, starred first (namespaces-and-services design §1, §3).
 
@@ -730,7 +747,8 @@ class NamespaceService:
 
         When the chain could not be read, seats are unknown: nothing is listed as the person's own. The namespaces a
         record places a held book in, and those an invite named, come back as `unconfirmed` (no seat claimed, no star).
-        Returns `{groups, unconfirmed, other, unread, source, note, address, starred_known}`."""
+        Returns `{groups, unconfirmed, invited, other, unread, source, note, address, starred_known}`; `invited` is
+        additive (granted-but-unseated namespaces, see below)."""
         tree = self._tree(archive, holdings)
         hidden = self._hidden(archive, tree)
         nodes = tree["nodes"]
@@ -781,6 +799,16 @@ class NamespaceService:
                                                               key=lambda r: str(r.get("label") or "")), memo)})
         unconfirmed.sort(key=lambda g: g["path"].lower())
         unc = {u["path"] for u in unconfirmed}
+        # INVITED: namespaces an invite's grant names that the person holds no seat on, WHATEVER the chain's member sets
+        # said, and ONLY while the grants are the accepted Packet 2's (`_invites_pending`: once register kept them, a
+        # removed seat cannot be told from one not given yet). The window "joined, invite names the folder, seat not given yet"). Additive: it changes no other list
+        # (`unconfirmed`, `other` and the groups are exactly as before) and claims nothing; `seat_known` says whether the
+        # chain was asked, so a reader can tell "asked, and no seat" from "not asked".
+        invited = [] if not self._invites_pending(archive) else [{"path": path, "name": n["name"], "channel": n.get("channel"), "granted_as": n["granted_as"],
+                    "seat": n.get("seat"), "seat_known": bool(n.get("seat_known"))}
+                   for path, n in sorted(nodes.items(), key=lambda kv: kv[0].lower())
+                   if n.get("granted_as") and path not in listed and path != "/" + UNSORTED
+                   and self._inside(nodes, path, hidden[1]) is None]
         other, placed = [], set()
         for path, n in nodes.items():
             if path in listed or path in unc or any(path.startswith(p.rstrip("/") + "/") for p in listed):
@@ -796,7 +824,7 @@ class NamespaceService:
             if u.get("uuid") in rows:
                 row = {k: v for k, v in rows[u["uuid"]].items() if not k.startswith("_")}
                 unread.append(dict(self._with_services(archive, tree, [row], memo)[0], why=u.get("why")))
-        return {"groups": groups, "unconfirmed": unconfirmed, "other": other, "unread": unread, "source": tree["source"], "note": tree["note"],
+        return {"groups": groups, "unconfirmed": unconfirmed, "invited": invited, "other": other, "unread": unread, "source": tree["source"], "note": tree["note"],
                 "address": tree.get("address"), "starred_known": starred is not None}
 
     def writes_somewhere(self, archive: str, holdings: Optional[dict] = None) -> Optional[bool]:

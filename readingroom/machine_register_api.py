@@ -5,7 +5,10 @@
                                                       and `can_activate`. A read: it changes nothing.
     POST /api/archives/<a>/machine/mint               `{name, click: true}`: mints this machine's key into the operator
                                                       vault. Returns the public facts only (never a key or words).
-    POST /api/archives/<a>/machine/register/plan      `{name?}`: STAGES the bundle in the principal book and returns the
+    POST /api/archives/<a>/machine/register/describe  `{good_at}`: MC3, a pure check of the optional description with
+                                                      mnem-core's own wall; returns exactly the text that would be sent.
+                                                      Reads and writes nothing (so it needs no confirmation token).
+    POST /api/archives/<a>/machine/register/plan      `{name?, good_at?}`: STAGES the bundle in the principal book and returns the
                                                       sheet with its digest. Signs nothing on the chain.
     POST /api/archives/<a>/machine/register/confirm   `{digest}`: the person's yes: pushes exactly the staged bundle and
                                                       files ONE request, signed with the root (a chain write; same-origin)
@@ -14,7 +17,7 @@
                                                       identity (once). The GET above never switches anything.
     POST /api/archives/<a>/machine/retire             `{click: true}`: retires a machine identity never registered (or refused)
 
-Every POST needs `X-Mnem-Confirm`, a token the server puts only in the rendered page `/me/<a>` (30 minutes; `confirm`
+Every POST but `describe` needs `X-Mnem-Confirm`, a token the server puts only in the rendered page `/me/<a>` (30 minutes; `confirm`
 consumes it); `confirm` also needs `X-Mnem-Target`, the sheet's `target_fingerprint` (the target-card rule).
 """
 from __future__ import annotations
@@ -24,7 +27,7 @@ from typing import Optional
 from fastapi import Body, FastAPI, Header
 from fastapi.responses import JSONResponse
 
-from .machine_register import MachineRegisterError, MachineRegisterService, MachineRegisterStale
+from .machine_register import describe, MachineRegisterError, MachineRegisterService, MachineRegisterStale
 from .session import JoinError
 
 
@@ -62,13 +65,18 @@ def mount_machine_register(app: FastAPI, svc: MachineRegisterService) -> None:
         except JoinError as e:
             return _err(e)
 
+    @app.post("/api/archives/{archive}/machine/register/describe")
+    def reg_describe(archive: str, b: Optional[dict] = Body(default=None)):
+        """MC3: check a description and show exactly what would be sent. Pure: reads nothing, writes nothing."""
+        return describe((b or {}).get("good_at"))
+
     @app.post("/api/archives/{archive}/machine/register/plan")
     def reg_plan(archive: str, b: Optional[dict] = Body(default=None),
                  x_mnem_confirm: Optional[str] = Header(default=None)):
         if (bad := _guard(svc, archive, x_mnem_confirm)) is not None:
             return bad
         try:
-            return svc.plan(archive, (b or {}).get("name"))
+            return svc.plan(archive, (b or {}).get("name"), (b or {}).get("good_at"))
         except JoinError as e:
             return _err(e)
 

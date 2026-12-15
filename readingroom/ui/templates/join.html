@@ -6,6 +6,82 @@
 before anything is done. Your keys never leave this computer; the custodian reviews your request and seats you.</p>
 
 <div id="wizard">
+  <!-- 0 · RESTORE FIRST. A person with an identity already (a handover to a new machine, a lost laptop) is not made to
+       find an invite: the words (12 classic, 24 post-quantum) or the encrypted backup file come first, then the archive. -->
+  <section id="restore-first" class="join-section">
+    <h2>Restore</h2>
+    <p class="sub">Already have an identity? Bring it back first, three ways: from a handover package, from your encrypted backup
+      file, or from your recovery words. Only after that, if you have none, make a new one (below).</p>
+    <button type="button" id="restore-open" class="secondary" aria-controls="restore" aria-expanded="false">Restore my identity (handover package, backup file or words)</button>
+    <p class="note">Brings back the identity you wrote down or saved. It asks for the archive afterwards; no invite is needed.</p>
+    <div id="restore" class="restore-box" hidden>
+        <h3>Bring back your identity</h3>
+        <p class="sub">Bring back an identity you already have on this archive, from the recovery words you wrote
+          down or the encrypted backup file you saved. The room checks the chain seats that address, puts the identity in your operator vault, and
+          collects your book keys from your principal book. If the archive does not seat it, you can send a
+          join request with the same words instead. The words go only to this room, on this computer.</p>
+        <form id="restore-form" autocomplete="off">
+          <label class="mono" id="restore-door-package"><input type="radio" name="from" value="package"> my handover package
+            <span class="note">(the file from "Hand over to a new machine")</span></label>
+          <label class="mono"><input type="radio" name="from" value="file"> my encrypted backup file</label>
+          <label class="mono"><input type="radio" name="from" value="words" checked> my recovery words (12 or 24)</label>
+          <div id="restore-package" hidden>
+            <label class="mono" for="package-file">the package file</label>
+            <input id="package-file" type="file" name="package_file" accept=".json,application/json">
+            <label class="mono" for="package-passphrase">the package's passphrase</label>
+            <input id="package-passphrase" type="password" name="package_passphrase" placeholder="the passphrase you chose" autocomplete="off">
+            <button type="button" id="package-open" class="secondary">Open the package</button>
+            <p class="note">The passphrase you chose when you handed over. It goes only to this room, on this computer; nothing is sent to anyone
+              else, and no AI session sees it. The package opens before you have any identity here.</p>
+            <div id="package-finding" class="warn-panel" role="alert" hidden></div>
+            <p id="package-note" class="note" role="status" hidden></p>
+            <dl id="package-manifest" class="mono" hidden></dl>
+            <label id="package-archive-row" class="mono" hidden>which archive to restore on
+              <select id="package-archive" name="package_archive"></select></label>
+            <p class="note" id="package-next" hidden>Check this is yours, then press Restore: the room brings the identity back from the
+              encrypted backup inside, asks the chain, and marks this package used. Only the archive's intake URL is filled in from the package.</p>
+            <label id="package-backup-row" class="mono" for="package-backup-password" hidden>the backup file inside has its own password
+              <input id="package-backup-password" type="password" name="package_backup_password" autocomplete="off"></label>
+          </div>
+          <div id="restore-words">
+            <textarea name="words" rows="3" class="mono" spellcheck="false" autocapitalize="off"
+                      placeholder="your recovery words, in order — 12 or 24"></textarea>
+          </div>
+          <div id="restore-file" hidden>
+            <input type="file" name="file" accept=".json,application/json">
+            <input type="password" name="file_password" placeholder="the file's password" autocomplete="current-password">
+            <p class="note">The file is opened here in your browser; the password is not sent anywhere.</p>
+          </div>
+          <label class="mono">the archive's intake URL
+            <input name="intake_url" class="mono" placeholder="https://join.example.net/join/archive"
+                   autocomplete="off">
+          </label>
+          <p class="note">Paste the archive's intake URL <strong>without</strong> the invite token. A restore needs
+            no invite: your seat already exists. If you paste an invite link by mistake, the token is dropped before
+            anything is sent. Leave this empty only if you picked an archive this room already holds.</p>
+          <label id="restore-alias-row" class="mono" hidden>a name for this archive on this machine (lowercase letters, digits and hyphens)
+            <input id="restore-alias" class="mono" placeholder="e.g. family-archive" autocomplete="off">
+          </label>
+          <input name="label" placeholder="label for this identity (e.g. my-laptop)">
+          <button>Restore</button>
+        </form>
+        <div id="restore-unseated" hidden>
+          <p class="sub" id="restore-unseated-msg"></p>
+          <p class="note">This sends an ordinary join request with the same keys. The invite token was left out of the link, so
+            if this archive takes joins by invite only, paste the invite link again where the join request is sent (step 1).</p>
+          <button id="restore-join" class="secondary">Send a join request with these words</button>
+        </div>
+    </div>
+  </section>
+
+  <!-- RESTORE IS FIRST, A NEW IDENTITY SECOND (machine-agents design §6.3, HO1). Minting itself still happens
+       after the archive is chosen; this section only says so, in order. -->
+  <section id="new-identity-second" class="join-section">
+    <h2>Or make a new identity</h2>
+    <p class="note">If you have no identity to restore, make a new one: choose the archive below, then “Mint a new identity on <your archive>”.
+      It is minted on this computer and you are asked to back it up.</p>
+  </section>
+
   <!-- 1 · WHICH ARCHIVE. THE NAME COMES FROM THE LINK (docs/archive-name-build-plan.md): the archive is held under
        the name its intake gives it, which is also its permalink host <name>.local. Nobody types it. -->
   <section id="pick-archive" class="join-section">
@@ -13,6 +89,15 @@ before anything is done. Your keys never leave this computer; the custodian revi
     <label class="mono">a new archive — paste its intake URL, or the invite link your custodian sent
       <input id="link" class="mono" placeholder="https://join.example.net/join/archive?invite=…" autocomplete="off">
     </label>
+    <div id="link-help" class="note">
+      <p>An <strong>intake URL</strong> is the address where an archive takes join requests. An <strong>invite link</strong>
+        is that address plus a one-use token, made for you by the archive's custodian.</p>
+      <p>Get it from the custodian: in their console, <em>Add seat / invite</em>. It looks like
+        <code>https://&lt;the archive's intake&gt;/join/archive?invite=…</code>. An invite-only archive needs the
+        invite link, not the bare intake URL.</p>
+      <p>What happens next: you choose who you join as (an identity you hold, or a new one), then send the request;
+        the custodian approves the seat.</p>
+    </div>
     <label id="alias-row" class="mono" hidden>a name for this one on this machine (lowercase letters, digits and hyphens)
       <input id="alias" class="mono" placeholder="e.g. family-archive" autocomplete="off">
     </label>
@@ -53,35 +138,6 @@ before anything is done. Your keys never leave this computer; the custodian revi
     <div id="invite-brings" class="invite-brings" aria-live="polite" hidden></div>
     <p id="will-happen" class="will-happen" aria-live="polite"></p>
     <button id="go">Continue</button>
-    <!-- reached through “From my recovery words, or my encrypted backup file”, then Continue -->
-    <div id="restore" class="restore-box" hidden>
-        <h3>Bring back your identity</h3>
-        <p class="sub">Bring back an identity you already have on this archive, from the recovery words you wrote
-          down or the encrypted backup file you saved. The room checks the chain seats that address, puts the identity in your operator vault, and
-          collects your book keys from your principal book. If the archive does not seat it, you can send a
-          join request with the same words instead. The words go only to this room, on this computer.</p>
-        <form id="restore-form" autocomplete="off">
-          <label class="mono"><input type="radio" name="from" value="words" checked> my recovery words (12 or 24)</label>
-          <label class="mono"><input type="radio" name="from" value="file"> my encrypted backup file</label>
-          <div id="restore-words">
-            <textarea name="words" rows="3" class="mono" spellcheck="false" autocapitalize="off"
-                      placeholder="your recovery words, in order — 12 or 24"></textarea>
-          </div>
-          <div id="restore-file" hidden>
-            <input type="file" name="file" accept=".json,application/json">
-            <input type="password" name="file_password" placeholder="the file's password" autocomplete="current-password">
-            <p class="note">The file is opened here in your browser; the password is not sent anywhere.</p>
-          </div>
-          <input name="intake_url" class="mono" placeholder="the archive's link (needed if this machine has never joined it)"
-                 autocomplete="off">
-          <input name="label" placeholder="label for this identity (e.g. my-laptop)">
-          <button>Restore</button>
-        </form>
-        <div id="restore-unseated" hidden>
-          <p class="sub" id="restore-unseated-msg"></p>
-          <button id="restore-join" class="secondary">Send a join request with these words</button>
-        </div>
-    </div>
   </section>
 
   <!-- 3 · the join itself, for exactly the identity named in this banner -->
@@ -93,6 +149,11 @@ before anything is done. Your keys never leave this computer; the custodian revi
       <p class="sub">Mint your identity on this machine, then back it up (your 24 words, or an encrypted file).</p>
       <!-- ONE FIELD (actants design §6, Q11): the machine's nickname. No name and no email at the join: your custodian
            entered your details when they created you. The nickname names THIS MACHINE, never you. -->
+      <p class="note mono" id="build-line"></p>
+      <div id="build-warn" class="warn-panel" hidden>
+        <p id="build-warn-msg"></p>
+        <label class="note"><input type="checkbox" id="build-warn-ok"> Mint anyway: I know this build may be out of date.</label>
+      </div>
       <form id="mint-form" class="mint-form">
         <div class="mint-field">
           <label for="mint-name">This machine's nickname</label>
@@ -136,6 +197,11 @@ before anything is done. Your keys never leave this computer; the custodian revi
         <p class="sub danger-note"><strong>Paper only.</strong> Do not take a screenshot or a photo of these words, and do
           not paste or type them into a chat, an email, a note app or a password field anywhere. A copy anywhere but your
           paper is a copy someone else can read.</p>
+        <p class="sub danger-note" id="words-leak">If these words were ever shown in a screenshot, a chat or a photo,
+          don't use this identity: mint a new one before it is seated.</p>
+        <!-- THE PAPER BLOCK: which identity these words belong to, to be copied onto the same paper. Filled from the
+             mint's answer and the clock, in the page only; never logged, stored, put in a URL or sent anywhere. -->
+        <div id="words-paper" class="mono words-paper" aria-label="write this on the paper too"></div>
         <ol id="words-list" class="mono words-grid"></ol>
         <button type="button" id="words-written">I've written them down</button>
       </div>
@@ -190,6 +256,14 @@ before anything is done. Your keys never leave this computer; the custodian revi
       <form id="deposit-form">
         <input name="intake_url" class="mono" placeholder="https://join.example.net/join/archive?invite=…" required
                autocomplete="off">
+        <div id="declared-name-box" style="margin:14px 0;padding:12px 14px;border:2px solid var(--line-strong);border-radius:6px">
+          <label for="deposit-full-name" style="display:block;font-weight:600;font-size:1.05em">Your name, exactly as it is written in the custodian console</label>
+          <p class="note" style="margin:6px 0 8px">If your custodian made a place for you in the directory first (a <b>named invite</b>), type your
+            name <b>exactly as it appears on your person in the custodian console</b>: same spelling, same spaces. The custodian
+            checks it against theirs, and a different name is refused. Leave it empty only for an ordinary invite.</p>
+          <input id="deposit-full-name" name="full_name" placeholder="your name as in the custodian console"
+                 autocomplete="off" maxlength="120" style="width:100%;font-size:1.05em">
+        </div>
         <button>Send join request</button>
         <details>
           <summary class="mono">the link didn't carry it</summary>
@@ -205,6 +279,7 @@ before anything is done. Your keys never leave this computer; the custodian revi
     <div id="step-waiting" hidden>
       <h2>Waiting for the custodian</h2>
       <p class="sub">Request <span id="req-uuid" class="mono"></span> is with the custodian.</p>
+      <p id="seat-progress" class="note" aria-live="polite" hidden></p>
       <button id="poll">Poll now</button>
     </div>
 
@@ -245,7 +320,8 @@ before anything is done. Your keys never leave this computer; the custodian revi
     </div>
   </section>
 
+  <p id="join-notice" class="mono sub" role="status" hidden></p>
   <p id="join-error" class="mono" style="color: var(--danger)" hidden></p>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ static('keyfile.js') }}"></script><script src="{{ static('join.js') }}"></script>{% endblock %}
+{% block scripts %}<script src="{{ static('keyfile.js') }}"></script><script src="{{ static('restore_first.js') }}"></script><script src="{{ static('handover_open.js') }}"></script><script src="{{ static('seat_words.js') }}"></script><script src="{{ static('join.js') }}"></script>{% endblock %}

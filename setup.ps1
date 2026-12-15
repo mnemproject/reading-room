@@ -89,5 +89,8 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
+& (Join-Path $PSScriptRoot ".venv\Scripts\readingroom.exe") build-check   # one line about this build's age; never fails the setup
+$global:LASTEXITCODE = 0
+
 Say "Ready. Start the Reading Room with:"
 Write-Host "    .venv\Scripts\readingroom.exe serve        # -> http://127.0.0.1:8377"

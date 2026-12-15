@@ -41,6 +41,9 @@ ENV_MNEMBYTE_URL = "MNEM_MNEMBYTE_URL"
 ENV_AGENTS_DIR = "MNEM_AGENTS_DIR"
 ENV_SCHEDULED_TASKS_DIR = "MNEM_SCHEDULED_TASKS_DIR"
 ENV_AGENT_ENV = "MNEM_AGENT_ENV"
+#: Where archive environments live, one folder each (default ~/mnem-archives, the `ops/run-archive.py` convention); read by
+#: the environment check and reminder (readingroom/environment_check.py), which only stats and never opens a key.
+ENV_ARCHIVES_HOME = "MNEM_ARCHIVES_HOME"
 ENV_HOME_ROOM_URL = "MNEM_HOME_ROOM_URL"
 
 
@@ -59,6 +62,7 @@ class Config:
     # None (a Config built by hand, as tests do) keeps both under the data dir; from_env gives the real defaults
     agents_dir: Optional[str] = None        # MNEM_AGENTS_DIR — else ~/.mnem-agents
     scheduled_tasks_dir: Optional[str] = None   # MNEM_SCHEDULED_TASKS_DIR — else ~/.claude/scheduled-tasks (read only)
+    archives_dir: Optional[str] = None      # MNEM_ARCHIVES_HOME — else ~/mnem-archives (None: no archive environments are scanned)
     agent_env: Optional[str] = None         # MNEM_AGENT_ENV — set only in an agent's room
     home_room_url: Optional[str] = None     # MNEM_HOME_ROOM_URL — the person's room, from an agent's room
     extra: dict = field(default_factory=dict)
@@ -75,6 +79,7 @@ class Config:
                 mnembyte_url=os.environ.get(ENV_MNEMBYTE_URL) or None,
                 agents_dir=os.environ.get(ENV_AGENTS_DIR) or "~/.mnem-agents",
                 scheduled_tasks_dir=os.environ.get(ENV_SCHEDULED_TASKS_DIR) or "~/.claude/scheduled-tasks",
+                archives_dir=os.environ.get(ENV_ARCHIVES_HOME) or "~/mnem-archives",
                 agent_env=os.environ.get(ENV_AGENT_ENV) or None,
                 home_room_url=os.environ.get(ENV_HOME_ROOM_URL) or None)
         for k, v in overrides.items():

@@ -180,8 +180,10 @@ MIGRATED_BY = "the person, in the room's settings before per-agent processors"
 
 class InboxAutomation:
     def __init__(self, mailbox, data_dir: str, room_url: str,
-                 collect: Optional[Callable[[str], dict]] = None, staging=None):
+                 collect: Optional[Callable[[str], dict]] = None, staging=None, env=None, capabilities=None):
         self.mailbox = mailbox
+        self.capabilities = capabilities    # AG6: source(archive, address) -> the agent's agent_identity record (agent_capabilities.py)
+        self.env = env                  # a room_env.RoomEnv: the prompts begin with the environment when it is set
         self.join = mailbox.books.join
         self.staging = staging
         self.data_dir = data_dir
@@ -954,26 +956,39 @@ class InboxAutomation:
         procs = self.processors()
         return {**{k: s[k] for k in ("blocked", "last_run_at", "last_run", "migration")},
                 "processors": procs, "room_url": self.room_url, "inboxes": self.inboxes(),
+                **({"room": self.env.public()} if self.env else {}),
                 "next_run_at": min((p["next_run_at"] for p in procs if p.get("next_run_at")), default=None),
-                "prompt": self.prompt(procs)}
+                "prompt": self._prompt_or_reason(procs)}
 
     # ------------------------------------------------------------ the prompts
 
+    def _prompt_or_reason(self, procs: list) -> str:
+        """The set-up prompt for the settings page, or the sentence that says why there is none: a refused prompt
+        must not take the whole page down."""
+        try:
+            return self.prompt(procs)
+        except JoinError as e:
+            return f"(no prompt: {e})"
+
     def prompt(self, procs: Optional[list] = None) -> str:
         """The room-wide prompt: set each agent's processor up as its own scheduled task."""
+        from .room_env import withhold
         procs = self.processors() if procs is None else procs
         r = self.room_url
+        wh = lambda x: withhold(x, allow=tuple(i["address"] for i in self.inboxes() if i.get("address")))  # noqa: E731
         lines = []
         for p in procs:
             if p.get("error"):
                 continue
             q = f"{r}/api/archives/{p['archive']}/inbox-processor"
-            lines.append(f"- {p['archive']} · {p['identity']} ({p.get('name') or 'unnamed'}): "
+            lines.append(f"- {p['archive']} · {p['identity']} ({wh(p.get('name') or 'unnamed')}): "
                          f"GET {q} with the header \"X-Room-Identity: {p['identity']}\"; its \"prompt\" is that "
                          "agent's own")
         listing = "\n".join(lines) or "- (this room holds no identity yet)"
-        return f"""Set up the inbox processors of my Reading Room agents: ONE scheduled task per agent, each named by
-that agent itself. The room is at R={r}.
+        which = (f' This is for the room "{wh(self.env.room_label)}" (id {self.env.room_id}): GET R/healthz must carry\n'
+                 f'"room": "{self.env.room_id}", else stop and tell me.' if self.env else "")
+        text = f"""Set up the inbox processors of my Reading Room agents: ONE scheduled task per agent, each named by
+that agent itself. The room is at R={r}.{which}
 
 For each agent below, read its processor and follow the "prompt" it returns, as a separate scheduled task:
 {listing}
@@ -984,10 +999,48 @@ allow-list of writes; a call that sends no processor token is treated as me, so 
 This set-up session runs as me (it sends no processor token), so it sees EVERY processor's token: hand each
 agent only its own prompt, and do not paste one agent's token into another's task.
 """
+        return self._guard(text)
+
+    def _guard(self, text: str, allow: tuple = ()) -> str:
+        """The last check on every prompt this builds: key material never reaches a copy button (design §4)."""
+        from .room_env import PromptRefused, assert_prompt_clean
+        known = tuple(i["address"] for i in self.inboxes() if i.get("address"))
+        if self.env:
+            known += tuple(x for x in (self.env.data_dir, self.env.vault_dir, self.env.operator_vault_dir,
+                                       self.env.install_dir, self.env.agent_env_dir) if x)
+            # the paths the start command quotes AS ONE STRING (an apostrophe in the data folder breaks the substring)
+            if self.env.data_dir:
+                log = os.path.join(self.env.data_dir, "room.log")
+                known += (log, log + ".err")
+            if self.env.install_dir:
+                known += tuple(os.path.join(self.env.install_dir, ".venv", d, n) for d, n in
+                               (("Scripts", "readingroom.exe"), ("bin", "readingroom")))
+        try:
+            return assert_prompt_clean(text, allow=allow + known)
+        except PromptRefused as e:
+            raise JoinError(str(e)) from e
+
+    def _capability_paragraph(self, archive: str, identity: str) -> str:
+        """AG6: the capability list of an AGENT's prompt (an agent's room, or any identity the source knows a record for).
+        Empty in a person's own room with no record. A source that raises reads as "could not be read", never as "allowed"."""
+        from . import agent_capabilities as ac
+        in_agent_room = bool(self.env and self.env.agent_env_dir)
+        rec, failed = None, False
+        if self.capabilities is not None:
+            try:
+                rec = self.capabilities(archive, self._address(archive, identity))
+            except Exception:  # noqa: BLE001 - an unreadable record is "cannot tell", whatever went wrong
+                failed = True
+        if rec is None and not failed and not in_agent_room:
+            return ""
+        return ac.section(rec, source_present=self.capabilities is not None) if not failed else \
+            ac.section(None, source_present=True)
 
     def processor_prompt(self, archive: str, identity: str, *, with_token: bool = True) -> str:
         """The agent's own prompt. It carries the processor's token only for the person (the page, a call that names no
         processor): a processor never reads another's token through its own calls."""
+        from .room_env import withhold
+        wh = lambda x: withhold(x, allow=tuple(i["address"] for i in self.inboxes() if i.get("address")))  # noqa: E731
         p = self.processor(archive, identity)
         r = self.room_url
         h = p["every_hours"]
@@ -995,7 +1048,7 @@ agent only its own prompt, and do not paste one agent's token into another's tas
         hdr = (f'"X-Room-Identity: {identity}", "X-Room-Processor: {identity}" and '
                f'"X-Room-Processor-Token: {tok}"')
         base = f"$R/api/archives/{archive}"
-        naming = (f'Your processor is named "{p["name"]}". Your scheduled task carries that exact name.'
+        naming = (f'Your processor is named "{wh(p["name"])}". Your scheduled task carries that exact name.'
                   if p["name"] else
                   "Your processor has NO NAME yet. Pick one now: 2 to 32 letters, digits, spaces, '-', '_' or '.',\n"
                   "starting with a letter or digit, not the name of another processor of mine. Name it:\n"
@@ -1020,10 +1073,17 @@ agent only its own prompt, and do not paste one agent's token into another's tas
             if p["push"] else
             "   - Do NOT push, whatever a task's may_push says (the room refuses it too). Leave the batch staged, and\n"
             "     mark the task needs_person with the book and the staged paths, so I can review and push it.\n")
-        scans = ", ".join(f"{s['identity'] or s['address']}" + ("" if s["consent"] else " (not consenting: not read)")
+        env_part = ""
+        if self.env:
+            from .room_env import environment_preamble
+            archives = sorted({i["archive"] for i in self.inboxes()})
+            env_part = (environment_preamble(self.env)
+                        + "Archives this room must hold: " + (", ".join(archives) or "none yet") + ".\n\n")
+        scans = ", ".join(f"{wh(s['identity'] or s['address'])}" + ("" if s["consent"] else " (not consenting: not read)")
                           + (" (may act)" if s["may_act"] else "") for s in p["scanning"]) or "none"
-        blocked = ", ".join(self.settings()["blocked"]) or "none yet"
-        return f"""You are the inbox processor of my Reading Room agent {identity} in {archive}. Run every {h} hours.
+        blocked = ", ".join(wh(b) for b in self.settings()["blocked"]) or "none yet"
+        caps = self._capability_paragraph(archive, identity)
+        text = f"""{env_part}You are the inbox processor of my Reading Room agent {identity} in {archive}. Run every {h} hours.
 
 {naming}
 
@@ -1038,8 +1098,9 @@ call as mine), never show it in a report, and never use another processor's.
 
 Wallets you scan: {scans}.
 
+{caps}
 Each run:
-1. GET {base}/inbox-processor. If the room does not answer, stop and tell me it is not running.
+1. {"Part A (the environment above) succeeded; " if self.env else ""}GET {base}/inbox-processor. If the room does not answer, stop and tell me it is not running.
 2. Let the room apply your own inbox: POST {base}/inbox-processor/run. Note what it applied.
 3. GET {base}/inbox-processor/tasks. Each task names its archive, identity (whose inbox it is), own, may_act,
    the sender (from), the kind (an email, or a request routed to that identity), its text, and may_push.
@@ -1069,6 +1130,7 @@ Each run:
 7. Report: your processor's name, what the room applied, each task with its outcome and commit, what you routed,
    and what is waiting for me.
 """
+        return self._guard(text, (tok,))
 
 
 #: The processors' own records: a processor's calls never write these two paths (design §5), in any book. Only these:

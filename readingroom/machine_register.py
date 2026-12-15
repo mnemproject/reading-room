@@ -50,12 +50,17 @@ NO_BACKUP = (f"none kept: a machine identity is {NO_BACKUP_NOTE}; it is retired 
              "(organization plan O16)")
 DIGEST_FIELDS = ("archive", "flow", "identity", "address", "machine_root", "target_fingerprint", "machine", "machine_identity", "machine_address",
                  "fingerprint", "holds_root", "main", "principal_book", "staged", "actions", "kind", "target",
-                 "params")
+                 "params", "good_at")
 _OPEN = {None, "", "pending", "in_progress", "routed", "answered"}
 _REFUSED = {"rejected", "closed", "failed"}
 _LOCKS: dict = {}
 _LOCKS_GUARD = threading.Lock()
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
+DESCRIPTION_LIMIT = getattr(dm, "DESCRIPTION_CHARS", 280)
+DESCRIPTION_NOTE = ("optional: in your own words, what this machine is good at (for example testing, high-end graphics, "
+                    "coding, front end, game development). It is your claim, not a measurement: no numbers, no "
+                    "specs, no operating system or model names, no host names or addresses. Exactly this text is "
+                    "sent, and only when you confirm the sheet.")
 
 
 class PageTokens:
@@ -100,6 +105,46 @@ class MachineRegisterStale(MachineRegisterError):
 def digest_of(sheet: dict) -> str:
     body = {k: sheet.get(k) for k in DIGEST_FIELDS}
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def sends_text(desc: Optional[str]) -> str:
+    """What the sheet says is sent: identity fields, plus the person's own description only when they wrote one."""
+    base = ("the machine's name, its address with its own signature, this machine ID's per-chain fingerprint, and "
+            "that the root is on it")
+    if desc is None:
+        return f"identity fields only: {base}. No OS, model or other specs are sent."
+    return f"identity fields: {base}; and the description you wrote, exactly as shown. No OS, model or other specs are sent."
+
+
+def describe(text: Any) -> dict:
+    """MC3: the check of a machine's free-text description, and the PREVIEW of exactly what would be sent. Pure: it reads
+    nothing, signs nothing and writes nothing. The wall is mnem-core's own (`directory_machine.description_refusal`, the
+    one the archivist applies to the same text, MC1/MC2): it is NOT reimplemented here, so the room and the custodian can
+    never disagree about what is refused. A blank or absent description is no description (the field is optional); any
+    other text is checked VERBATIM (the room never trims, rewrites or adds to it) and `text` is returned unchanged."""
+    out = {"limit": DESCRIPTION_LIMIT, "ok": True, "text": None, "refusal": None, "sent": False,
+           "note": DESCRIPTION_NOTE}
+    if text is None or (isinstance(text, str) and not text.strip()):
+        return out
+    check = getattr(dm, "description_refusal", None)
+    if check is None:
+        out.update(ok=False, refusal="this room's mnem-core is too old to check a description (it needs 0.22 or newer): "
+                                     "nothing can be sent; leave the field empty or update the room")
+        return out
+    why = check(text)
+    if why:
+        out.update(ok=False, refusal=str(why))
+        return out
+    out.update(text=text, sent=True)
+    return out
+
+
+def clean_description(text: Any) -> Optional[str]:
+    """The text to send (verbatim), None for no description; MachineRegisterError, with core's reason, when it is refused."""
+    d = describe(text)
+    if not d["ok"]:
+        raise MachineRegisterError(f"machine description: {d['refusal']} Nothing was signed or staged.")
+    return d["text"]
 
 
 def clean_name(name: Any) -> str:
@@ -392,8 +437,9 @@ class MachineRegisterService:
             return _LOCKS.setdefault(archive, threading.Lock())
 
     # -- the plan ---------------------------------------------------------------------------------------------
-    def plan(self, archive: str, name: Any = None) -> dict:
+    def plan(self, archive: str, name: Any = None, good_at: Any = None) -> dict:
         root_ident, root = self._root(archive)
+        desc = clean_description(good_at)         # refused before anything is read, signed or staged
         mid = self.machine_identity(archive)
         if not mid:
             raise MachineRegisterError("this machine has no machine identity yet: mint one first (your click). "
@@ -416,6 +462,10 @@ class MachineRegisterService:
         here = [r for r in mine if r.get("fingerprint") == fp and r.get("status", "active") == "active"]
         if here:
             flow, machine = "add", here[0]["machine"]
+            if desc is not None:
+                raise MachineRegisterError("this machine is already registered, so a description is not part of "
+                                           "adding an address: ask your custodian to change the description of a "
+                                           "listed machine. Nothing was signed or staged.")
         else:
             machine = clean_name(name or mid.get("name"))
             if any(r.get("machine") == machine for r in mine):
@@ -424,7 +474,7 @@ class MachineRegisterService:
                                            "name. Nothing was signed or staged.")
             flow = "register"
         with self._lock(archive):
-            return self._plan_locked(archive, root_ident, root, mid, flow, machine, fp)
+            return self._plan_locked(archive, root_ident, root, mid, flow, machine, fp, desc)
 
     def _sign(self, archive: str, ident: str, message: bytes) -> str:
         signer = self.join.chain_signer(archive, ident, what="the machine identity's proof of possession")
@@ -432,7 +482,7 @@ class MachineRegisterService:
         return (sig.hex() if isinstance(sig, (bytes, bytearray)) else str(sig)).removeprefix("0x")
 
     def _plan_locked(self, archive: str, root_ident: str, root: str, mid: dict, flow: str, machine: str,
-                     fp: str) -> dict:
+                     fp: str, desc: Optional[str] = None) -> dict:
         from content.reqauth import sr25519_verifier
         pb = self.books.principal_book(archive)
         if not pb or not pb.get("book"):
@@ -464,7 +514,8 @@ class MachineRegisterService:
         if flow == "register":
             sig = self._sign(archive, mid["identity"], dm.bundle_signing_message(root, address, machine, nonce))
             bundle = dm.build_machine_bundle(root, machine=machine, addresses=[{"address": address, "signature": sig}],
-                                             spec={}, fingerprint=fp, nonce=nonce, holds_root=True, main=False)
+                                             spec={}, fingerprint=fp, nonce=nonce, holds_root=True, main=False,
+                                             **({"good_at": desc} if desc is not None else {}))
             path, kind = dm.bundle_path(machine), KIND_REGISTER
             ok = dm.verify_bundle_signatures(bundle, sr25519_verifier())
         else:
@@ -476,6 +527,9 @@ class MachineRegisterService:
             raise MachineRegisterError("the machine key's own signature did not verify: nothing was staged")
         raw = dm.bundle_bytes(bundle)
         sha = dm.bundle_sha256(raw)
+        # the preview IS the sent text: the filed bytes carry exactly the description shown, or none
+        if json.loads(raw).get("good_at") != desc:
+            raise MachineRegisterError("the bundle does not carry exactly the description shown: nothing was staged")
         try:
             self.staging.stage_machine_bundle(archive, book, path, raw)
         except JoinError:
@@ -489,9 +543,8 @@ class MachineRegisterService:
                      self.machine.genesis(archive), pb.get("channel"), book, root_ident), "machine_identity": mid["identity"], "machine_address": address,
                  "fingerprint": fp,
                  "fingerprint_short": fp[:8], "holds_root": flow == "register", "main": False,
-                 "sends": ("identity fields only: the machine's name, its address with its own signature, this "
-                           "machine ID's per-chain fingerprint, and that the root is on it. No OS, model or other "
-                           "specs are sent."),
+                 "good_at": desc,
+                 "sends": sends_text(desc),
                  "principal_book": {"book": book, "channel": pb.get("channel")}, "staged": staged,
                  "actions": self.staging.actions_at(archive, book, staged), "kind": kind, "target": root,
                  "params": {"machine": machine, "bundle_path": path, "bundle_sha256": sha},

@@ -253,11 +253,51 @@ _MNEM_MODULES = ("mnem_core", "content", "mnembook", "bootstrap", "physical", "i
                  "scalecodec", "substrateinterface", "websocket", "websockets")
 
 
+INVITE_NEEDED = ("This archive only takes joins with an invite link. Ask its custodian for one "
+                 "(console → Add seat / invite) and paste that link above.")
+
+
+def _invite_refusal(e: BaseException) -> bool:
+    """True for an intake's 403 whose body says `invite required: …` (the body is read here, never logged)."""
+    import urllib.error
+    if not (isinstance(e, urllib.error.HTTPError) and e.code == 403):
+        return False
+    try:
+        body = e.read().decode("utf-8", "replace")
+    except Exception:
+        return False
+    return "invite required" in body.lower()
+
+
+def _discover_dict(discover, base: str, name: Optional[str]) -> dict:
+    """The intake's discovery answer as a dict, or a refusal that repeats NOTHING of the link: the vendored text carries
+    the base and the archive name it was asked for, and an answer that is not an object (an intake answering `[]`)
+    would otherwise be an AttributeError further on. The invite-needed refusal passes through, as it is a fixed text."""
+    bad = object()
+    try:
+        got = _call(discover, base, name)
+        got = {} if got is None else got
+    except JoinError as e:
+        if str(e) == INVITE_NEEDED:
+            raise
+        got = bad
+    except Exception:  # noqa: BLE001
+        got = bad
+    if got is bad or not isinstance(got, dict):
+        raise JoinError("the intake did not answer for the archive named in that link — check the link, or try "
+                        "again when it is reachable") from None
+    return got
+
+
 def _call(fn, *a, **kw):
     try:
         return fn(*a, **kw)
     except SystemExit as e:  # the ops scripts' refusal shape
         raise JoinError(str(e)) from e
+    except OSError as e:
+        if _invite_refusal(e):
+            raise JoinError(INVITE_NEEDED) from None
+        raise JoinError(f"{type(e).__name__}: {e}") from e
     except (OSError, ValueError, KeyError) as e:  # URLError/HTTPError/JSON/workspace shapes
         raise JoinError(f"{type(e).__name__}: {e}") from e
     except Exception as e:
@@ -268,6 +308,7 @@ def _call(fn, *a, **kw):
         raise
 
 
+_PREFIX_SEG = re.compile(r"[A-Za-z0-9._~-]{1,64}\Z")
 _DEP_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 
 # AN ARCHIVE'S NAME (docs/archive-name-build-plan.md). The name an archive is held under on this machine is the
@@ -305,24 +346,27 @@ def parse_intake_url(pasted: str) -> tuple[str, Optional[str], Optional[str]]:
 
     raw = (pasted or "").strip()
     if not raw:
-        raise JoinError("paste the archive's intake URL (or the invite link the custodian sent you)")
+        raise JoinError("paste the archive's invite link (from its custodian: console → Add seat / invite), "
+                        "or its intake URL if it takes joins without an invite")
     if "://" not in raw:
         raw = "https://" + raw          # a pasted host is a URL with the scheme left off
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:      # its text repeats the pasted netloc, and would land in the log
+        raise JoinError("that is not a URL — paste the intake or invite link") from None
     # a host with whitespace in it is prose, not a URL: without this check any typed sentence becomes a
     # netloc once the scheme is prepended, and the deposit fails later with a DNS error instead of here
     if not parts.netloc or any(c.isspace() for c in parts.netloc):
-        raise JoinError(f"{pasted!r} is not a URL — paste the intake or invite link")
+        raise JoinError("that is not a URL — paste the intake or invite link")
     # USERINFO IS REFUSED. This link is now the sole authority for where the join packet is deposited,
     # which archive it names, and the invite token that goes with it — and `https://real.example@evil.example`
     # reads as the real host while resolving to the attacker's. There is no legitimate intake URL with
     # credentials in it, so the ambiguity is refused rather than resolved.
     if "@" in parts.netloc:
-        raise JoinError(f"{pasted!r} carries credentials before the host (@) — the part AFTER the @ is "
-                        f"the server this would actually reach. Paste the plain intake or invite link.")
+        raise JoinError("that link carries credentials before the host (@) — the part AFTER the @ is the server this "
+                        "would actually reach. Paste the plain intake or invite link.")
     if parts.scheme not in ("http", "https"):
-        raise JoinError(f"{pasted!r} is not an http(s) link (scheme {parts.scheme!r}) — an intake is "
-                        "reached over https")
+        raise JoinError("that is not an http(s) link — an intake is reached over https")
     # A HOSTNAME, checked as one. `javascript:alert(1)` has no `://`, so prepending the scheme turns the
     # whole thing into a netloc with a nonsense port and the refusal would otherwise arrive as a DNS
     # failure at deposit time instead of here, where the operator can see what they pasted.
@@ -331,7 +375,7 @@ def parse_intake_url(pasted: str) -> tuple[str, Optional[str], Optional[str]]:
     except ValueError:                  # a non-numeric "port" — `javascript:alert(1)` parses as one
         host, port_ok = "", False
     if not port_ok or not _HOSTNAME.match(host):
-        raise JoinError(f"{pasted!r} does not name a host — paste the intake or invite link "
+        raise JoinError("that link does not name a host — paste the intake or invite link "
                         "(e.g. https://join.example.net/join/archive?invite=…)")
     q = parse_qs(parts.query)
     # a STATED precedence, so two spellings in one link resolve the same way every time rather than by
@@ -347,6 +391,15 @@ def parse_intake_url(pasted: str) -> tuple[str, Optional[str], Optional[str]]:
         i = len(segs) - 1 - segs[::-1].index("join")
         deployment = segs[i + 1] if len(segs) > i + 1 else None
         segs = segs[:i]                 # everything before /join is the base's path prefix
+    if deployment is not None and not _DEP_RE.match(deployment):
+        # refused WITHOUT repeating it: the slug is the one part of a link the page shows back, and a token pasted
+        # into the path (a mail app that encodes the `?`) would be shown with it
+        raise JoinError("the archive name in that link is not a valid name (letters, digits, `-`, `_` and `.`) — "
+                        "paste the intake link without anything after the archive name")
+    if not all(_PREFIX_SEG.match(seg) for seg in segs):
+        # the path BEFORE /join: refused without repeating it (a token lands here when a mail app encodes the `?`)
+        raise JoinError("that link's path holds something an intake link does not (only letters, digits, `.`, `_`, "
+                        "`~` and `-`) — paste the intake link without anything extra")
     base = urlunsplit((parts.scheme, parts.netloc, "/" + "/".join(segs) if segs else "", "", ""))
     return base.rstrip("/"), deployment, invite
 
@@ -1862,7 +1915,7 @@ class JoinService:
     #: never carried from one identity to another.
     _PUBLIC_ENDPOINTS = ("rpc", "genesis", "content_index", "media", "relay_url", "ss58_format")
 
-    def _archive_endpoints(self, dep: str, intake_url: Optional[str]) -> tuple:
+    def _archive_endpoints(self, dep: str, intake_url: Optional[str], intake_name: Optional[str] = None) -> tuple:
         """`(endpoints, source)` for `dep`: the public fields of a Packet 2 this machine already holds for the
         archive (any identity, room or vault), with a pasted link's own discovery WINNING for the chain's address
         (a link the person pastes now is newer than a response filed long ago). Two sources that name different
@@ -1899,13 +1952,14 @@ class JoinService:
             except JoinError:
                 raise JoinError("the archive's link is not a link — paste the intake or invite link your "
                                 "custodian sent") from None
-            if url_dep and url_dep != dep:
+            # a link names the INTAKE's name for the archive; a machine that holds it under an alias (D3) sends that
+            # name along, and `_check_name` below applies the same alias rule a deposit does
+            aliased = bool(url_dep and url_dep != dep and intake_name and url_dep == intake_name)
+            if url_dep and url_dep != dep and not aliased:
                 raise JoinError(f"that link is for {url_dep!r}, not {dep!r}")
-            try:
-                disco = _call(self._load().discover, url, url_dep or dep) or {}
-            except JoinError:
-                raise JoinError(f"the archive's intake at {url} did not answer for {dep} — check the link, or "
-                                "try again when it is reachable") from None
+            disco = _discover_dict(self._load().discover, url, url_dep or dep)
+            if aliased:
+                self._check_name(dep, url_dep, disco.get("genesis"))
             if out.get("genesis") and disco.get("genesis") and disco["genesis"] != out["genesis"]:
                 raise JoinError(f"{dep}: the archive's link names chain {disco['genesis'][:12]}…, and this machine "
                                 f"knows {dep} as {out['genesis'][:12]}… — refusing to guess which is right")
@@ -1977,7 +2031,7 @@ class JoinService:
 
     def restore(self, dep: str, words: str, *, enc_private_hex: Optional[str] = None,
                 intake_url: Optional[str] = None, label: Optional[str] = None,
-                join: bool = False, collect=None, forget=None) -> dict:
+                join: bool = False, collect=None, forget=None, intake_name: Optional[str] = None) -> dict:
         """Bring an identity back from its recovery words (12 or 24) — or from the encrypted backup file, which the PAGE opens with
         its password and which gives the words AND the enc private key (`enc_private_hex`) — on `dep`.
 
@@ -2028,7 +2082,7 @@ class JoinService:
         if addr in self.held_addresses(dep):
             raise JoinError(f"{dep}: this room already holds {addr} — nothing to restore")
         self._vault_knows(root, addr, enc_pub.hex(), dep)
-        endpoints, source = self._archive_endpoints(dep, intake_url)
+        endpoints, source = self._archive_endpoints(dep, intake_url, intake_name)
         if endpoints.get("rpc"):
             seat = self._chain_seat(endpoints["rpc"], addr, endpoints.get("genesis"))
         elif join:
@@ -2092,8 +2146,12 @@ class JoinService:
                                         f"the {n_words} recovery words (typed in to restore this seat, {when})"))
                 if seated:
                     pch = seat["principal_channel"]
+                    # the INTAKE's name for the archive, which an alias restore keeps (`archive_record` and the
+                    # machine confirmation send it to the intake, which knows the archive only under it)
+                    named = intake_name if (intake_name and intake_name != dep and intake_url
+                                            and parse_intake_url(intake_url)[1] == intake_name) else dep
                     ov.write_state(vroot, dep, ident, "join-response.json", {
-                        "status": "accepted", "deployment": dep, "principal_channel": pch, "keyring": [],
+                        "status": "accepted", "deployment": named, "principal_channel": pch, "keyring": [],
                         "restored_from_words": True, **endpoints})
                     if endpoints.get("genesis"):
                         from content.book_id import book_uuid
@@ -2533,7 +2591,7 @@ class JoinService:
             positions = _check_positions(len(words))
         del keys, phrase
         return {"address": out["sr25519_address"], "enc_public": out["enc_public_hex"],
-                "vault_copy": out.get("vault_copy"), "identity": ident, "active": switched,
+                "vault_copy": out.get("vault_copy"), "identity": ident, "label": name, "active": switched,
                 "words": words, "check_positions": positions, "backup": "words" if words else "file"}
 
     @staticmethod
@@ -2724,10 +2782,10 @@ class JoinService:
         machine already holds that name for ANOTHER chain (D3): then `clash` is set and the person picks an
         alias. Nothing is written."""
         base, url_name, invite = parse_intake_url(link)
-        disco = _call(self._load().discover, base, url_name) or {}
+        disco = _discover_dict(self._load().discover, base, url_name)
         name = disco.get("deployment") or url_name
         if not name:
-            raise JoinError(f"the intake at {base} did not say which archive it is")
+            raise JoinError("the intake did not say which archive it is")
         if url_name and disco.get("deployment") and disco["deployment"] != url_name:
             raise JoinError(f"the link names {url_name!r} but its intake answers as {disco['deployment']!r} — "
                             "refusing to guess which is right")
@@ -2777,7 +2835,22 @@ class JoinService:
                 "permalink_host": permalink_host(dep)}
 
     def deposit(self, dep: str, intake_url: str, deployment: Optional[str] = None,
-                invite: Optional[str] = None, identity: Optional[str] = None) -> dict:
+                invite: Optional[str] = None, identity: Optional[str] = None,
+                full_name: Optional[str] = None) -> dict:
+        """File the join request. `full_name` is for a NAMED invite (the custodian made the person in the directory
+        first and invited them to attach): the custodian refuses the seat unless the name the joiner declares here is
+        the person's own, so the room says it in the request's `profile.full_name`. It is left out when empty, and
+        a machine-only join sends nothing more than its nickname, as before."""
+        from .machine_id import clean_name, declaring
+        try:
+            full_name = clean_name(full_name)
+        except ValueError as e:
+            raise JoinError(f"your name: {e}") from None
+        with declaring(full_name):
+            return self._deposit(dep, intake_url, deployment, invite, identity)
+
+    def _deposit(self, dep: str, intake_url: str, deployment: Optional[str] = None,
+                 invite: Optional[str] = None, identity: Optional[str] = None) -> dict:
         # the pasted link carries the archive name and the invite token when it has them; an explicit
         # argument still wins, so a caller who knows better than the URL is never overruled by it
         intake_url, url_dep, url_invite = parse_intake_url(intake_url)
@@ -2829,7 +2902,7 @@ class JoinService:
 
     def _discover_checked(self, jr, dep: str, intake_url: str, deployment: Optional[str]) -> dict:
         """The intake's answer, with the archive's name checked against the link's and the local one."""
-        disco = _call(jr.discover, intake_url, deployment)
+        disco = _discover_dict(jr.discover, intake_url, deployment)
         # THE NAME COMES FROM THE LINK. The intake's own name for the archive must agree with the link's, and the
         # local name must be it (or an alias, when this machine already holds that name for another chain).
         intake_name = disco.get("deployment") or deployment
@@ -2837,7 +2910,7 @@ class JoinService:
             raise JoinError(f"the link names {deployment!r} but its intake answers as {disco['deployment']!r} — "
                             "refusing to guess which is right")
         if not intake_name:
-            raise JoinError(f"the intake at {intake_url} did not say which archive it is")
+            raise JoinError("the intake did not say which archive it is")
         self._check_name(dep, intake_name, disco.get("genesis"))
         return disco
 
@@ -2911,11 +2984,45 @@ class JoinService:
                 atomic_write_text(os.path.join(d, "intake-receipt.json"), json.dumps(receipt, indent=2), mode=0o600)
         _call(jr.poll_inbox, d)
         resp = os.path.join(d, "join-response.json")
-        if os.path.exists(resp):
+        answered = os.path.exists(resp)
+        if answered:
             self._check_answer(dep, d, resp)
             os.chmod(resp, 0o600)   # Packet 2 can carry relay_token — a bearer capability
             self._file_packet2_in_vault(dep, d, resp)
-        return self.state(dep)
+        st = self.state(dep)
+        if not answered and st.get("step") == "waiting":
+            # WHERE THE CUSTODIAN IS ON THIS SEAT (archivist #1456): only while waiting, only from this poll
+            st["seat"] = self.seat_progress(dep)
+        return st
+
+    SEAT_STATES = ("approved", "delayed", "resending")
+
+    def seat_progress(self, dep: str, *, timeout: float = 4.0) -> Optional[dict]:
+        """The custodian's word on a seat that is taking time, as the intake's poll gives it: `{"state", "since"}`
+        or None. None means NO WORD (an older intake, a request not yet touched, an unreachable intake): it is never
+        read as "nothing is happening". One read of the same poll URL `poll_inbox` used, so when the intake is slow
+        a Poll can take about `timeout` seconds longer (the limit applies to each socket wait, and DNS is outside it).
+        The poll token goes in that URL and nowhere else, and no failure text carries it. Never raises."""
+        try:
+            receipt = self._read(dep, "intake-receipt.json")
+            if not receipt:
+                return None
+            base, name, uuid, token = (receipt.get(k) for k in ("intake_url", "deployment", "uuid", "poll_token"))
+            if not (base and name and uuid and token):
+                return None
+            url = (f"{str(base).rstrip('/')}/join/{urllib.parse.quote(str(name), safe='')}/"
+                   f"{urllib.parse.quote(str(uuid), safe='')}?token={urllib.parse.quote(str(token), safe='')}")
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}),
+                                        timeout=timeout) as r:
+                body = json.loads(r.read(65536).decode("utf-8"))
+            seat = body.get("seat") if isinstance(body, dict) else None
+            if not isinstance(seat, dict) or seat.get("state") not in self.SEAT_STATES:
+                return None
+            since = seat.get("since")
+            return {"state": seat["state"],
+                    "since": since if isinstance(since, str) and len(since) <= 40 else None}
+        except Exception:  # noqa: BLE001 — a progress word is a courtesy; any failure is "no word", and says nothing
+            return None
 
     def _check_answer(self, dep: str, folder: str, path: str) -> None:
         """Packet 2 must answer for the archive this room asked to join: its `deployment` is the intake's name
@@ -3084,6 +3191,19 @@ class JoinService:
             elif g["kind"] == "book":
                 g["label"] = label(g["book_uuid"])
         return rows
+
+    def invite_grants_pending(self, dep: str) -> bool:
+        """True only while the invite's rows still come from the ACCEPTED Packet 2 (register has not yet kept
+        `invite-grants.json`): the window "joined, the invite names a folder, the custodian's seat is not given yet". Once
+        register has written the file it is permanent, and "read, no seat" can no longer tell "not yet" from "removed"
+        (the person left), so after that nothing may promise a folder is being made."""
+        try:
+            if isinstance(self._read(dep, INVITE_GRANTS_FILE), dict):
+                return False
+            resp = self._read(dep, "join-response.json") or {}
+            return resp.get("status") == "accepted" and bool(_invite_grant_rows(resp.get("grants")))
+        except (JoinError, OSError, ValueError, AttributeError):
+            return False
 
     def invited_projects(self, dep: str) -> dict:
         """`{project_id: {role, books: [book_uuid]}}` for every project an invite seated this identity on (a

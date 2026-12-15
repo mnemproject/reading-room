@@ -44,10 +44,18 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
         except Exception:  # noqa: BLE001 — a badge must never take the book's own page down
             pass
         is_code = bool(code and code.is_codebook(archive, book))
+        try:
+            incomplete = bool(is_code and code.incomplete_repo(archive, book))
+        except Exception:  # noqa: BLE001 — the same rule as the badge above: never take the book's own page down
+            incomplete = False
+        if incomplete:
+            is_code = False          # no branch to read: the code view would only say "unknown branch main"
         chosen = view if view in ("code", "folder") else ("code" if is_code else "folder")
+        if incomplete:
+            chosen = "folder"
         identity = svc.books.book_identity(archive, book)
         return app.state.render("browse.html", archive=archive, book=book,
-                                is_codebook=is_code, view=chosen, identity=identity)
+                                is_codebook=is_code, incomplete_repo=incomplete, view=chosen, identity=identity)
 
     @app.post("/api/archives/{archive}/books/{book}/seen")
     def seen(archive: str, book: str):

@@ -128,6 +128,43 @@ class sending:
         return False
 
 
+#: the full name the CURRENT deposit declares (a NAMED invite: `attach_handle`, the custodian made the person first);
+#: set only inside `declaring`. `profile` is advisory and unsigned (`mnem_core.joinpackets`), so adding it here
+#: changes nothing the packet's two signatures cover.
+DECLARED_NAME: contextvars.ContextVar = contextvars.ContextVar("mnem_declared_full_name", default=None)
+
+MAX_NAME = 120
+
+
+def clean_name(value: Optional[str]) -> Optional[str]:
+    """The name as it will be declared: NFKC, spaces collapsed, 1 to 120 characters, no control, bidi or invisible
+    character (the same hygiene the machine nickname gets). Empty means none; anything else wrong raises ValueError."""
+    import unicodedata
+    name = " ".join(unicodedata.normalize("NFKC", value or "").split())
+    if not name:
+        return None
+    if len(name) > MAX_NAME:
+        raise ValueError(f"the name can be at most {MAX_NAME} characters")
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Co", "Cs") for c in name):
+        raise ValueError("the name carries a control or invisible character")
+    return name
+
+
+class declaring:
+    """`with declaring(name): ...` — the join request the deposit POSTs inside carries `profile.full_name = name`."""
+
+    def __init__(self, name: Optional[str]) -> None:
+        self.name, self._token = name, None
+
+    def __enter__(self):
+        self._token = DECLARED_NAME.set(self.name)
+        return self
+
+    def __exit__(self, *exc):
+        DECLARED_NAME.reset(self._token)
+        return False
+
+
 def _post_with_header(url: str, body: Optional[dict], fp: str) -> dict:
     """`mnem_core.ops.join_request._http_json` for a POST, with the machine header beside its Content-Type."""
     import urllib.request
@@ -146,7 +183,9 @@ def install(mod: Any) -> Any:
         return mod
 
     def _http_json(method: str, url: str, body: Optional[dict] = None) -> dict:
-        fp = CURRENT.get()
+        fp, name = CURRENT.get(), DECLARED_NAME.get()
+        if name and str(method).upper() == "POST" and isinstance(body, dict):
+            body = {**body, "profile": {**(body.get("profile") or {}), "full_name": name}}
         if fp and str(method).upper() == "POST":
             return _post_with_header(url, body, fp)
         return orig(method, url, body)

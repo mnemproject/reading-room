@@ -127,6 +127,14 @@
     $('feed-link').href = '/feed/' + encodeURIComponent(name);
     $('mail-link').href = '/mailbox/' + encodeURIComponent(name);
     $('machines-link').href = '/me/' + encodeURIComponent(name) + '/machines';
+    // machines waiting to be admitted: shown only from a verified answer with something waiting. No badge means "none
+    // known", never "none": the panel on the machines page says when the lane could not be read.
+    var mb = $('machines-badge'); mb.hidden = true;
+    fetch('/api/archives/' + encodeURIComponent(name) + '/machines/waiting').then(function (r) { return r.ok ? r.json() : null; }).then(function (o) {
+      if (current !== name || !o || o.state !== 'answered' || !o.count) return;
+      mb.textContent = o.count + (o.count === 1 ? ' machine waiting to be admitted' : ' machines waiting to be admitted');
+      mb.href = '/me/' + encodeURIComponent(name) + '/machines'; mb.hidden = false;
+    }).catch(function () {});
     $('ns-link').href = '/n/' + encodeURIComponent(name);
     if (window.rrLoadNamespaceChoices) window.rrLoadNamespaceChoices(name);
     $('usage-link').href = '/usage/' + encodeURIComponent(name);
@@ -741,6 +749,7 @@
       offeredApexes = (h.offered && h.offered.apexes) || [];
       $('holdings-note').textContent = h.note || '';
       // "TRY MNEMBYTE" (hosting design §1a): the room decided from the seats it just read; this only draws it
+      if (window.rrYourFolder && $('your-folder')) window.rrYourFolder.render($('your-folder'), h.your_folder);
       if (window.rrMnembyteOffer && $('mnembyte-offer')) window.rrMnembyteOffer.render($('mnembyte-offer'), h.mnembyte_offer);
       // any held book without its key → one collection attempt (a re-render after it, never a loop)
       if (tryCollect !== false) {

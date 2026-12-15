@@ -32,8 +32,9 @@
 <div class="viewbar" id="viewbar" data-view="{{ view }}" role="tablist" aria-label="how to read this book">
   <button type="button" id="view-folder" role="tab" aria-selected="{{ 'true' if view != 'code' else 'false' }}">folder view</button>
   <button type="button" id="view-code" role="tab" aria-selected="{{ 'true' if view == 'code' else 'false' }}"
-          {% if not is_codebook %}disabled title="this book carries no /repo/meta/repo.yobj — there is no repository in it"{% endif %}>code view</button>
+          {% if not is_codebook %}disabled title="{% if incomplete_repo %}this repo was started but has no commit yet{% else %}this book carries no /repo/meta/repo.yobj — there is no repository in it{% endif %}"{% endif %}>code view</button>
 </div>
+{% if incomplete_repo %}<p class="note" id="incomplete-repo">This book is a repo that was started but has no commit yet (its first commit did not land). Plan and run "make this book a repo" again to finish it; only the missing act is signed.</p>{% endif %}
 
 <nav id="crumbs" class="crumbbar mono" aria-label="folder path"{% if view == 'code' %} hidden{% endif %}></nav>
 

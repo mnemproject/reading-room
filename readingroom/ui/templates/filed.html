@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}What your AI has filed{% endblock %}
+{% block content %}
+<h1>What your AI has filed</h1>
+<p class="sub mono"><a href="/">← home</a></p>
+<p class="note">Research your AI has filed in your <span class="mono">research</span> data book, newest first. Each row shows the
+  path and the date shard it is filed in (<span class="mono">{{ templates.timeline }}</span>). Anything under
+  <span class="mono">/timeline/</span> that is not filed that way is listed as unsorted, not hidden. This page only reads: it files,
+  moves and deletes nothing. (An extra page; it is not one of the design's build rows.)</p>
+<p><select id="filed-archive" aria-label="archive"></select> <select id="filed-book" aria-label="book"></select>
+  <span id="filed-say" class="mono note" role="status"></span></p>
+<div id="filed-rows" data-timeline="{{ templates.timeline }}"></div>
+<script src="{{ static('research_rows.js') }}"></script>
+<script src="{{ static('research_filed.js') }}"></script>
+{% endblock %}

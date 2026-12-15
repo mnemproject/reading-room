@@ -123,6 +123,18 @@ class CodeService:
         self._kind[self._key(archive, book)] = (root, verdict)
         return verdict
 
+    def incomplete_repo(self, archive: str, book: str) -> bool:
+        """A repo record without any branch: `vcs_init` landed, the first `vcs_commit` did not (tree and log would 409)."""
+        if not self.is_codebook(archive, book):
+            return False
+        try:
+            # ONE index listing, one entry: is there any branch ref at all. No repo_meta, no worktree clone, no ref reads.
+            listing = self.browse.list_folder(archive, book, HEADS_FOLDER, None, limit=1)
+            return not any((not e.get("is_folder")) and str(e.get("path") or "").endswith(".yobj")
+                           for e in (listing.get("entries") or []))
+        except Exception:  # noqa: BLE001 — a verdict that cannot be read is "not known to be incomplete": a badge never takes the page down
+            return False
+
     def _require_repo(self, archive: str, book: str) -> None:
         if not self.is_codebook(archive, book):
             raise JoinError(f"{book} is not a code book — it carries no {REPO_META_PATH} "

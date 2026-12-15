@@ -10,7 +10,7 @@ dependencies = ["jsonschema>=4.0", "blake3>=0.4"]
 # cryptography: the persisted-inventory tests build a REAL content stack (Archiver seals via content.crypto),
 # so the inventory book's restart-survival is exercised end-to-end (not against a fake). The sibling
 # `content`/`index` packages are made importable by tests/conftest.py (sys.path), not installed here.
-test = ["pytest>=8", "pytest-xdist>=3.5", "jsonschema>=4.0", "qrcode[pil]>=7", "blake3>=0.4", "cryptography>=42", "mnem-core==0.18.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+test = ["pytest>=8", "pytest-xdist>=3.5", "jsonschema>=4.0", "qrcode[pil]>=7", "blake3>=0.4", "cryptography>=42", "mnem-core==0.20.1"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

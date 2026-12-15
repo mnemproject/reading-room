@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Start a research session{% endblock %}
+{% block content %}
+<h1>Start a research session</h1>
+<p class="sub mono"><a href="/">← home</a></p>
+<p class="note" id="start-blurb">Paste this into Claude Code or Codex running on this computer. A chat in a web browser cannot
+  reach your Reading Room. This page only gives you text to copy: it opens nothing and starts nothing.</p>
+
+<label class="eyebrow" for="start-archive">archive (optional)</label>
+<select id="start-archive"><option value="">I will name it when asked</option></select>
+
+<p class="mono" id="start-dest"></p>
+<textarea id="start-prompt" class="mono" rows="18" readonly aria-label="the prompt to copy"></textarea>
+<p><button type="button" id="start-copy" class="primary" disabled>Copy the prompt</button>
+  <span id="start-say" class="mono note" role="status"></span></p>
+
+<h2>What it will do</h2>
+<ul id="start-does"></ul>
+<h2>What it will not do</h2>
+<ul id="start-willnot"></ul>
+<script src="{{ static('start.js') }}"></script>
+{% endblock %}

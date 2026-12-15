@@ -550,6 +550,7 @@ button[aria-busy="true"] { display: inline-flex; align-items: center; gap: 6px; 
 .prof-grid .card { background: var(--bg-raised); box-shadow: 0 0 0 1px var(--line-strong); padding: 12px 14px; }
 .prof-grid dl.fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 6px 0 10px; }
 .prof-grid dl.fields dt { color: var(--ink-muted); font-size: 11.5px; } .prof-grid dl.fields dd { margin: 0; word-break: break-all; font-size: 12px; }
+#me-register dd, #me-register .desc p { unicode-bidi: isolate; }   /* a description is the person's own text: it cannot reorder the page around it */
 .prof-field { display: grid; grid-template-columns: 120px 1fr; gap: 8px; align-items: center; margin: 6px 0; }
 .prof-field .k { color: var(--ink-muted); font-size: 11.5px; }
 .prof-field input, .prof-field textarea { width: 100%; box-sizing: border-box; }
@@ -763,8 +764,10 @@ button.copy-kuri { font-size: 10.5px; padding: 1px 6px; line-height: 15px; color
 /* the join wizard's standing backup reminder — loud, never a blocker */
 .warn-panel { border-left: 3px solid var(--pending, #b8860b); background: var(--bg-sunken, #f4f7f5); padding: 12px 16px; margin: 0 0 18px; }
 .warn-panel h2 { margin-top: 0; }
+#package-manifest dd { unicode-bidi: isolate; }      /* free text from a package file: a right-to-left override stays inside its own row */
 /* the words to write down: FOUR columns, read across — 12 words are 4×3, 24 are 4×6 — so a row never ends
    half-full; two columns on a narrow screen (6 or 12 rows). The numbers are the list's own, wide enough for 24. */
+.words-paper { border: 1px dashed var(--danger, #b44); padding: 8px 12px; margin: 10px 0; overflow-wrap: anywhere; }
 .words-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 18px; list-style: none;
   padding-left: 0; margin: 8px 0 14px; font-size: 1.05em; font-variant-numeric: tabular-nums; max-width: 46em;
   counter-reset: word; }

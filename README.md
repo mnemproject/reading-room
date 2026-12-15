@@ -83,6 +83,23 @@ It uploads new and changed files through the running room, shows the batch, and 
 Without a terminal (Claude driving it) it is two steps: `--stage-only` shows the batch, and `--push -m
 "…"` pushes exactly that batch. If anything was staged in the book in between, the push is refused.
 
+## One archive per folder and port
+
+To run several archives side by side, each in isolation (its own folders, its own port, one identity at a time
+per IP), use `ops/run-archive.py`:
+
+```bash
+.venv/bin/python ops/run-archive.py start mnembyte --port 8401
+.venv/bin/python ops/run-archive.py list
+.venv/bin/python ops/run-archive.py stop mnembyte
+```
+
+`start` creates `~/mnem-archives/<archive>/{data,vault,operator-vault,agents}` (mode 0700) and an `archive.json` marker, then starts
+the room detached with `MNEM_ROOM_DATA_DIR`, `MNEM_VAULT` and `MNEM_OPERATOR_VAULT` pointing there and `--no-mdns`,
+logging to `~/mnem-archives/<archive>/run.log`. It refuses a port that is already listening or a folder whose marker names
+another archive; `stop` stops only the pid it recorded. Names are 2 to 32 characters of `a-z`, `0-9`, `-`. It never
+reads anything inside the vault folders. The room also gets `MNEM_AGENTS_DIR=<archive>/agents`. `run.lock` is held (flock) only while a start runs. A room that never answered, or whose listener cannot be confirmed, is never signalled by `stop`: it prints the pid to `kill` by hand, and `start` still refuses while that pid is alive. `MNEM_ARCHIVES_HOME` replaces `~/mnem-archives` (a root that is, or is inside, `$MNEM_VAULT`, `~/mnem` or `~/.mnem-vault` is refused: those hold keys). Ports 8377 and 8380-8382 are refused.
+
 ## The desktop program (macOS)
 
 `Reading Room.app` runs the room with a menu-bar icon (Open Reading Room, the installed Services, Show logs,

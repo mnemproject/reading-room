@@ -31,6 +31,13 @@ def mount_code(app: FastAPI, svc: CodeService) -> None:
             out["repo"] = svc.repo_meta(archive, book)
         except JoinError as e:
             out["error"] = str(e)
+            return out
+        if svc.incomplete_repo(archive, book):
+            # `vcs_init` landed but `vcs_commit` did not (a door run that stopped between them): tree and log would
+            # answer 409 "unknown branch", so say what it is instead of calling it a finished code book
+            out.update(is_codebook=False, incomplete_repo=True, resumable=True,
+                       note="a repo that was started but has no commit yet (its first commit did not land): plan "
+                            "and run 'make this book a repo' again to finish it; only the missing act is signed")
         return out
 
     @app.get(base + "/branches")

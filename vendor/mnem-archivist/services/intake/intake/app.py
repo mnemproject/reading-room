@@ -59,6 +59,7 @@ from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from content import addresskindpackets as akp
+from content import machinerequestpackets as mrp
 from content.code_channels import validate_code_block
 from content.invite_prefill import check_invite_id
 from content.invites import check_joiner_preview
@@ -76,12 +77,17 @@ DEFAULT_INVITE_TTL = 7 * 24 * 3600   # a shared link expires in a week unless th
 MAX_INVITE_TTL = 30 * 24 * 3600
 _FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")   # the room's `X-Mnem-Machine`: sha256 hex, nothing else is kept
 _COLD_CACHE = {"Cache-Control": "public, max-age=300"}   # the invite-less gate page is static + edge-cacheable
+_MAX_MR_ASK_BODY = 4 * 1024      # five short fields: nothing in a machine-requests ask needs more
 _MAX_ASK_BODY = 64 * 1024      # 200 addresses of at most 128 characters, pretty-printed, and framing
 _MAX_RESTORE_BODY = 2 * 1024   # a restore request is five short strings
 _MAX_LOOKUP_BODY = 4 * 1024    # an invite lookup is one token
 _MAX_PREVIEW_BODY = 16 * 1024  # a joiner preview is at most MAX_PREVIEW_GRANTS short rows
 _NO_STORE = {"Cache-Control": "private, no-store"}
 RESTORE_COOLDOWN = 15 * 60     # one OPEN restore per address for this long (bounds request-book flooding)
+
+
+#: what the custodian may tell a waiting joiner (design seat-answer-resend.md section 8)
+SEAT_PROGRESS_STATES = ("approved", "delayed", "resending")
 
 
 def _iso(ts: int) -> str:
@@ -270,7 +276,8 @@ def create_app(store: Store, *, custodian_token: str,
                new_token: Callable[[], str] = lambda: secrets.token_urlsafe(24),
                invite_secret: Optional[str] = None,
                now: Callable[[], int] = lambda: int(time.time()),
-               directory: Optional[dict] = None, address_kind: bool = True) -> FastAPI:
+               directory: Optional[dict] = None, address_kind: bool = True,
+               machine_requests: bool = True) -> FastAPI:
     """The intake app over an injected `store`. `custodian_token` gates `/invites` + `/pending` +
     `/respond`. `verify` (optional) is an sr25519 `verify(address, msg, sig)` spam gate. `new_token` mints
     poll tokens. `invite_secret` (optional) turns on INVITE-GATING — when set, the join skill + deposit
@@ -280,6 +287,7 @@ def create_app(store: Store, *, custodian_token: str,
     joiner's tooling readies Packet 1 from. Served at GET / and GET /info/{deployment}; secret-free."""
     app = FastAPI(title="mnem onboarding intake")
     _ask_limit = akp.RateLimiter()
+    _mr_limit = mrp.RateLimiter(mrp.RATE_LIMIT, mrp.RATE_WINDOW_SECONDS)
     _load = standalone_resolver()
     _directory = directory or {}
 
@@ -335,6 +343,11 @@ def create_app(store: Store, *, custodian_token: str,
                                             "{sha256 hex of the sorted, de-duplicated addresses joined by newlines}",
                                  "poll": "GET /address-kind/{deployment}/{uuid}?token=…",
                                  "open": verify is not None and address_kind},
+                "machine_requests": {"request": "POST /machine-requests/{deployment} {asker, genesis, created_at, "
+                                                "nonce, signature} — signature by the asker's sr25519 key over "
+                                                "mnem-machine-requests:{deployment}:{genesis}:{asker}:{created_at}:{nonce}",
+                                     "poll": "GET /machine-requests/{deployment}/{uuid}?token=…",
+                                     "open": verify is not None and machine_requests},
                 "join": {"invite_only": invite_secret is not None,
                          "open_with": "an invite link from the custodian: /join/{deployment}?invite=<token>",
                          "mint": "POST /invites/{deployment} (custodian-token gated)"}}
@@ -545,6 +558,13 @@ def create_app(store: Store, *, custodian_token: str,
         if verify is not None and not verify_join_request(req, verify=verify):
             raise HTTPException(status_code=400, detail="signature does not verify")
         store.put_request(deployment, req)
+        kept = store.get_request(deployment, req["uuid"]) or req
+        if kept.get("status") == "accepted":
+            # an ACCEPTED seat is final: the re-deposit changes nothing about it (not which invite it came through,
+            # not its machine fingerprint, not an invite's use or count). The joiner only gets a poll token.
+            token = new_token()
+            store.put_token(token, deployment, req["uuid"])
+            return {"uuid": req["uuid"], "poll_token": token, "status": "accepted"}
         # Remember WHICH invite this join came through (its random id, beside the packet — never inside it), so
         # the custodian's seat can apply the prefill they keyed to that invite. Absent on an open dev door.
         used = invite or x_mnem_invite
@@ -566,6 +586,13 @@ def create_app(store: Store, *, custodian_token: str,
         # brought, kept BESIDE the packet for the custodian's card (never inside it, never in a poll answer). The
         # header is only kept when it is exactly a fingerprint (64 lowercase hex): anything else is dropped, so
         # nothing a client chooses to send is stored or echoed.
+        try:        # the intake's OWN clock: `created_at` is the depositor's claim. Its own try: a storage error here must
+            put_received = getattr(store, "put_received", None)    # not skip the machine or the deposit note below
+            if put_received is not None:
+                put_received(deployment, req["uuid"], _restore_iso(now()))
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("mnem.intake").warning("could not record the receipt time for %s: %s",
+                                                     req["uuid"], type(exc).__name__)
         try:        # bookkeeping only: a storage error here must not turn a stored request into a 500 for the joiner
             put_machine = getattr(store, "put_machine", None)
             if put_machine is not None and _FINGERPRINT_RE.fullmatch(x_mnem_machine or ""):
@@ -592,8 +619,36 @@ def create_app(store: Store, *, custodian_token: str,
         req = store.get_request(deployment, uuid)
         if req is None:
             raise HTTPException(status_code=404, detail="no such packet")
-        return {"uuid": uuid, "status": req.get("status"),
-                "response": store.get_response(deployment, uuid)}
+        out = {"uuid": uuid, "status": req.get("status"), "response": store.get_response(deployment, uuid)}
+        # SEAT PROGRESS (SR7): ADDITIVE and absent unless set, so a room that predates it sees the old answer.
+        # A state word and a time, nothing else; it is not shown once the answer is there.
+        get_progress = getattr(store, "get_seat_progress", None)
+        if get_progress is not None and out["response"] is None:
+            prog = get_progress(deployment, uuid)
+            if prog:
+                out["seat"] = {"state": prog.get("state"), "since": prog.get("since")}
+        return out
+
+    @app.put("/progress/{deployment}/{uuid}")
+    def put_progress(deployment: str, uuid: str, body: dict = Body(...),
+                     authorization: Optional[str] = Header(None), x_custodian_token: Optional[str] = Header(None)):
+        """The custodian says where it is on a seat (`approved` | `delayed` | `resending`) so the joiner's room
+        can say so instead of waiting in silence. Same gate as `/respond`. The body is the state word and
+        nothing else (the intake stamps the time itself); a request that is not pending, or already answered,
+        is refused so a late word cannot sit beside an answer."""
+        _require_custodian(authorization, x_custodian_token)
+        if set(body) != {"state"} or body["state"] not in SEAT_PROGRESS_STATES:
+            raise HTTPException(status_code=400, detail=f"body is {{\"state\": one of {list(SEAT_PROGRESS_STATES)}}}")
+        put_progress_ = getattr(store, "put_seat_progress", None)
+        if put_progress_ is None:
+            raise HTTPException(status_code=501, detail="this store does not keep seat progress")
+        req = store.get_request(deployment, uuid)
+        if req is None:
+            raise HTTPException(status_code=404, detail="no such packet")
+        if req.get("status") != "pending" or store.get_response(deployment, uuid) is not None:
+            raise HTTPException(status_code=409, detail="this request is already answered")
+        put_progress_(deployment, uuid, body["state"], _iso(now()))
+        return {"ok": True, "state": body["state"]}
 
     @app.get("/pending/{deployment}")
     def pending(deployment: str, authorization: Optional[str] = Header(None),
@@ -604,6 +659,7 @@ def create_app(store: Store, *, custodian_token: str,
         get_ref = getattr(store, "get_invite_ref", None)
         claim = getattr(store, "claim_invite_use", None)
         get_machine = getattr(store, "get_machine", None)
+        get_received = getattr(store, "get_received", None)
         count = getattr(store, "count_invite_deposits", None)
         invites = {}
         if get_ref is not None:
@@ -622,6 +678,8 @@ def create_app(store: Store, *, custodian_token: str,
                     # a HINT, not proof: the header is the depositor's own claim, and a re-deposit overwrites it
                     row["machine"] = get_machine(deployment, r["uuid"]) if get_machine is not None else None
                     row["machine_is_hint"] = True
+                    # when the INTAKE received it (never the packet's own `created_at`): what a lane may order by
+                    row["received_at"] = get_received(deployment, r["uuid"]) if get_received is not None else None
                     row["deposits"] = count(deployment, inv_id) if count is not None else None
                     invites[r["uuid"]] = row
         # `invites`: request uuid → {invite_id, first_use}, BESIDE the packets (a packet is a strict yObj; this
@@ -777,7 +835,7 @@ def create_app(store: Store, *, custodian_token: str,
         if store.resolve_token(token) != (deployment, f"ask:{uuid}"):
             raise HTTPException(status_code=403, detail="invalid poll token for this ask")
         req = store.get_ask(deployment, uuid)
-        if req is None:
+        if req is None or req.get("kind", akp.ADDRESS_KIND_REQUEST_KIND) != akp.ADDRESS_KIND_REQUEST_KIND:
             raise HTTPException(status_code=404, detail="no such ask")
         ans = store.get_ask_answer(deployment, uuid) or {}
         body = {"uuid": uuid, "status": req.get("status")}
@@ -791,7 +849,8 @@ def create_app(store: Store, *, custodian_token: str,
                              x_custodian_token: Optional[str] = Header(None)):
         """The custodian's loop pulls pending asks (capability-gated). It re-verifies each one."""
         _require_custodian(authorization, x_custodian_token)
-        return {"pending": store.list_pending_asks(deployment)}
+        return {"pending": [r for r in store.list_pending_asks(deployment)
+                            if r.get("kind", akp.ADDRESS_KIND_REQUEST_KIND) == akp.ADDRESS_KIND_REQUEST_KIND]}
 
     @app.post("/address-kinds/respond/{deployment}")
     def address_kind_respond(deployment: str, answer: dict = Body(...),
@@ -803,7 +862,8 @@ def create_app(store: Store, *, custodian_token: str,
             raise HTTPException(status_code=400, detail="deployment mismatch (path vs body)")
         if answer.get("status") not in ("answered", "refused"):
             raise HTTPException(status_code=400, detail="an answer is answered or refused")
-        if store.get_ask(deployment, str(answer.get("uuid") or "")) is None:
+        asked = store.get_ask(deployment, str(answer.get("uuid") or ""))
+        if asked is None or asked.get("kind", akp.ADDRESS_KIND_REQUEST_KIND) != akp.ADDRESS_KIND_REQUEST_KIND:
             raise HTTPException(status_code=404, detail="no such ask")
         if answer["status"] == "answered":
             body = akp.build_answer(answer["uuid"], deployment, results=answer.get("results"),
@@ -813,6 +873,120 @@ def create_app(store: Store, *, custodian_token: str,
                                     created_at=str(answer.get("created_at") or ""))
         store.put_ask_answer(deployment, body)       # kind + status of each address, and slug + nickname for an active person or machine (build_answer)
         return {"ok": True, "uuid": body["uuid"], "status": body["status"]}
+
+    # ---- the MACHINE-REQUESTS lane (docs/design/admit-this-address.md §3) ---------------------------
+    # A seated person's interactive machine asks which machines are waiting to join as that person. Same shape as the
+    # address-kind lane above, with its own nonce prefix, its own limiter (12 a minute) and its own kill switch. The
+    # intake only takes the signed ask and relays the custodian's SIGNED, SEALED answer as an opaque envelope: it
+    # never opens it, and nothing else leaves through the respond route (`mrp.build_answer`).
+    def _mr_closed():
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+        return JSONResponse({"status": "unavailable", "reason": mrp.REFUSALS["unavailable"]}, status_code=501,
+                            headers=_NO_STORE)
+
+    def _is_mr(req: Optional[dict]) -> bool:
+        return req is not None and req.get("kind") == mrp.MACHINE_REQUEST_KIND
+
+    @app.post("/machine-requests/{deployment}")
+    async def machine_requests_ask(deployment: str, request: Request):
+        if deployment not in _directory:
+            raise HTTPException(status_code=404, detail=f"this inbox does not front {deployment!r}")
+        genesis = str(_directory[deployment].get("genesis") or "")
+        if verify is None or not genesis or not machine_requests:
+            return _mr_closed()
+        raw = await request.body()
+        if len(raw) > _MAX_MR_ASK_BODY:
+            raise HTTPException(status_code=413, detail="request too large")
+        try:
+            packet = json.loads(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail="invalid JSON") from e
+        now_ = now()
+        try:
+            req = mrp.build_request(deployment, packet, received_at=_restore_iso(now_))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"invalid ask: {e}") from e
+        if req["genesis"].lower() != genesis.lower():
+            raise HTTPException(status_code=400, detail="genesis is not this archive's chain")
+        late = mrp.window_refusal(req["created_at"], now=now_)
+        if late:
+            raise HTTPException(status_code=400, detail=late)
+        if not mrp.verify_request(req, verify=verify):
+            raise HTTPException(status_code=400, detail="signature does not verify")
+        if not store.claim_nonce(deployment, req["asker"], f"{mrp.NONCE_PREFIX}{req['nonce']}"):
+            raise HTTPException(status_code=409, detail="this ask was already used — sign a fresh one")
+        # counted AFTER the nonce claim (a replay does not use up one of the 12 a minute) and on ONE key per address
+        # whatever its spelling (0x hex and ss58 of the same key are one asker)
+        if not _mr_limit.allow(mrp.asker_key(req["asker"]), now_):
+            raise HTTPException(status_code=429, detail=mrp.REFUSALS["rate_limited"])
+        # bounded. Fresh keys cost a sender nothing, so (1) ONE open ask per key: a new ask supersedes that key's
+        # previous unanswered one, and (2) past the ceiling the OLDEST unanswered ask of this lane is evicted instead of
+        # refusing the new one (a flood loses its own oldest asks, a real asker is never locked out). Only this lane's
+        # asks count: the address-kind lane's asks share the store, not the cap.
+        # the caller's own previous ask goes FIRST, so a re-ask at the ceiling never evicts a stranger as well
+        try:
+            prev = store.swap_open_ask(deployment, mrp.asker_key(req["asker"]), req["uuid"])
+            before = store.get_ask(deployment, prev) if prev and prev != req["uuid"] else None
+            if _is_mr(before) and before.get("status") == "pending":     # an answered ask stays for its poll
+                store.drop_ask(deployment, prev)
+        except Exception as exc:  # noqa: BLE001 — the cap bounds the pile if the supersede failed
+            logging.getLogger("mnem.intake").warning("could not supersede the previous ask: %s", type(exc).__name__)
+        if store.count_asks(deployment) >= mrp.MAX_PENDING_ASKS:        # a cheap upper bound; exact only when it is high
+            mine = [r for r in store.list_pending_asks(deployment) if _is_mr(r)]
+            for old in mine[:max(0, len(mine) - mrp.MAX_PENDING_ASKS + 1)]:
+                store.drop_ask(deployment, old["uuid"])
+        store.put_ask(deployment, req)
+        token = new_token()
+        store.put_token(token, deployment, f"ask:{req['uuid']}")
+        return _no_store({"uuid": req["uuid"], "poll_token": token, "status": req["status"]})
+
+    @app.get("/machine-requests/pending/{deployment}")
+    def machine_requests_pending(deployment: str, authorization: Optional[str] = Header(None),
+                                 x_custodian_token: Optional[str] = Header(None)):
+        """The custodian's loop pulls pending machine asks (capability-gated). It re-verifies each one."""
+        _require_custodian(authorization, x_custodian_token)
+        return {"pending": [r for r in store.list_pending_asks(deployment) if _is_mr(r)]}
+
+    @app.post("/machine-requests/respond/{deployment}")
+    def machine_requests_respond(deployment: str, answer: dict = Body(...),
+                                 authorization: Optional[str] = Header(None),
+                                 x_custodian_token: Optional[str] = Header(None)):
+        """The custodian posts the signed, sealed answer (or a fixed-code refusal) for an ask this inbox holds."""
+        _require_custodian(authorization, x_custodian_token)
+        if answer.get("deployment") not in (None, deployment):
+            raise HTTPException(status_code=400, detail="deployment mismatch (path vs body)")
+        if answer.get("status") not in mrp.STATUSES:
+            raise HTTPException(status_code=400, detail="an answer is answered or refused")
+        if not _is_mr(store.get_ask(deployment, str(answer.get("uuid") or ""))):
+            raise HTTPException(status_code=404, detail="no such ask")
+        created = str(answer.get("created_at") or "")
+        try:
+            if answer["status"] == "answered":
+                body = mrp.build_answer(answer["uuid"], deployment, sealed=answer.get("sealed"),
+                                        signature=answer.get("signature"), signer=answer.get("signer"),
+                                        created_at=created)
+            else:
+                body = mrp.build_answer(answer["uuid"], deployment, refusal=str(answer.get("reason_code") or ""),
+                                        created_at=created)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"invalid answer: {e}") from e
+        store.put_ask_answer(deployment, body)
+        return {"ok": True, "uuid": body["uuid"], "status": body["status"]}
+
+    @app.get("/machine-requests/{deployment}/{uuid}")
+    def machine_requests_poll(deployment: str, uuid: str, token: str = Query(...)):
+        """The asker's poll: the token minted at the ask scopes it to its OWN ask. It guards only a sealed blob."""
+        if store.resolve_token(token) != (deployment, f"ask:{uuid}"):
+            raise HTTPException(status_code=403, detail="invalid poll token for this ask")
+        req = store.get_ask(deployment, uuid)
+        if not _is_mr(req):
+            raise HTTPException(status_code=404, detail="no such ask")
+        ans = store.get_ask_answer(deployment, uuid) or {}
+        body = {"uuid": uuid, "status": req.get("status")}
+        for k in ("sealed", "signature", "signer", "created_at", "reason", "reason_code"):
+            if k in ans:
+                body[k] = ans[k]
+        return _no_store(body)
 
     return app
 
@@ -855,6 +1029,7 @@ def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
       INTAKE_CUSTODIAN_TOKEN (bearer)          gates /invites + /pending + /respond
       INTAKE_DEPLOYMENT / INTAKE_GENESIS / INTAKE_SS58_FORMAT   the discovery info (GET /)
       INTAKE_ADDRESS_KIND                      `0` closes the address-kind lane (501); default on
+      INTAKE_MACHINE_REQUESTS                  `0` closes the machine-requests lane (501); default on
       INTAKE_RPC / INTAKE_CODE                 the chain RPC + code channels, served in the same info
                                                (see `directory_from_env`)
     Invite-gating is ALWAYS on in production — the invite-signing key is DERIVED from the custodian
@@ -883,4 +1058,6 @@ def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
                       invite_secret=invite_secret, directory=directory,
                       # the address-kind lane's kill switch: `0` / `false` / `off` / `no` closes it (501)
                       address_kind=os.environ.get("INTAKE_ADDRESS_KIND", "").strip().lower()
+                      not in ("0", "false", "off", "no"),
+                      machine_requests=os.environ.get("INTAKE_MACHINE_REQUESTS", "").strip().lower()
                       not in ("0", "false", "off", "no"))

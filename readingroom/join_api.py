@@ -41,6 +41,13 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
     def join_page() -> HTMLResponse:
         return app.state.render("join.html", deployments=svc.held_summary())
 
+    @app.get("/api/build-freshness")
+    def build_freshness():
+        """This room's build and whether it is old, for the join page's line and warning (read-only: it reads the
+        public release feed once and writes nothing). A warning, never a lock."""
+        from . import freshness
+        return freshness.check()
+
     @app.get("/api/join/{dep}/who")
     def who(dep: str):
         """The join screen's one read for a chosen archive: does this room hold it, the identities it holds there
@@ -182,17 +189,53 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
         except JoinError as e:
             return _err(e)
 
+    # HO4: a handover package opens BEFORE any identity exists. The passphrase reaches this local server for the call only
+    # (design §6.2); no route here logs with captured locals, and every refusal is a fixed sentence (handover_open.py).
+    from . import handover_open as ho
+    ledger = ho.Ledger(svc.root)
+
+    def _refused(e: "ho.OpenRefused") -> JSONResponse:
+        return JSONResponse(status_code=e.status, content={"error": str(e)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/handover/peek")
+    async def handover_peek(package: str = Form(...)):
+        """The package's public header and whether this room opened it before. No passphrase."""
+        try:
+            return JSONResponse(await run_in_threadpool(ho.peek, package, ledger), headers={"Cache-Control": "no-store"})
+        except ho.OpenRefused as e:
+            return _refused(e)
+
+    @app.post("/api/handover/open")
+    async def handover_open(package: str = Form(...), passphrase: str = Form(...)):
+        """Open a person's handover package with its passphrase: the manifest (public data), the still-encrypted inner backup
+        the page opens with the same passphrase, a prefill for the join and, on a second open, a finding. `no-store`."""
+        try:
+            out = await run_in_threadpool(ho.open_for_join, package, passphrase, ledger)
+        except ho.OpenRefused as e:
+            return _refused(e)
+        return JSONResponse(out, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
     @app.post("/api/join/{dep}/restore")
     def restore(dep: str, words: str = Form(...), enc_private_hex: str = Form(""), intake_url: str = Form(""),
-                label: str = Form(""), join: str = Form("")):
+                label: str = Form(""), join: str = Form(""), deployment: str = Form(""), package: str = Form("")):
         """“I have my recovery words” (or my backup file, which the PAGE opens with its password and sends as the words
         plus `enc_private_hex`): bring a seated identity back on `dep` — or, with `join=1`, file
         an ordinary join request with them when the chain does not seat the address. The words travel from the
         page to this server on 127.0.0.1 and into the vault; no response carries them."""
         try:
-            return svc.restore(dep, words, enc_private_hex=enc_private_hex or None,
-                               intake_url=intake_url or None, label=label or None,
-                               join=join.strip().lower() in ("1", "true", "yes"), collect=collect, forget=forget)
+            out = svc.restore(dep, words, enc_private_hex=enc_private_hex or None,
+                              intake_url=intake_url or None, label=label or None,
+                              join=join.strip().lower() in ("1", "true", "yes"), collect=collect, forget=forget,
+                              intake_name=deployment or None)
+            if package.strip():      # a restore that came from an opened handover package: it is used now (public fingerprint only)
+                marked = False
+                try:
+                    marked = ledger.mark_restored(package.strip().lower(), out.get("address") if isinstance(out, dict) else None)
+                except (OSError, ValueError, TypeError):      # the identity IS restored: a note that cannot be written must not turn that into an error
+                    marked = False
+                if not marked and isinstance(out, dict):
+                    out = dict(out, package_note=ho.MSG_NOT_MARKED)
+            return out
         except NotSeated as e:
             return JSONResponse(status_code=409, content={"error": str(e), "unseated": True,
                                                           "address": e.address})
@@ -202,10 +245,11 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
     @app.post("/api/join/{dep}/deposit")
     def deposit(dep: str, intake_url: str = Form(...), deployment: str = Form(""),
                 invite: str = Form(""), identity: str = Query(""),
-                form_identity: str = Form("", alias="identity")):
+                form_identity: str = Form("", alias="identity"), full_name: str = Form("")):
         try:
             with _as(svc, dep, identity, form_identity):
-                return svc.deposit(dep, intake_url, deployment or None, invite or None)
+                return svc.deposit(dep, intake_url, deployment or None, invite or None,
+                                   full_name=full_name or None)
         except JoinError as e:
             return _err(e)
 

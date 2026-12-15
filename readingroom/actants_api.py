@@ -8,6 +8,9 @@
     POST /api/archives/<a>/machines/invites/<uuid>/link     the link sealed to this machine for its ask (no-store)
     POST /api/archives/<a>/machines/cancel/plan             `{invite_id, reason?}`
     POST /api/archives/<a>/machines/cancel/confirm          `{digest}`: files `revoke_machine_invite`
+    GET  /api/archives/<a>/machines/waiting                 the machines waiting to be admitted (the custodian's signed answer)
+    POST /api/archives/<a>/machines/admit/plan              `{invite_id, address, last4, deposit_uuid?}`: the card for a waiting row
+    POST /api/archives/<a>/machines/waiting/dismiss         `{invite_id, address, deposit_uuid?}`: "It isn't mine" (hides, files nothing)
     POST /api/archives/<a>/machines/confirm/plan            `{invite_id, address, handle?}`: the confirmation card
     POST /api/archives/<a>/machines/confirm/confirm         `{digest, address}`: signs and files `confirm_machine`;
                                                             any other address than the card's is refused
@@ -120,6 +123,29 @@ def mount_actants(app: FastAPI, svc: ActantService, cleanup: CleanupService) -> 
             return bad
         b = b or {}
         return run(svc.confirm_machine, archive, b.get("digest"), b.get("address"))
+
+    @app.get("/api/archives/{archive}/machines/waiting")
+    def waiting(archive: str, fresh: int = 0):
+        """The machines waiting to be admitted, from the custodian's signed answer (never blocks; a failure is
+        `state: cannot_tell`, never an empty list)."""
+        return run(svc.waiting, archive, fresh=bool(fresh))
+
+    @app.post("/api/archives/{archive}/machines/admit/plan")
+    def admit_plan(archive: str, b: Optional[dict] = Body(default=None),
+                   x_mnem_confirm: Optional[str] = Header(default=None)):
+        if (bad := guard(archive, x_mnem_confirm)) is not None:
+            return bad
+        b = b or {}
+        return run(svc.plan_admit, archive, b.get("invite_id"), b.get("address"), b.get("last4"),
+                   b.get("deposit_uuid"))
+
+    @app.post("/api/archives/{archive}/machines/waiting/dismiss")
+    def waiting_dismiss(archive: str, b: Optional[dict] = Body(default=None),
+                        x_mnem_confirm: Optional[str] = Header(default=None)):
+        if (bad := guard(archive, x_mnem_confirm)) is not None:
+            return bad
+        b = b or {}
+        return run(svc.dismiss, archive, b.get("invite_id"), b.get("address"), b.get("deposit_uuid"))
 
     @app.post("/api/archives/{archive}/machines/cleanup/{command_id}/plan")
     def cleanup_plan(archive: str, command_id: str, x_mnem_confirm: Optional[str] = Header(default=None)):

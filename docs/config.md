@@ -62,6 +62,7 @@ exposes no `System.Account`, so it degrades to "balance —" while the address s
   and never a query string, a tracking parameter or anything about the person. The "not now" is kept in
   `<data dir>/mnembyte-offer.json`, never in a book.
 - `MNEM_AGENTS_DIR` — where agent environments live (`docs/agent-environments.md`); default `~/.mnem-agents`.
+- `MNEM_ARCHIVES_HOME` — where archive environments live, one folder each (`docs/environment-check.md`); default `~/mnem-archives`. The same variable `ops/run-archive.py` uses for that root.
 - `MNEM_SCHEDULED_TASKS_DIR` — Claude's scheduled-tasks folder, read (never written) for an agent's schedule state;
   default `~/.claude/scheduled-tasks`.
 - `MNEM_AGENT_ENV`, `MNEM_HOME_ROOM_URL` — set by an agent environment's `bin/env`: the folder this room serves as

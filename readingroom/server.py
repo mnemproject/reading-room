@@ -425,6 +425,15 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 return JSONResponse(status_code=403,
                                     content={"error": "writers require a same-origin signal "
                                              "(Origin, Referer, or Sec-Fetch-Site)"})
+            # AG2: in an AGENT'S room the three chain writes of a join (deposit, bind-principal, register) need the
+            # person's confirmed click, given in the person's room (agent_registration.py): a one-time gate token
+            if cfg.agent_env:
+                from .agent_registration import GATE_HEADER, consume_gate, gated_step
+                step = gated_step(request.method, request.url.path)
+                if step and not consume_gate(os.path.expanduser(cfg.agent_env), step, request.headers.get(GATE_HEADER)):
+                    return JSONResponse(status_code=403, content={
+                        "error": "a chain write by an agent needs the person's word, given in the person's room "
+                                 "(Environments, this agent, Register); nothing was sent"})
             # A CONFIRMED TARGET (target.py): a write that names the card the person said yes to is refused
             # when it resolves to another chain, channel, book or identity — checked here, before any route
             if request.headers.get("x-mnem-target") is not None:
@@ -485,7 +494,10 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     @app.get("/healthz")
     def healthz() -> dict:
         # which build answers: the updater's health check and `mnem doctor` read the version and line here
-        return {"ok": True, "version": __version__, "line": BUILD["line"], "commit": BUILD["commit"]}
+        env = getattr(app.state, "room_env", None)
+        # `room` is this room's own random id (not a secret): a prompt written for one room checks it before acting
+        return {"ok": True, "version": __version__, "line": BUILD["line"], "commit": BUILD["commit"],
+                **({"room": env.room_id} if env else {})}
 
     @app.get("/api/chain")
     def chain_status(archive: Optional[str] = None) -> JSONResponse:
@@ -583,7 +595,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     app.state.lifecycle = LifecycleStates(book_svc.namespace_book_states, identity=book_svc.join.active_identity)
     ns_svc = NamespaceService(book_svc.holdings, book_svc.namespace_reader, identity=book_svc.join.active_identity,
                               states=app.state.lifecycle, address=book_svc.join.address,
-                              grants=book_svc.join.invite_grants)
+                              grants=book_svc.join.invite_grants,
+                              grants_pending=book_svc.join.invite_grants_pending)
     app.state.namespaces = ns_svc
     # SEATS (O17): "seat me / seat someone / leave", staged and shown; signed with the person's own key (the same
     # chain signer as the principal-channel bind and the NFT transfers) only on their Confirm of that exact plan
@@ -627,6 +640,11 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     app.state.machine_register = MachineRegisterService(
         join_svc, book_svc, staging_svc, app.state.machine, lambda archive: directory_from_books(ns_svc, browse_svc, archive))
     mount_machine_register(app, app.state.machine_register)
+    # AN EXISTING BOOK BECOMES A KILAI REPO (plan, then run on the person's yes; readingroom/repo_init.py)
+    from .repo_init import RepoInitService
+    from .repo_init_api import mount_repo_init
+    app.state.repo_init = RepoInitService(book_svc, staging_svc)
+    mount_repo_init(app, app.state.repo_init)
     from .updates_api import mount_updates
     mount_updates(app, cfg.resolved_data_dir)
     # AGENT ENVIRONMENTS (readingroom/environments.py): the Environments menu, /agents/new, and starting an agent's room.
@@ -640,6 +658,10 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     app.state.agent_candidates = CandidateStore()
     mount_environments(app, app.state.environments, app.state.agent_candidates, deployments=lambda: join_svc.deployments(),
                        this_agent=this_agent, home_url=home_room_url)
+    # THE ENVIRONMENT CHECK AND REMINDER (readingroom/environment_check.py): stat-only, information only, never blocks
+    from .environment_check_api import mount_environment_check
+    mount_environment_check(app, roots=lambda: [r for r in (cfg.archives_dir, app.state.environments.root) if r],
+                            scheduled_tasks_dir=app.state.environments.scheduled_tasks_dir)
     # the browse page asks the code service ONE question — is this book a repository — so the page
     # it renders already carries the right default view
     mount_browse(app, browse_svc, code=code_svc)
@@ -758,17 +780,37 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .cleanup import CleanupService
     def _chain(archive: str):
         return book_svc.namespace_reader(archive)        # looked up per call: one door, read when asked
-    app.state.actants = ActantService(join_svc, book_svc, chain=_chain, snapshot=ns_svc.snapshot, mailbox=mailbox_svc)
+    # WHICH MACHINES WAIT TO BE ADMITTED (readingroom/machine_requests.py): asked of the custodian through the intake's
+    # signed machine-requests lane, in the background; the answer is checked against the custodian address read from
+    # the chain-side whoami (never the intake) before any row is shown
+    from .machine_requests import IntakeMachineRequests
+
+    def _custodian_address(archive: str):
+        live = book_svc.live_whoami(archive)
+        c = (((live[0] if live else None) or {}).get("custodian") or {}).get("address")
+        return c if isinstance(c, str) and c else None
+    app.state.machine_requests = IntakeMachineRequests(join_svc, _custodian_address)
+    app.state.actants = ActantService(join_svc, book_svc, chain=_chain, snapshot=ns_svc.snapshot, mailbox=mailbox_svc,
+                                      machine_requests=app.state.machine_requests)
     app.state.cleanup = CleanupService(book_svc, browse_svc, staging_svc, mailbox_svc, chain=_chain)
     mount_actants(app, app.state.actants, app.state.cleanup)
     # AUTOMATED INBOX PROCESSING: the room applies every identity's mail on its own timer when the person
     # turns it on; the agent part (tasks + the prompt) is served beside it
     from .inbox_automation import InboxAutomation
     from .inbox_automation_api import mount_inbox_automation
+    from . import room_env
+    app.state.room_env = room_env.from_process(cfg.resolved_data_dir, cfg.port, room_loopback_url(cfg.host, cfg.port))
     app.state.inbox_automation = InboxAutomation(mailbox_svc, cfg.resolved_data_dir,
                                                  room_loopback_url(cfg.host, cfg.port),
-                                                 collect=browse_svc.collect_keys, staging=staging_svc)
+                                                 collect=browse_svc.collect_keys, staging=staging_svc,
+                                                 env=app.state.room_env)
     mount_inbox_automation(app, app.state.inbox_automation)
+    # FR9: what an AI has filed under research/, with its date shard (read-only page over the existing GET routes)
+    from .research_filed_api import mount_research_filed
+    mount_research_filed(app)
+    # FR1: the copy-only research starter (a prompt for the person to paste; launches nothing, writes nothing)
+    from .starters_api import mount_starters
+    mount_starters(app, lambda: getattr(app.state, "room_env", None), lambda: join_svc.deployments())
     # THE ROOM PAGE (lists plan, L2): the principal book as lists; derived lists reuse home's reads
     from .room import RoomService
     from .room_api import mount_room
@@ -958,14 +1000,23 @@ def main() -> None:  # pragma: no cover — the console entrypoint
                    help="serve https for every <name>.local with the room's own local authority "
                         "(readingroom tls init; docs/desktop-app-plan.md §4) instead of an mkcert file; "
                         "MNEM_ROOM_LOCAL_TLS=1 turns it on, --no-local-tls off")
+    sub.add_parser("build-check", help="is this build current? reads the public release feed, writes nothing")
     t = sub.add_parser("tls", help="the room's local certificate authority for https://<name>.local")
     t.add_argument("what", choices=["status", "init", "trust-command"])
     issue.add_parser(sub)       # `readingroom issue`: a prefilled GitHub issue link; sends nothing
     from . import headless_join
     headless_join.add_parser(sub)   # `readingroom join --headless`: a machine with no browser (actants design §8)
+    from . import agent_cache
+    agent_cache.add_parser(sub)     # `readingroom cache usage|bound|purge <slug>`: an agent's git cache (design §3.8, WK10)
     a = ap.parse_args()
+    if a.cmd == "cache":
+        raise SystemExit(agent_cache.main(a))
     if a.cmd == "join":
         raise SystemExit(headless_join.main(a))
+    if a.cmd == "build-check":
+        from . import freshness
+        print(freshness.line_for_setup(freshness.check()))
+        raise SystemExit(0)        # never fails a setup: setup must work offline
     if a.cmd == "tls":
         raise SystemExit(tls_main(a.what, Config.from_env().resolved_data_dir))
     if a.cmd == "issue":

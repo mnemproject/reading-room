@@ -133,5 +133,161 @@
     });
   });
 
+  // ---- machines waiting to be admitted: the custodian's SIGNED answer, checked by the room before a row is shown ----
+  function localTime(iso) {
+    var t = el('time', null, iso ? new Date(iso).toLocaleString() : '—');
+    if (iso) { t.dateTime = iso; t.title = iso + ' (' + (Intl.DateTimeFormat().resolvedOptions().timeZone || 'local') + ': ' + new Date(iso).toLocaleString() + ')'; }
+    return t;
+  }
+  function ago(iso) {
+    if (!iso) return '';
+    var m = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+    return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : Math.round(m / 60) + ' h ago';
+  }
+  function copyButton(text, label) {
+    var b = el('button', 'btn', label || 'Copy'); b.type = 'button';
+    b.addEventListener('click', function () {
+      if (navigator.clipboard) navigator.clipboard.writeText(text).then(function () { b.textContent = 'Copied'; });
+    });
+    return b;
+  }
+  // the first 8 and last 4 marked three ways: bold, a thin separator, and a spoken label
+  function markedAddress(addr) {
+    var p = el('p', 'mono'); p.setAttribute('aria-label', 'first eight ' + addr.slice(0, 8).split('').join(' ') +
+      ', last four ' + addr.slice(-4).split('').join(' '));
+    p.appendChild(el('strong', null, addr.slice(0, 8))); p.appendChild(el('span', 'faint', ' … '));
+    p.appendChild(el('strong', null, addr.slice(-4)));
+    return p;
+  }
+  var waitingTries = 0, shownSig = null;
+  function list_() { return $('mm-waiting-list'); }
+  function loadWaiting(fresh) {
+    var status = $('mm-waiting-status'), list = $('mm-waiting-list');
+    get('/waiting' + (fresh ? '?fresh=1' : '')).then(function (r) {
+      if (!r.ok) { status.textContent = r.j.error || 'Could not check.'; return; }
+      var o = r.j;
+      if (o.state === 'checking') {
+        status.textContent = 'Asking your custodian…';
+        if (++waitingTries < 40) setTimeout(function () { loadWaiting(false); }, 3000);
+        else status.textContent = 'Your custodian has not answered yet. Use the typed form under Advanced, or check again.';
+        return;
+      }
+      var polling = false;
+      if (o.stale && waitingTries < 40) { waitingTries++; polling = true; setTimeout(function () { loadWaiting(false); }, 3000); }
+      else if (!o.stale) waitingTries = 0;
+      // a re-poll that changed nothing must not rebuild the list: that would wipe a half-typed last 4 and any open sheet
+      var sig = JSON.stringify([o.state, o.rows, o.count, o.hidden, o.truncated]);
+      var same = sig === shownSig && o.state === 'answered';
+      shownSig = sig;
+      if (!same) clear(list);
+      list.dataset.stale = polling ? '1' : '';   // only while something is actually re-polling
+      if (o.state === 'refused') { status.textContent = 'The intake says your custodian did not list machines: ' + o.why + '. (A refusal is not signed, so the room cannot tell it is genuine.)'; return; }
+      if (o.state !== 'answered') {
+        status.textContent = 'Could not check which machines are waiting (' + (o.why || 'cannot tell') + '). This does NOT mean none ' +
+          'is waiting. Use the typed form under Advanced if you have the invite id and address.';
+        return;
+      }
+      var checked = o.checked_at ? ' (checked ' + new Date(o.checked_at).toLocaleTimeString() + ' your time)' : '';
+      if (o.stale) { checked += polling ? ' · an older answer, checking again' : ' · an older answer: press Check now'; list.style.opacity = '0.55'; } else list.style.opacity = '';
+      if (!o.rows.length) {
+        status.textContent = 'No machine is waiting to be admitted' + checked + '. To add a machine, ask your custodian for a machine invite or make one from this page.' +
+          (o.hidden ? ' ' + o.hidden + ' you marked "It isn\'t mine" stay hidden.' : '');
+        return;
+      }
+      var closedOnly = o.rows.every(function (r) { return CLOSED[r.state] && !r.sent; });
+      status.textContent = (closedOnly ? 'No machine is waiting for you to admit' + checked + '. Recently closed ones are listed below.'
+        : o.count === 0 ? 'No machine is waiting for you to admit' + checked + '. The rows below are for your information.'
+        : o.count + (o.count === 1 ? ' machine is' : ' machines are') + ' waiting to be admitted' + checked + '.') +
+        (o.truncated ? ' The list is cut short: ask your custodian for the rest.' : '');
+      if (!same) o.rows.forEach(function (row) { list.appendChild(waitingRow(o, row)); });
+    });
+  }
+  var CLOSED = { seated: 'joined', expired: 'the invite ended: ask your custodian for a new one',
+    declined: 'declined by your custodian: ask them for a new invite if this was your machine',
+    revoked: 'the invite was closed: ask your custodian for a new one' };
+  function waitingRow(o, row) {
+    var li = el('li', 'card');
+    if (row.sent) {
+      li.appendChild(el('p', null, 'Admission sent for ' + row.address_short + '. Waiting for your custodian to approve the seat.'));
+      return li;
+    }
+    if (row.state === 'no_deposit') {
+      li.appendChild(el('p', null, 'Invite ' + row.invite_id + ' is open and nobody has used it yet.'));
+      return li;
+    }
+    if (CLOSED[row.state]) {          // a row the custodian has closed (or the person's machine has joined): history, not a request
+      li.className = 'card closed';
+      var c = el('p'); c.appendChild(el('span', 'faint', 'Recently closed · '));
+      c.appendChild(el('strong', null, row.address_short || (row.address ? row.address.slice(0, 8) + '…' + row.address.slice(-4) : 'invite ' + row.invite_id)));
+      c.appendChild(document.createTextNode(' · ' + CLOSED[row.state] + (row.nickname ? ' · calls itself ' + row.nickname + ' (its own claim)' : '')));
+      li.appendChild(c);
+      return li;
+    }
+    var h = el('p'); h.appendChild(el('strong', null, row.address.slice(0, 8))); h.appendChild(el('span', 'faint', '…'));
+    h.appendChild(el('strong', null, row.address.slice(-4))); h.appendChild(document.createTextNode(' wants to join as yours'));
+    li.appendChild(h);
+    var full = el('p', 'mono', row.address); full.style.wordBreak = 'break-all'; li.appendChild(full);
+    li.appendChild(copyButton(row.address, 'Copy address'));
+    var bits = [];
+    if (row.nickname) bits.push('calls itself ' + row.nickname + ' (the machine\'s own claim)');
+    var meta = el('p', 'note', bits.join(' · ')); 
+    meta.appendChild(document.createTextNode((bits.length ? ' · ' : '') + 'deposited ')); meta.appendChild(localTime(row.deposited_at));
+    meta.appendChild(document.createTextNode(' (' + ago(row.deposited_at) + ')'));
+    if (row.invite_expires_at) { meta.appendChild(document.createTextNode(' · invite ends ')); meta.appendChild(localTime(row.invite_expires_at)); }
+    if (row.namespaces.length) meta.appendChild(document.createTextNode(' · would join ' + row.namespaces.join(', ')));
+    meta.appendChild(document.createTextNode(row.origin === 'console' ? ' · made in the custodian\'s console' : row.origin === 'self' ? ' · made by you' : ''));
+    li.appendChild(meta);
+    if (row.handle_warning) li.appendChild(el('p', 'danger', row.handle_warning));
+    if (row.deposits_on_invite > 1) li.appendChild(el('p', 'danger', 'This link was used by more than one machine: admit only for the one in front of you.'));
+    var st = el('p', 'note'); st.setAttribute('aria-live', 'polite'); li.appendChild(st);
+    var box = el('div'); li.appendChild(box);
+    var texts = { held: 'Held' + (row.hold_until ? ' until ' + new Date(row.hold_until).toLocaleString() : '') + '; any of your machines can cancel.',
+      admitted: 'Recorded. Your custodian approves the seat next.', seated: 'Joined' + (row.nickname ? ' as ' + row.nickname : '') + '.',
+      declined: 'Declined by your custodian. Ask them for a new invite if this was your machine.',
+      expired: 'The invite ended. Ask your custodian for a new one.', revoked: 'The invite was closed. Ask your custodian for a new one.' };
+    if (!row.admittable) { st.textContent = texts[row.state] || ''; return li; }
+    li.appendChild(el('p', 'note', 'Open Reading Room on the new machine. It shows the same first 8 and last 4 characters. If they match, admit. ' +
+      'If they do not, or you did not just set up a machine, press It isn\'t mine.'));
+    var lab = el('label', 'prof-field'); lab.appendChild(el('span', 'k', 'the last 4 characters the NEW machine shows'));
+    var tail = el('input', 'mono'); tail.maxLength = 4; tail.autocomplete = 'off'; tail.spellcheck = false; tail.size = 6; lab.appendChild(tail); li.appendChild(lab);
+    var row_ = el('div', 'btn-row'); li.appendChild(row_);
+    row_.appendChild(button('Admit this address', function (b) {
+      if (list_().dataset.stale) { b.disabled = false; err('This list is being checked again. Try in a moment.'); return; }
+      err('Checking with your custodian before showing the sheet; this can take up to a minute…');
+      post('/admit/plan', { invite_id: row.invite_id, address: row.address, last4: tail.value.trim(), deposit_uuid: row.deposit_uuid }).then(function (x) {
+        b.disabled = false; if (!x.ok) { err(x.j.error); return; }
+        if (!box.isConnected) { err('The list changed while this was being checked; press Admit again.'); return; }
+        err('');
+        clear(box);
+        box.appendChild(el('div', 'eyebrow', 'the sheet · admit this address'));
+        var big = markedAddress(x.j.address); big.style.fontSize = '1.4em'; box.appendChild(big);
+        var f = el('p', 'mono', x.j.address); f.style.wordBreak = 'break-all'; box.appendChild(f);
+        var dl = el('dl', 'fields'); fields(dl, [['person', x.j.handle], ['archive', x.j.archive], ['signed by', 'this machine (' + x.j.confirmer.slice(0, 8) + '…' + x.j.confirmer.slice(-4) + ')'],
+          ['effect', 'this signs a statement from this machine; the new machine is not seated until your custodian approves the seat']]); box.appendChild(dl);
+        box.appendChild(button('Sign and send my admission', function (sb) {
+          post('/confirm/confirm', { digest: x.j.digest, address: x.j.address }).then(function (y) { if (!y.ok) { sb.disabled = false; err(y.j.error); return; } window.location.reload(); });
+        }, true));
+      });
+    }, true));
+    row_.appendChild(button('It isn\'t mine', function (b) {
+      post('/waiting/dismiss', { invite_id: row.invite_id, address: row.address, deposit_uuid: row.deposit_uuid }).then(function (x) {
+        b.disabled = false; if (!x.ok) { err(x.j.error); return; }
+        clear(box); st.textContent = x.j.note; box.appendChild(copyButton(x.j.message, 'Copy message for your custodian'));
+        tail.disabled = true;
+      });
+    }));
+    row_.appendChild(button('Close the whole invite', function (b) {
+      post('/cancel/plan', { invite_id: row.invite_id, reason: 'not mine: ' + row.address.slice(0, 8) + '…' + row.address.slice(-4) }).then(function (x) {
+        b.disabled = false; if (!x.ok) { err(x.j.error); return; }
+        clear(box); box.appendChild(el('p', 'danger', 'This also closes the door for a machine that really is yours. Your custodian would have to make a new invite.'));
+        sheetBox(box, 'the sheet · close invite ' + x.j.invite_id, [['filed by', x.j.short], ['effect', x.j.effect]], 'Yes, close the whole invite', function () {
+          post('/cancel/confirm', { digest: x.j.digest }).then(function (y) { if (!y.ok) { err(y.j.error); return; } window.location.reload(); }); });
+      });
+    }));
+    return li;
+  }
+  $('mm-waiting-refresh').addEventListener('click', function () { waitingTries = 0; $('mm-waiting-status').textContent = 'Asking your custodian…'; loadWaiting(true); });
+
   load();
+  loadWaiting(false);
 })();

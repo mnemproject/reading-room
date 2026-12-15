@@ -28,7 +28,7 @@ import fcntl
 import json
 import os
 import pty
-import select
+import selectors
 import shlex
 import signal
 import struct
@@ -83,14 +83,19 @@ def record(cmd: list, *, width: int = 120, height: int = 40, echo=None) -> tuple
     events, size, cut = [], 0, False
     exited_at = None
     finished = False
+    sel = None
     try:
+        # not select.select: it raises ValueError for any fd >= 1024. Made INSIDE the try so a failure here (EMFILE)
+        # still restores the signal handlers, closes the pty and reaps the child
+        sel = selectors.DefaultSelector()
+        sel.register(master, selectors.EVENT_READ)
         while True:
             if exited_at is None and p.poll() is not None:
                 exited_at = time.monotonic()
             if exited_at is not None and time.monotonic() - exited_at > DRAIN_S:
                 break                           # a background process still writing must not keep us here
             try:
-                r, _, _ = select.select([master], [], [], 0.1)
+                r = sel.select(0.1)
             except InterruptedError:
                 continue
             if r:
@@ -128,6 +133,8 @@ def record(cmd: list, *, width: int = 120, height: int = 40, echo=None) -> tuple
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
+        if sel is not None:
+            sel.close()
         os.close(master)
         rc = p.wait()
         for s_, h in old.items():

@@ -8,7 +8,7 @@ version = "0.0.1"
 description = "Content layer: content-addressed store (blake3 kuri) + pluggable backends"
 requires-python = ">=3.11"
 dependencies = ["blake3>=0.4", "cryptography>=50", "certifi>=2024",
-  "mnem-core==0.18.0"]  # >=50: ML-KEM (keywrap v2). mnem-core: the moved modules (B10); resolved from services/_wheels (PIP_FIND_LINKS), see services/_wheels/README.md
+  "mnem-core==0.20.1"]  # >=50: ML-KEM (keywrap v2). mnem-core: the moved modules (B10); resolved from services/_wheels (PIP_FIND_LINKS), see services/_wheels/README.md
 
 [tool.setuptools.packages.find]
 include = ["content*"]

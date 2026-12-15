@@ -45,4 +45,5 @@ pythonpath = ["."]
 markers = [
     "chain_provider: inject a chain read client into the Reading Room app (arg: 'deployment')",
     "real_graph_gate: meet E3's soft graph gate as the room serves it (no second confirmation given for the test)",
+    "serial: timing-sensitive (a wall-time budget) or binds a fixed port: the nightly gate runs these in a second, serial pass after the parallel (-n) one",
 ]

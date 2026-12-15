@@ -22,6 +22,13 @@
   }
   var LANE = { response: 'reply', relay: 'routed request', discovery: 'what you may join', email: 'email', unknown: 'leaf', unreadable: 'unreadable' };
 
+  // machines waiting to be admitted (the custodian's signed answer): shown only when something is waiting
+  fetch('/api/archives/' + encodeURIComponent(A) + '/machines/waiting').then(function (r) { return r.ok ? r.json() : null; }).then(function (o) {
+    if (!o || o.state !== 'answered' || !o.count) return;
+    $('mb-waiting-link').textContent = o.count + (o.count === 1 ? ' machine is' : ' machines are') + ' waiting to be admitted';
+    $('mb-waiting').hidden = false;
+  }).catch(function () {});
+
   function renderList() {
     var ul = $('mail-items'); ul.textContent = '';
     var items = inbox.items || [];

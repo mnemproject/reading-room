@@ -25,7 +25,7 @@
   <!-- THE ROOM, SIMPLIFIED (actants design §13): one place per job. The home names the namespaces, the mailbox and
        me and my machines; the pages that belong to a book or a record are reached from there (Q14: none removed),
        and the rest sit in the footer line below. -->
-  <p class="mono"><a id="ns-link" class="hash" href="#">namespaces →</a> · <a id="mail-link" class="hash" href="#">mailbox →</a> · <a id="machines-link" class="hash" href="#">me and my machines →</a> <span id="mail-badge" class="chip pending" hidden></span></p>
+  <p class="mono"><a id="ns-link" class="hash" href="#">namespaces →</a> · <a id="mail-link" class="hash" href="#">mailbox →</a> · <a id="machines-link" class="hash" href="#">me and my machines →</a> <a id="machines-badge" class="chip pending" href="#" hidden></a> <span id="mail-badge" class="chip pending" hidden></span></p>
 
   <h3>Books, by namespace</h3>
   <!-- NO ROLES AND NO PROJECTS (organization plan O17): your books grouped by the namespace the chain places them in,
@@ -41,6 +41,9 @@
   <!-- "TRY MNEMBYTE" (hosting design §1a): drawn only when the holdings say the person writes in no namespace
        (`mnembyte_offer` in the holdings answer); opens mnembyte.net in a new tab, never makes an account -->
   <div id="mnembyte-offer" hidden></div>
+  <!-- "YOUR FOLDER" (Archivist setup plan §3A.6): the person's one namespace under parann/<archive>/, linked, with "Upload here"
+       when it has one book to write in; "being made" only when an invite named it; nothing otherwise (`your_folder`) -->
+  <div id="your-folder" hidden></div>
   <p class="note" id="holdings-note"></p>
   <div id="holdings"></div>
   </div>
@@ -174,7 +177,7 @@
     <thead><tr><th>filed</th><th>kind</th><th>target</th><th>status</th></tr></thead>
     <tbody id="requests"></tbody>
   </table>
-  <p class="mono note" id="more-links">more: <a id="feed-link" class="hash" href="#">feed</a> · <a class="hash" href="/inbox-automation">inbox automation</a> · <a id="usage-link" class="hash" href="#">usage</a> · <a id="nfts-link" class="hash" href="#">my NFTs</a></p>
+  <p class="mono note" id="more-links">more: <a id="feed-link" class="hash" href="#">feed</a> · <a class="hash" href="/inbox-automation">inbox automation</a> · <a class="hash" href="/start">start a research session</a> · <a class="hash" href="/filed">what my AI has filed</a> · <a id="usage-link" class="hash" href="#">usage</a> · <a id="nfts-link" class="hash" href="#">my NFTs</a></p>
 </section>
 
 <!-- raised by the status check when an ask that was open comes back settled -->
@@ -198,5 +201,6 @@
 <script src="{{ static('star.js') }}"></script>
 <script src="{{ static('services.js') }}"></script>
 <script src="{{ static('mnembyte_offer.js') }}"></script>
+<script src="{{ static('your_folder.js') }}"></script>
 <script src="{{ static('home.js') }}"></script>
 {% endblock %}

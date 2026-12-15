@@ -4,6 +4,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Form
 from fastapi.responses import JSONResponse
 
+from . import your_folder
 from .books import BookService
 from .session import JoinError
 
@@ -41,6 +42,12 @@ def mount_home(app: FastAPI, svc: BookService, namespaces=None, room=None, offer
                 h["by_namespace"] = ns.home_groups(archive, h, starred=stars)
             except Exception as e:  # noqa: BLE001 — the holdings still answer
                 h["by_namespace_error"] = f"{type(e).__name__}: {e}"
+        # "YOUR FOLDER" (Archivist setup plan §3A.6, N6): the person's one namespace under parann/<archive>/, read from the
+        # seats just read; a seat not there yet is "being made", never an error (readingroom/your_folder.py)
+        try:
+            h["your_folder"] = your_folder.view(archive, h.get("by_namespace"), h.get("by_namespace_error"))
+        except Exception:  # noqa: BLE001 — a note on the home never takes the home down
+            pass
         # "TRY MNEMBYTE" (hosting design §1a): offered when the PERSON writes in no namespace of any archive the room
         # holds; this archive's seats come from the tree just read, the others' only if this one has none.
         # Seats the chain did not prove offer nothing (mnembyte_offer.view)

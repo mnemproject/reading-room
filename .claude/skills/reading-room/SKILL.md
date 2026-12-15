@@ -146,12 +146,20 @@ with the standing rule's `self_publish_reason` quoted as given.
 
 ## Join an archive (once per machine)
 
-This is the person's job in the browser at `$R/join`. Don't drive it through the API: minting shows 12
-words they must write down, and the backup gate is theirs to pass. The steps are: mint an identity →
+This is the person's job in the browser at `$R/join`. Don't drive it through the API: minting shows 24
+words (12 for an identity minted before 2026-12-05) they must write down, and the backup gate is theirs to pass. The steps are: mint an identity →
 confirm the backup → paste the archive's **intake URL** → wait for the custodian to seat them → keys
 unwrap → register. You can watch progress with `curl -s $R/api/join/<archive>/state` and explain each
 step. A long wait at "pending" means the custodian has not seated them yet. That wait is normal; it is
 not an error.
+
+A person who already has an identity does not mint: the join page offers **Restore** first (handover package, encrypted backup
+file, recovery words), then "make a new identity". The package door opens a package BEFORE any identity exists (`readingroom/handover_open.py`, `docs/sealed-package.md`
+"HO4"): the person gives the file and its passphrase to the room, checks the manifest, and the room restores from the encrypted backup
+inside; a second open of the same package shows a finding. All three doors work today. The handover, agent-move and custodian-env packages are one sealed container
+(`readingroom/sealed_package.py`, `docs/sealed-package.md`): Argon2id from a passphrase THE PERSON chose (16 characters at least),
+ChaCha20-Poly1305. It is built and opened in the room by the person; you never ask for, read or relay a passphrase, a package's
+contents or a backup file, and you describe the steps only.
 
 ## See what they hold
 
@@ -205,6 +213,41 @@ What the viewer shows:
 - **A bookmark or a deck** opens its own page (the bookmark page, the presenter).
 
 The pane reads only. Pushing, filing and every other write still need the person's word, as everywhere else here.
+
+## Make an existing book a code book (a kilai repo)
+
+The room shows a book as a code book only when it carries `/repo/meta/repo.yobj`. A book whose files were pushed as
+plain files is not one. This door makes it one, in the seats' shape: a plan that signs nothing, then a run on the
+person's yes. Up to three acts (the import anchor, `vcs_init`, `vcs_commit`) are signed with the acting identity's key (read through `JoinService.keys()` inside the room;
+you never touch a key).
+
+```bash
+# 1. a plan signs nothing, so plan freely
+curl -s -X POST -H 'Origin: http://127.0.0.1:8377' -H 'Content-Type: application/json' \
+  -d '{"message":"Initial commit"}' "$R/api/archives/<a>/books/<uuid>/repo/plan"
+#   → the sheet: who acts, book + channel, the acts still to do, import_count / import_sample, size_note (the recorded size roughly doubles),
+#     after_checks (docs/repo-init.md), target_fingerprint, digest; `blocked: true` + refused_paths when your own paths collide with /repo/ or /worktrees/
+#   → {"already_a_repo": true} when /repo/meta/repo.yobj and refs/heads/main are both there: nothing to do
+# 2. show the person the target card (GET …/target-card) AND the sheet; on their yes only:
+curl -s -X POST -H 'Origin: http://127.0.0.1:8377' -H 'Content-Type: application/json' \
+  -H 'X-Mnem-Target: <target_fingerprint>' -d '{"digest":"<digest>"}' "$R/api/archives/<a>/books/<uuid>/repo/run"
+#   → {status: landed|readback_failed|already, anchored, done: [import, vcs_init, vcs_commit], commit, readback: {repo_meta, main_ref, head}}
+```
+
+- `vcs_commit` snapshots `/worktrees/main/`, not the book's root. When the book's files sit at its root, the plan's first
+  act is an **import**: the existing leaves are GRAFTED under `/worktrees/main/<path>` (the same leaf yObjs, same
+  content kuris, ytypes and facts; nothing is unsealed or re-sealed and no new leaf arikuri is filed) and ONE signed
+  commit anchors it. Then `vcs_init` (about ten signed extrinsics: the lock, the types, the repo singleton, the op
+  commit) and `vcs_commit` (a few). The sheet's `signed_extrinsics`, `import_count` and `import_bytes` say so.
+  **The originals are not deleted**, so each file is at two paths until the person tidies the old ones (a separate,
+  deliberate step). A book with nothing to commit is refused: the first commit would be empty. A worktree that already
+  holds some files while others sit at the root is a sheet `warnings` entry: only what is under `/worktrees/main/` is
+  committed.
+- The run reads the chain and the book again. A moved book, a spent or expired sheet or a wrong `X-Mnem-Target` is a
+  409 and signs nothing. A run that died between acts is finished by the next plan and run (the plan lists only the acts
+  still to do). A run on a book that already is a repo anchors nothing. A plan and a run are refused when the book has staged changes.
+  An act that fails midway answers 500 with `landed` (the acts already on the chain) and `unknown` (the act that raised, whose outcome is UNKNOWN: it may have reached the chain, e.g. a relay timeout; `anchored` is null then). A fresh plan reads the chain.
+- Done when the response's `readback` shows `repo_meta` and `main_ref` and the room's code view opens the book.
 
 ## Save files into a book
 
@@ -401,6 +444,36 @@ have not seen.
 — goes through the `path-authority` skill first: how many in ten years, what tells them apart, date shard
 (`YYYY/MM/DD`) or ID shard (`<2>/<2>/<2>`), and its short approval block. A folder per item at the top of an area
 is never right.
+
+### Research filing (PROPOSED paths: nothing is filed until the person says yes)
+
+Research an AI does for the person goes in a data book called `research` inside their own namespace `parann/<archive>/<slug>/`.
+Inside that book, `readingroom/research.py` makes the paths: a session at `/timeline/YYYY/MM/DD/<HHMM>-<topic>.yobj` (UTC; the
+room's namespace timeline, so `/timeline/list.yobj` is its marker; a same-minute clash gets `-2`), the topic's page at
+`/topics/<first character>/<topic>.yobj`, outside pages under `/archives/<reverse-domain shard>/…`. These layouts are PROPOSED:
+the path-authority rows say ASK, and the person's yes on them is required before the first filing, as always. Show the target
+card, stage through the room's upload API, push only on their word. Captured pages keep their licence use (`use`, `republish`);
+publishing research never publishes `/archives/`. See `docs/research-filing.md`.
+
+### The research starter (copy only)
+
+`/start` ("start a research session" on the home) shows ONE prompt for the person to copy into Claude Code or Codex on
+this computer: the room's environment steps (with a research keys warning: the room signs, the AI never reads or types key
+material), then the research session (ask what to research; file in their `research` book at the PROPOSED layout in
+"Research filing" above; show the target card and wait for the yes before any action on a book; stage, show, push only on
+their word; offer "Make this a project" if it grows). It is text only: no button launches Claude, nothing is sent anywhere,
+the routes write nothing. Built by `readingroom/starters.py` (layout text from `readingroom/research.py`), checked by
+`assert_prompt_clean`.
+
+### What the AI has filed (the /filed page; an extra, not a design build row)
+
+`/filed` ("what my AI has filed" on the home) lists what sits under `/timeline/` in the person's `research` data book, newest
+first (day, then the `HHMM` prefix), one row per session: its path and the date shard it is filed in (`yyyy/mm/dd`). Anything
+under `/timeline/` that is not filed as `/timeline/YYYY/MM/DD/<HHMM>-<topic>.yobj` (a stray file, a non-date folder, an
+impossible date) is listed too, as "unsorted", never hidden. It reads through the room's list route (bounded: 50 rows, 120
+listings; it says when there is more) and writes, moves and deletes nothing. Each row is a link to the room's browse page for
+that item (`$R/browse/<archive>/<book>?folder=<dir>/&select=<path>&open=1`); show an item the AI filed by opening that link in the
+browser pane, not by quoting a path.
 
 ## An approved plan is kept on its chain
 
@@ -828,7 +901,7 @@ an acknowledgement.
   set, when `identity` is not the room's active identity, or when the room's archivist predates `connect_drive`.
 - **A new book on mnemdrive** is `create_book` with `params.drive: true` (the home page's request form has a
   *Connect it to mnemdrive* box when a mnemdrive is set and `connect_supported`):
-  `{"project_id":"…","purpose":"data","drive":true}`. Its reply names the book (`book_uuid:`); collect keys
+  `{"namespace":"/team","purpose":"data","drive":true}`. Its reply names the book (`book_uuid:`); collect keys
   (`POST …/collect-keys`) and it shows `on` once mnemdrive has its key. `POST …/requests` takes an optional
   `identity` (the form sends the one it read): an ask named for one identity is refused (409) when the room now
   acts as another.
@@ -856,6 +929,71 @@ refused (including an ask the custodian rejected, failed, closed or answered —
 the room stopped answering after filing (it prints where things stand and the command that resumes). The link
 rules above apply to its output: never into a file.
 
+## Namespaces and books: the model
+
+- **Namespaces are departments.** A book lives in exactly one namespace (a project is optional, and retired in the
+  room). Namespaces nest (`/kilai/example`). A namespace's own book holds only `children/` entries and manifests: it is
+  a container, empty of files by design. Content goes in books inside it.
+- **Path rule:** lowercase `[a-z0-9-]`, first character `[a-z0-9]`, never all digits, depth at most 8.
+- **`create_namespace`** params are exactly `{display, sealed, admin}`. `sealed` = inherits governance, not
+  membership. `admin: true` seats the REQUESTER as an actant of the new channel, which governs everything beneath it
+  (there is no separate admin role). The namespace channel is made with no other seats.
+- **`create_book`** names a namespace (preferred) or a project; with neither it is refused. Purposes: `code`, `data`.
+- **Seats:** actant (read/write) and listener (read) per channel. A seat is not a key. Never seat an agent or a
+  department machine as an actant of a namespace.
+- **Known issue** (archivist #1445 design, fixed by #1448, merged 2026-12-12 13:47Z): a `create_book` into a namespace
+  made by `create_namespace` can fail with `NodeDoesNotExistInChannelActantSet` only where the archive's toolbox
+  predates the #1448 deploy. The book may already exist: do not file a second ask. Ask the custodian to re-approve
+  after the fix.
+
+## Suggest a namespace
+
+When the person wants a new place for things, YOU propose it, the way "Propose the path before you archive anything"
+proposes a folder (folders INSIDE a book are the `path-authority` skill's; this is the level above). No automation does
+this today.
+
+1. Read what exists: `GET $R/api/archives/<a>/namespaces`, `…/holdings`, and the vocabulary. Prefer an existing namespace.
+2. Propose the namespace path and the book's name and purpose. Say in one line why, and how deep it nests.
+3. Follow the person's conventions if they state them. Ask whether they have one (for example data under
+   `<owner>/…` and code under `kilai/<owner>/…`); it is an example to ask about, not a rule of the room.
+4. Show the exact asks in order: parent namespace first, then the child, then the book. The custodian approves each by
+   hand and each is a chain action that can take about 1–3 minutes; that is normal. Name `sealed` and `admin` as
+   THEIR choice.
+5. File only on their yes, ONE ask at a time, and read the custodian's answer back (`GET …/requests`, the mailbox)
+   before the next.
+
+A namespace is never created by the room itself or by an agent: it is an ask, and the custodian decides.
+
+## What can be done, and who decides
+
+| action | the person (in the room) | the custodian (console) |
+|---|---|---|
+| create a namespace / book (`create_namespace`, `create_book`) | files it | approves by hand; a standing rule covers only a `create_book` that names a project, never `create_namespace` or a projectless `create_book` (a narrow lane is **proposed** in archivist #1443, not in force) |
+| seats (plan / run) | signs the plan with their key | — (a seat is not a key: the custodian delivers the key when asked) |
+| request keys, `grant_read`, `grant_write` | files, then applies the delivered grant | approves (a standing rule may cover grants, balance and stream capability) |
+| archive / activate a book or namespace | files the ask (`activate` to reopen) | approves |
+| connect a book to mnemdrive | files `connect_drive` | approves |
+| departments, directory profile | edits their own | — |
+| uploads, pushes (`/approve`), conversation record | stages freely, pushes on their word | — |
+
+Nothing here is signed by an agent: it stages, shows and asks; the person signs in the room and the custodian approves
+in the console.
+
+## Who works which inbox
+
+- **The person's own room inbox** can be worked by an agent (a Claude app scheduled task, Claude Code `/loop`; Codex or
+  another agent can use the same HTTP API with the room's prompt) running ON ONE MACHINE per room, set up on the room's
+  inbox-automation page (design: reading-room #386, in progress). It is per wallet. The agent gets a PATH and an
+  identity header only, never keys. Unattended runs are for machine or agent identities only. Several machines each
+  have their own room and wallet; there is no shared wallet.
+- **The custodian's inbox** is worked in the custodian CONSOLE, not a room: approving needs the chain hand (the
+  toolbox) and the custodian's authenticator. On the move the custodian can use an AI client (Claude Duet) through the
+  console's remote MCP API. Today that is READ-ONLY (inbox, people and toolbox reads; a later version is designed to
+  prepare reject, reply and close only). Approvals, grants and namespace or book creation stay human clicks in the
+  console with a one-time code; there is no `toolbox:write`. Only the custodian is connected to Duet for now; an
+  ordinary person's room is not.
+- **An agent never approves, signs, seats or reads keys**, in either inbox.
+
 ## Ask the custodian for something
 
 Requests are typed, signed leaves in the archive's request book. The custodian decides them in their
@@ -874,7 +1012,7 @@ curl -s $R/api/archives/<a>/requests                       # status: pending →
 |---|---|---|---|
 | write to a book | `grant_write` | the book uuid | — |
 | read a book | `grant_read` | the book uuid | — |
-| a new book in a namespace | `create_book` | the book's label | `{"namespace":"/team","project_id":"…","purpose":"data"}` |
+| a new book in a namespace | `create_book` | the book's label | `{"namespace":"/team","purpose":"data"}` (`project_id` optional) |
 | a new namespace | `create_namespace` | its path, e.g. `/team/events` | exactly `{"display":"Team events","sealed":false,"admin":true}` |
 | a book on mnemdrive | `connect_drive` | the book uuid | `{"reason":"…"}` or none (use `POST …/drive/connect`) |
 | a plain question | `message` | a subject | `{"subject":"…","body":"…"}` |
@@ -888,7 +1026,7 @@ digits and dashes, never all digits). Pick it from the vocabulary's `namespaces`
 with it filled in). A `create_book` may name a namespace and **no** project (archivist NS1c; the vocabulary's
 `create_book_project_optional` says `true`), but it must name one or the other: with neither it is refused before
 anything is written. Such a book is never approved by a standing rule
-(Q-A3): the custodian approves it by hand, and so does every `create_namespace` (non-delegable). Tell the person
+(Q-A3): the custodian approves it by hand, and so does every `create_namespace` (non-delegable today; a narrow opt-in lane is proposed in archivist #1443, not in force). Tell the person
 both before filing. `create_namespace` params are exactly those three fields: `sealed` (inherits governance, not
 membership) and `admin` (seat me as an admin of it) are booleans the person chooses — never default them for them.
 
@@ -898,6 +1036,10 @@ The tree itself is the chain's: `GET $R/api/archives/<a>/namespaces?parent=/` pl
 chain's parent pointers (`source: "chain"`); `(unsorted)` means the chain puts the book in no namespace, and
 `(ch78)` is a namespace no record has named to you yet. On the relay door the chain cannot be read, so the
 answer says `source: "records"` and lists what it could not place under `unread`.
+
+**A stale room.** A room installed from an old zip may lack `create_namespace` and `create_book` by namespace, and
+mints 12 words. `GET $R/api/requests/vocabulary` lists the kinds this room knows; if one is missing, say the room is
+out of date (reading-room design #384 covers the stale release) rather than filing around it.
 
 A filing first returns `anchor: pending`, then shows `landed` once the window commits (a few seconds,
 see `GET $R/api/anchoring`). The custodian's answer shows up in `GET $R/api/archives/<a>/mailbox`. Apply a
@@ -948,3 +1090,7 @@ with the title and the Version field filled in. It sends nothing; `--open` hands
 **Follow-ups happen on the issue.** When the person gives you the issue's URL later, read it (and its replies)
 to see where it stands, help them answer a `needs-info` question, and post nothing on their behalf without
 their word.
+
+## Benchmarking a codebook checkout
+
+`ops/bench-worktree.py --dry-run` (no chain) or `--book <archive>/ch<N> --live` (a typed yes at a terminal; it refuses without one) times a cold and warm `git clone` of a codebook through `git-remote-mnem` and counts the requests and refused push attempts (it refuses every push and must show 0). It is read-only, but a live run uses the person's seat through the helper, so it is THEIR step: show them `docs/bench-worktree.md` and never run it against a live book yourself.

@@ -71,5 +71,7 @@ if ! .venv/bin/python -m readingroom.preflight; then
   exit 1
 fi
 
+.venv/bin/readingroom build-check || true     # one line about this build's age; never fails the setup
+
 say "Ready. Start the Reading Room with:"
 echo "    .venv/bin/readingroom serve        # → http://127.0.0.1:8377"

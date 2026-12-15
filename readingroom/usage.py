@@ -18,6 +18,7 @@ The transcript is read on this machine only. Nothing of it but the sums goes int
     recompute(record)        → the window usage again, from the exchanges the record holds (a split's records)
     problems(record)         → what is inconsistent about a record's usage (the gate in conversation.check)
     report(records, by=…)    → the stored usage of many records summed by actant, agent, model, month or day
+    windows(now)             → rolling 5-hour and 7-day sums over every transcript on this machine (MC4)
 """
 from __future__ import annotations
 
@@ -26,7 +27,8 @@ import glob
 import json
 import os
 import re
-from datetime import datetime, timezone
+import stat
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -89,8 +91,21 @@ def _ts(value) -> Optional[datetime]:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+#: One reply's count above this is not a token count (a corrupt or hostile line): it is read as 0, never clamped, so a
+#: planted number cannot move a budget. Below it, a sum stays far inside what JSON readers hold exactly.
+MAX_COUNT = 10 ** 9
+
+
 def _int(v) -> int:
-    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 < v < MAX_COUNT else 0
+
+
+def _lines(fh):
+    """The lines, streamed; a read that fails part way is a UsageError like a failed open."""
+    try:
+        yield from fh
+    except OSError as e:
+        raise UsageError(f"cannot read a transcript ({type(e).__name__})") from None
 
 
 def replies(files: Iterable) -> dict:
@@ -100,15 +115,15 @@ def replies(files: Iterable) -> dict:
     out: dict = {}
     for path, agent in files:
         try:
-            fh = open(path, encoding="utf-8")
+            fh = open(path, encoding="utf-8", errors="replace")    # a half-written multibyte tail is not a crash
         except OSError as e:
             raise UsageError(f"cannot read a transcript ({type(e).__name__})") from None
         with fh:
-            for line in fh:
+            for line in _lines(fh):
                 try:
                     d = json.loads(line)
-                except ValueError:
-                    continue                    # a line cut short while the session writes: not a reply yet
+                except (ValueError, RecursionError):
+                    continue                    # a line cut short while the session writes, or nested past what json reads
                 if not isinstance(d, dict) or d.get("type") != "assistant":
                     continue
                 m = d.get("message")
@@ -468,3 +483,80 @@ def report(records: Iterable[dict], *, by: str = "actant", since: Optional[str] 
     return {"by": by, "since": since, "until": until, "records": n_records, "unmeasured": unmeasured,
             "shared_exchanges": shared, "prices": sorted(tables), "unpriced": sorted(unpriced),
             "totals": totals([r for v in groups.values() for r in v]), "rows": out_rows}
+
+
+# ------------------------------------------------------------------ rolling windows (machine-agents design §7.4, MC4)
+WINDOWS = {"five_hour": timedelta(hours=5), "seven_day": timedelta(days=7)}
+WINDOW_FIELDS = ("input", "cache_write", "cache_read", "output")
+
+
+def _window_files(root: Path, now: datetime) -> list:
+    """Every transcript (a session's own and its subagents') last written inside the longest window: an older file
+    cannot hold a reply inside it. A file whose date cannot be read is left out, not guessed."""
+    horizon = (now - max(WINDOWS.values())).timestamp()
+    out = []
+    # a walk that follows no link, and only regular files: a symlink would read outside the folder and a FIFO named
+    # *.jsonl would block open() for ever
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if not name.endswith(".jsonl"):
+                continue
+            f = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(f)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime >= horizon:
+                out.append((f, MAIN))
+    return out
+
+
+def windows(now: Optional[datetime] = None, *, root: Optional[Path] = None) -> dict:
+    """Rolling 5-hour and 7-day token sums for THIS machine: MEASURED from the agent software's own transcripts, each
+    reply once. Counts only: no path, text, model, session or project name leaves this function.
+
+        {"source": "claude-code-transcript", "at": <iso>, "five_hour": {input, cache_write, cache_read, output, replies},
+         "seven_day": {...}}                       or      {"source": "unavailable"}   (no numbers: never a guess)
+
+    A reply counts in a window when `now - length < at <= now`: the old edge is open, the new edge closed. A reply
+    stamped after `now` (the transcript's clock ran ahead) is in no window. A garbled or half-written line is skipped; a
+    transcript that cannot be opened is skipped; when no transcript can be read, or none holds a single reply, the
+    answer is `unavailable`."""
+    now = (now or datetime.now(timezone.utc))
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    root = Path(root) if root else projects_root()
+    seen: dict = {}
+    readable = 0
+    for f in _window_files(root, now):
+        try:
+            found = replies([f])
+        except UsageError:
+            continue
+        readable += 1
+        for k, v in found.items():
+            seen.setdefault(k, v)       # the first file to hold an id keeps it (as `replies` says)
+    if not readable or not seen:
+        return {"source": UNAVAILABLE}
+    out: dict = {"source": SOURCE, "at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    for name, length in WINDOWS.items():
+        total = {k: 0 for k in WINDOW_FIELDS + ("replies",)}
+        for r in seen.values():
+            if now - length < r["at"] <= now:
+                c = counts(r["usage"])
+                for k in WINDOW_FIELDS + ("replies",):
+                    total[k] += c[k]
+        out[name] = total
+    return out
+
+
+def window_counts(w: dict) -> dict:
+    """The sums as `last_run` / `report` counters (lowercase letters and _; `agent_report` checks them): e.g.
+    five_hour_input, seven_day_output. When the numbers are unavailable the only counter is usage_unavailable: 1."""
+    if not isinstance(w, dict) or w.get("source") != SOURCE:
+        return {"usage_unavailable": 1}
+    try:
+        c = {f"{name}_{k}": w[name][k] for name in WINDOWS for k in WINDOW_FIELDS}
+    except (KeyError, TypeError):
+        return {"usage_unavailable": 1}
+    return c if all(type(v) is int and v >= 0 for v in c.values()) else {"usage_unavailable": 1}

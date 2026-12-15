@@ -41,6 +41,7 @@
                            : 'Joining ' + dep + ' as ' + ident + (row && row.address ? ' · ' + row.address : '');
   }
 
+  function notice(msg) { var n = $('join-notice'); if (n) { n.textContent = msg || ''; n.hidden = !msg; } }
   function showError(msg) { errEl.textContent = msg || ''; errEl.hidden = !msg; }
 
   function parse(r) {
@@ -63,7 +64,8 @@
     return fetch('/api/join/' + encodeURIComponent(dep) + path + (mint ? '' : who()), opts).then(parse)
       .then(function (r) {
         if (mint && r.ok && r.j.words && r.j.words.length) {
-          shown = { words: r.j.words, positions: r.j.check_positions || [] };
+          shown = { words: r.j.words, positions: r.j.check_positions || [],
+                    paper: { label: r.j.label || r.j.identity || '', archive: dep, address: r.j.address || '' } };
           r.j.words = null;
         }
         if (mint && r.ok && r.j.identity) {
@@ -316,7 +318,9 @@
       $('restore').hidden = false;
       var f = $('restore-form');
       var link = $('link').value.trim();
-      if (link && !f.intake_url.value) f.intake_url.value = link;
+      // never an invite's token into a visible field: the restore needs none
+      var clean = window.rrRestoreFirst.stripInvite(link);
+      if (clean.link && !clean.refused && !f.intake_url.value) f.intake_url.value = clean.link;
       f.words.focus();
       return null;
     }
@@ -402,6 +406,15 @@
     if (!once || !list || !check) return;
     list.textContent = '';
     var page1 = !!shown && !written;
+    var paper = $('words-paper'); if (paper) paper.textContent = '';
+    if (page1 && paper && shown.paper) {
+      var d = new Date(), pad = function (x) { return (x < 10 ? '0' : '') + x; };
+      [['Identity', shown.paper.label], ['Archive', shown.paper.archive], ['Address', shown.paper.address],
+       ['Date', d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())]].forEach(function (kv) {
+        if (!kv[1]) return;
+        var row = document.createElement('div'); row.textContent = kv[0] + ': ' + kv[1]; paper.appendChild(row);
+      });
+    }
     if (page1) {
       shown.words.forEach(function (w) {
         var li = document.createElement('li'); li.textContent = w; list.appendChild(li);
@@ -425,6 +438,7 @@
   function forgetWords() {
     shown = null; written = false;
     var list = $('words-list'); if (list) list.textContent = '';
+    var pp = $('words-paper'); if (pp) pp.textContent = '';
     var once = $('words-once'); if (once) once.hidden = true;
   }
   $('words-written').addEventListener('click', function () {
@@ -454,6 +468,18 @@
     refresh().then(function () { var pw = $('file-pw'); if (pw) pw.focus(); });
   });
 
+  // WHERE THE CUSTODIAN IS ON THE SEAT, in words (seat_words.js). Only a poll brings it (the room reads the intake's
+  // `seat` then), so nothing is shown before the first poll, and one answer is never carried to another identity.
+  var seatPolled = null;      // {seat, key} from the last Poll
+  function showSeat(waiting) {
+    var el = $('seat-progress');
+    if (!el) return;
+    if (!waiting || !seatPolled || !window.rrSeatWords.shows(seatPolled, dep, ident)) { el.hidden = true; el.textContent = ''; return; }
+    var w = window.rrSeatWords.seatWords(seatPolled.seat, Date.now());
+    el.className = 'note mono' + (w.slow ? ' danger' : '');
+    el.textContent = w.text;
+    el.hidden = false;
+  }
   function refresh() {
     if (fresh) {
       // a NEW identity has no state yet: the only step is the mint
@@ -484,6 +510,7 @@
         ['mint', 'deposit', 'waiting', 'register', 'done', 'rejected'].forEach(function (k) {
           $('step-' + k).hidden = (s.step !== k);
         });
+        showSeat(s.step === 'waiting');
         // the standing reminder rides ALONGSIDE the step, never instead of it
         var notice = $('backup-notice');
         pendingNow = !!(s.minted && s.backup_pending);
@@ -698,11 +725,30 @@
   // Every step here touches the chain — minting a key, depositing the join request, polling for the
   // custodian's answer, unwrapping the keyring — and each takes seconds. The button that started the
   // step wears the spinner, and it is handed back on the refusal path as surely as on the answer.
+  // THE BUILD LINE AND THE AGE WARNING (design room-release-carries-pq-words §2). Shown on the mint step, before
+  // anything is minted. A warning, never a lock: one tick lets the person go on (an offline machine must still work).
+  var buildWarn = false, buildSettled = false;
+  function loadBuild() {
+    // the mint is held until the answer (or its failure) is in, so a slow check cannot be skipped by a fast click
+    return fetch('/api/build-freshness').then(function (r) { if (!r.ok) throw new Error('status ' + r.status); return r.json(); }).then(function (v) {
+      $('build-line').textContent = v.summary || '';
+      buildWarn = !!v.warn;
+      $('build-warn').hidden = !buildWarn;
+      $('build-warn-msg').textContent = v.message || '';
+    }).catch(function () { $('build-line').textContent = 'Could not check this room’s build.'; })
+      .then(function () { buildSettled = true; var b = $('mint-form') && window.busy.submitOf($('mint-form')); if (b) b.disabled = false; });
+  }
+  (function () { var b = window.busy.submitOf($('mint-form')); if (b) b.disabled = true; loadBuild(); })();
+
   function wire(formId, path, label) {
     var form = $(formId), btn = window.busy.submitOf(form);
     form.addEventListener('submit', function (e) {
       e.preventDefault();
       showError('');
+      if (path === '/mint' && !buildSettled) { return showError('Checking this room’s build; try again in a moment.'); }
+      if (path === '/mint' && buildWarn && !$('build-warn-ok').checked) {
+        return showError('This room may be out of date. Update it, or tick “Mint anyway” to go on.');
+      }
       window.busy.wrap(btn, api(path, e.target), { label: label })
         .then(function (r) {
           if (!r.ok) { showError(r.j.error || r.j.detail || ('HTTP ' + r.status)); }
@@ -724,7 +770,7 @@
   // Now every choice CLEARS the screen first (`resetView`), and an answer for an earlier choice is dropped (`gen`).
   function resetView() {
     gen += 1;
-    dep = null; ident = null; fresh = false; whoData = null; choice = null; linkInfo = null;
+    dep = null; ident = null; fresh = false; whoData = null; choice = null; linkInfo = null; seatPolled = null;
     picked = null; pickedFor = null; wordsN = null;
     again = false;            // a backup-file panel opened for one identity never opens itself for the next
     var wr = document.querySelector('input[name=backup-way][value=words]');   // the next identity starts on the words
@@ -800,6 +846,7 @@
         form.deployment.value = r.j.intake_name;      // the intake's own name, so an alias still files to it
       }
       linkInfo = r.j;
+      linkInfo.looked = window.rrRestoreFirst.stripInvite(link).link;     // exactly what was looked up, token-free
       showBrings(r.j.brings);
       // never carried on: the archive opens with its default selected and waits for Continue
       return loadArchive(name);
@@ -960,15 +1007,49 @@
     var form = $('restore-form');
     if (!form) return;
     var btn = window.busy.submitOf(form);
-    function fromFile() { var r = form.querySelector('[name=from]:checked'); return r && r.value === 'file'; }
-    form.querySelectorAll('[name=from]').forEach(function (r) {
-      r.addEventListener('change', function () {
-        $('restore-words').hidden = fromFile(); $('restore-file').hidden = !fromFile();
+    function door() { var r = form.querySelector('[name=from]:checked'); return r ? r.value : 'words'; }
+    function fromFile() { return door() === 'file'; }
+    function fromPackage() { return door() === 'package'; }
+    function syncDoor() {
+      $('restore-words').hidden = door() !== 'words'; $('restore-file').hidden = !fromFile();
+      $('restore-package').hidden = !fromPackage();
+      if (!fromPackage() && typeof forgetPackage === 'function') forgetPackage();   // leaving the package door clears the passphrase and the opened package
+    }
+    form.querySelectorAll('[name=from]').forEach(function (r) { r.addEventListener('change', syncDoor); });
+    // HO4: THE HANDOVER PACKAGE, opened BEFORE any identity. The writing to the page and the decisions are in handover_open.js (tested
+    // under node); this only wires events. The passphrase is cleared on every failure and after a restore.
+    var session = null;
+    var pels = {
+      doc: document, passphrase: form.package_passphrase, backupPassword: form.package_backup_password,
+      backupPasswordRow: $('package-backup-row'), finding: $('package-finding'), manifest: $('package-manifest'),
+      archive: $('package-archive'), archiveRow: $('package-archive-row'), next: $('package-next'), note: $('package-note'),
+      intake: form.intake_url
+    };
+    var pdeps = { fetch: window.fetch.bind(window), FormData: FormData };      // the module calls only same-origin /api/handover/ paths
+    session = window.rrHandover.createSession(pels, pdeps, window.rrRestoreFirst.stripInvite);   // holds the opened package
+    function forgetPackage() { if (session) session.reset(); }
+    form.package_file.addEventListener('change', function () {
+      var f = form.package_file.files && form.package_file.files[0];
+      session.choose(f).then(function (r) { if (!r.ok) showError(r.error); });
+    });
+    $('package-open').addEventListener('click', function () {
+      showError('');
+      var f = form.package_file.files && form.package_file.files[0];
+      window.busy.wrap($('package-open'), session.open(f), { label: 'opening…' }).then(function (r) {
+        if (!r.ok) showError(r.error);
       });
+    });
+    $('package-archive').addEventListener('change', function () {
+      var pick = session.pick(+$('package-archive').value);
+      if (pick.link) form.intake_url.value = pick.link;
     });
     // the keys to send: the typed words, or what the backup file opens to HERE with its password — the password
     // and the file never leave the page
     function keysToSend() {
+      if (fromPackage()) {
+        // the inner backup is the room's own encrypted file; the SAME passphrase opens it here, in the browser
+        return session.keys(window.mnemKeyfile);
+      }
       if (!fromFile()) {
         var w = form.words.value.trim();
         if (!w) return Promise.reject(new Error('type your recovery words (12 or 24)'));
@@ -980,13 +1061,56 @@
         return window.mnemKeyfile.decrypt(text, form.file_password.value);
       }).then(function (m) { return window.mnemKeyfile.restoreFields(m); });
     }
+    // WHICH ARCHIVE. A link typed here (an invite's token dropped) is looked up first and names the archive; with
+    // no link the archive already chosen on the page is used, as before. Nothing is restored until this answers.
+    var resolved = null;
+    function resolveArchive() {
+      var raw = form.intake_url.value.trim();
+      if (!raw) {
+        if (dep) return Promise.resolve({ dep: dep, link: '' });
+        return Promise.reject(new Error('paste the archive\'s intake URL (no invite needed), or pick an archive this room holds'));
+      }
+      var alias = ($('restore-alias') && $('restore-alias').value.trim()) || '';
+      if (resolved && resolved.raw === raw && resolved.alias === alias) return Promise.resolve(resolved);
+      var stripped = window.rrRestoreFirst.stripInvite(raw);
+      if (stripped.refused) {
+        return Promise.reject(new Error('that does not read as a web link — paste the archive\'s intake URL, ' +
+                                        'like https://join.example.net/join/archive (a restore needs no invite)'));
+      }
+      // the archive on screen was already looked up from this very link (an alias included): use it, and ask nothing twice
+      if (dep && linkInfo && linkInfo.looked && linkInfo.looked === stripped.link) {
+        return Promise.resolve({ dep: dep, link: stripped.link, intake: linkInfo.intake_name });
+      }
+      var fd = new FormData();
+      fd.append('link', stripped.link);
+      return fetch('/api/join/lookup', { method: 'POST', body: fd }).then(parse).then(function (r) {
+        if (!r.ok) throw new Error('this link did not answer as an archive: ' + (r.j.error || r.j.detail || ('HTTP ' + r.status)));
+        var name = r.j.name;
+        if (r.j.clash) {
+          $('restore-alias-row').hidden = false;
+          name = alias;
+          if (!name) throw new Error(r.j.note || 'this machine already holds an archive of that name — choose another name for this one');
+          if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name.length > 63) {
+            throw new Error('\'' + name + '\' cannot be an archive name: lowercase letters, digits and single hyphens, starting with a letter');
+          }
+        }
+        resolved = { raw: raw, alias: alias, dep: name, link: stripped.link, intake: r.j.intake_name };
+        return resolved;
+      });
+    }
     function send(join, button) {
-      var p = keysToSend().then(function (keys) {
-        var fd = new FormData();
-        Object.keys(keys).forEach(function (k) { fd.append(k, keys[k]); });
-        ['intake_url', 'label'].forEach(function (k) { if (form[k].value.trim()) fd.append(k, form[k].value.trim()); });
-        if (join) fd.append('join', '1');
-        return fetch('/api/join/' + encodeURIComponent(dep) + '/restore', { method: 'POST', body: fd }).then(parse);
+      var p = resolveArchive().then(function (res) {
+        return keysToSend().then(function (keys) {
+          var fd = new FormData();
+          Object.keys(keys).forEach(function (k) { fd.append(k, keys[k]); });
+          if (res.link) fd.append('intake_url', res.link);
+          if (res.link && res.intake) fd.append('deployment', res.intake);     // the intake's own name, so an alias still restores
+          if (form.label.value.trim()) fd.append('label', form.label.value.trim());
+          if (join) fd.append('join', '1');
+          if (fromPackage() && session.pkg) fd.append('package', session.pkg.fingerprint);     // the PUBLIC fingerprint: marks the package used
+          return fetch('/api/join/' + encodeURIComponent(res.dep) + '/restore', { method: 'POST', body: fd }).then(parse)
+            .then(function (r) { r.dep = res.dep; r.link = res.link; return r; });
+        });
       });
       return window.busy.wrap(button, p, { label: join ? 'adding your identity…' : 'asking the chain…' })
         .then(function (r) {
@@ -998,20 +1122,37 @@
             }
             return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
           }
-          var link = form.querySelector('[name=intake_url]').value.trim();
+          // the archive the restore was for becomes the one on screen
+          dep = r.dep; $('dep').value = dep; $('dep-name').textContent = dep; markHeld(dep);
           var dl = document.querySelector('#deposit-form [name=intake_url]');
-          if (link && dl && !dl.value) dl.value = link;      // an unseated restore goes on to the deposit
+          if (r.link && dl && !dl.value) dl.value = r.link;      // an unseated restore goes on to the deposit
+          if (r.j.package_note) notice(r.j.package_note);       // the identity IS restored; the room could not mark the package used (neutral, and nothing else clears it)
           form.reset();
+          forgetPackage();
+          syncDoor();                       // reset() does not refire the radio's change: show the door that is checked now
+          resolved = null;
+          $('restore-alias-row').hidden = true;
           $('restore-unseated').hidden = true;
           ident = r.j.identity; fresh = false; pinUrl();
           return loadWho().then(refresh);
         }).catch(function (e) { showError(e && e.message ? e.message : String(e)); });
     }
     form.addEventListener('submit', function (e) {
-      e.preventDefault(); showError(''); $('restore-unseated').hidden = true;
+      e.preventDefault(); showError(''); notice(''); $('restore-unseated').hidden = true;
       send(false, btn);
     });
-    $('restore-join').addEventListener('click', function () { showError(''); send(true, $('restore-join')); });
+    $('restore-join').addEventListener('click', function () { showError(''); notice(''); send(true, $('restore-join')); });
+    var open = $('restore-open');
+    function openRestore() {
+      $('restore').hidden = false; open.setAttribute('aria-expanded', 'true');
+      var f = fromPackage() ? form.package_file : (fromFile() ? form.file : form.words); if (f) f.focus();     // the control that is VISIBLE
+    }
+    if (open) open.addEventListener('click', function () {
+      var shut = !$('restore').hidden;
+      $('restore').hidden = shut; open.setAttribute('aria-expanded', shut ? 'false' : 'true');
+      if (!shut) openRestore();
+    });
+    window.rrOpenRestore = openRestore;
   })();
 
   var ck = $('collect-keys');
@@ -1030,8 +1171,14 @@
   function press(id, path, label) {
     $(id).addEventListener('click', function () {
       showError('');
+      // what the click was FOR: an answer that comes back after the page moved to another archive or identity is never
+      // stored under the new one
+      var d0 = dep, i0 = ident, g0 = gen;
       window.busy.wrap($(id), api(path), { label: label }).then(function (r) {
         if (!r.ok) { showError(r.j.error || r.j.detail || ('HTTP ' + r.status)); return; }
+        if (id === 'poll' && d0 === dep && g0 === gen) {
+          seatPolled = { seat: r.j.seat || null, key: window.rrSeatWords.key(d0, r.j.identity || i0) };
+        }
         return refresh();
       }).catch(function (e) { showError(String(e)); });
     });
@@ -1062,6 +1209,8 @@
   window.addEventListener('hashchange', takeHash);
   if (!takeHash() && params.get('archive')) {
     pickHeld(params.get('archive'), { identity: ident, fresh: fresh });
+  } else if (params.get('restore') === '1' && window.rrOpenRestore) {
+    window.rrOpenRestore();          // the switcher's “restore…” link, with no archive named: restore comes first
   }
   press('register', '/register', 'unwrapping…');
 

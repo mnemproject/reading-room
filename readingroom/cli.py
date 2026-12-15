@@ -110,6 +110,27 @@ _STEP_STATE = {"done": OPEN, "mint": PENDING, "deposit": PENDING, "waiting": PEN
                "custodian": PENDING}
 
 
+def env_line(args) -> int:
+    """Session start: one plain line per environment that has no scheduled task yet (readingroom/environment_check.py).
+    Stat only, no key opened; it never fails a script: the reminder is information."""
+    try:
+        from . import environment_check as ec
+        from .environments import room_answers_as
+        from .wiring import Config
+        cfg = Config.from_env()
+        sched = os.path.expanduser(cfg.scheduled_tasks_dir or "~/.claude/scheduled-tasks")
+        roots = [r for r in (cfg.archives_dir, cfg.agents_dir) if r]
+        st = ec.status(roots, scheduled_tasks_dir=sched, answers_as=room_answers_as)
+        if args.json:
+            print(json.dumps(st["reminders"]))
+        else:
+            for r in st["reminders"]:
+                print(r["line"])
+    except Exception:  # noqa: BLE001  a reminder is information: it never fails a session start
+        pass
+    return 0
+
+
 def doctor(args) -> int:
     """What this machine can and cannot reach, one line per door.
 
@@ -338,6 +359,9 @@ def build_parser() -> argparse.ArgumentParser:
     w.set_defaults(fn=whoami)
 
     _leaf("archives", "the archives this machine has joined").set_defaults(fn=archives)
+
+    _leaf("env-line", "the one reminder line for each environment with no scheduled task yet (information only; "
+                      "always exits 0)").set_defaults(fn=env_line)
 
     m = _leaf("migrate-identities", "move identities that still keep their own keys into the operator vault "
                                     "(a dry run unless --apply)")

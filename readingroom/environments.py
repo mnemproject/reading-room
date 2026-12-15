@@ -37,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import http.client
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -46,6 +47,9 @@ from typing import Callable, Optional
 ENV_SCHEMA = "mnem.agent-environment/1"
 #: the first port an agent's room is given; each new environment takes the next one free
 FIRST_PORT = 8390
+#: ports owned by the archive environments (archivist plan §6D: one port each for the five archive environments,
+#: 8391 to 8395). An agent environment is never given one, whatever the first port is.
+RESERVED_PORTS = frozenset(range(8391, 8396))
 #: the departments agents are made in today (the plan's amendments); any slug-shaped department is accepted
 DEPARTMENTS = ("security", "triage", "releasor")
 #: how long a candidate set waits for its pick before its words are dropped
@@ -72,6 +76,10 @@ ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR
 
 class EnvironmentError_(ValueError):
     """An environment that cannot be made, read or started. The message names what is wrong."""
+
+
+class PackageExists(EnvironmentError_):
+    """A different backup package is already on record for this agent; replacing it needs `replace`."""
 
 
 # ── names ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -190,6 +198,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _stamp() -> str:
+    """UTC, second precision, `Z`: the format `environment_sidecar` validates for `last_seen`."""
+    return datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _private_dir(path: str) -> str:
     os.makedirs(path, mode=0o700, exist_ok=True)
     os.chmod(path, 0o700)
@@ -254,7 +267,7 @@ def room_answers_as(port: int, timeout: float = 1.0) -> Optional[str]:
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/environments", timeout=timeout) as r:
             body = json.loads(r.read(1 << 20).decode("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
     if not isinstance(body, dict) or "this_agent" not in body:
         return None
@@ -268,6 +281,8 @@ def env_lines(env_dir: str, *, home_url: str, port: int) -> str:
            "# Every MNEM_* variable is unset first (the person's vault, keyring, relay token, mnemonic...), not a list.",
            "for _v in $(env | sed -n 's/^\\(MNEM_[A-Za-z0-9_]*\\)=.*/\\1/p'); do unset \"$_v\"; done; unset _v",
            f"unset {' '.join(EXTRA_UNSET)}",
+           # the git helper's cache lives INSIDE this environment (bounded, purged on revocation), never the person's ~/.cache/mnem-git
+           f"export MNEM_GIT_CACHE={q(os.path.join(env_dir, 'cache'))}",
            f"export MNEM_AGENTS_DIR={q(os.path.dirname(env_dir))}",
            f"export MNEM_AGENT_ENV={q(env_dir)}",
            f"export MNEM_OPERATOR_VAULT={q(os.path.join(env_dir, 'vault'))}",
@@ -360,6 +375,7 @@ class Environments:
         self._port_is_free = port_is_free
         self._answers_as = answers_as
         self._lock = threading.Lock()
+        self._pkg_lock = threading.Lock()
         self._start_locks: dict[str, threading.Lock] = {}
 
     # reading
@@ -407,8 +423,27 @@ class Environments:
     def view(self, env: dict) -> dict:
         """What a page may see of an environment: environment.json (public by construction: no key is in it),
         whether its room answers, and its schedule state."""
-        return {**env, "url": f"http://127.0.0.1:{env['port']}", "running": port_listening(int(env["port"])),
-                "schedule": self.scheduled(env["slug"])}
+        out = {**env, "url": f"http://127.0.0.1:{env['port']}", "running": port_listening(int(env["port"])),
+               "schedule": self.scheduled(env["slug"])}
+        if "package_fingerprint" in env:
+            out["package_fingerprint"] = self._shown_fingerprint(env)
+        return out
+
+    def _shown_fingerprint(self, env: dict) -> Optional[str]:
+        """The package fingerprint a page may see: the record's own when it IS a fingerprint (64 hex), else the one in the
+        package file's public header on disk, else None. `environment.json` is the person's file, so a value that is not a
+        fingerprint (a key-shaped string, a number) is never echoed."""
+        from . import sealed_package as sp
+        from .environment_sidecar import _FP
+        held = env.get("package_fingerprint")
+        if isinstance(held, str) and _FP.fullmatch(held):
+            return held
+        try:
+            found = sp.peek_header(sp.read_container(os.path.join(self.env_dir(env["slug"]), f"{env['slug']}.sealed")))
+            fp = found["package_fingerprint"]
+            return fp if isinstance(fp, str) and _FP.fullmatch(fp) else None
+        except (OSError, sp.PackageError, KeyError, TypeError, EnvironmentError_):
+            return None
 
     # creating
     def next_port(self) -> int:
@@ -421,7 +456,7 @@ class Environments:
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
         port = self.first_port
-        while port in taken or not self._port_is_free(port):
+        while port in taken or port in RESERVED_PORTS or not self._port_is_free(port):
             port += 1
             if port > 65535:
                 raise EnvironmentError_("no free port for an agent room")
@@ -447,10 +482,10 @@ class Environments:
             except FileExistsError:
                 raise EnvironmentError_(f"an agent environment {slug!r} already exists") from None
             try:
-                for sub in ("vault", "custody", "room", "runs", "bin"):
+                for sub in ("vault", "custody", "room", "runs", "bin", "cache"):   # cache/: where bin/env points the git helper (WK10)
                     _private_dir(os.path.join(d, sub))
                 port = self.next_port()
-                env = {"schema": ENV_SCHEMA, "slug": slug, "name": name, "department": department,
+                env = {"schema": ENV_SCHEMA, "kind": "agent", "last_seen": _stamp(), "slug": slug, "name": name, "department": department,
                        "address": address, "deployment": deployment,
                        # a directory record at this path points at the principal book; not a namespace
                        "path": f"/kilai/{department}/{slug}",
@@ -470,6 +505,171 @@ class Environments:
                 raise
         return self.view(env)
 
+    # keeping the file true (E5): when the agent was last seen, and its backup/move package
+    def _update(self, slug: str, changes: dict) -> dict:
+        """Read `environment.json`, set `changes`, write it back atomically (0600), under the one lock. Nothing else in
+        the file moves."""
+        with self._lock, _file_lock(os.path.join(self.root, ".create.lock")):
+            env = self.read(slug)
+            env.update(changes)
+            _write(os.path.join(self.env_dir(slug), "environment.json"), json.dumps(env, indent=2) + "\n", 0o600)
+        return env
+
+    def touch_last_seen(self, slug: str) -> None:
+        """Record that this agent's room answered just now. Never raises: a failed note must not fail a start."""
+        try:
+            self._update(slug, {"last_seen": _stamp()})
+        except (OSError, EnvironmentError_):
+            pass
+
+    def _off_limits(self) -> list:
+        """Folders no package may be read from: every key vault and room folder (the same list a draft refuses), the agents
+        root, and the archive environments' own `vault/` and `operator-vault/`."""
+        out = [self.root]
+        for env, default in (("MNEM_OPERATOR_VAULT", "~/.mnem-vault"), ("MNEM_VAULT", None), ("MNEM_ROOM_DATA_DIR", None),
+                             ("MNEM_AGENTS_DIR", "~/.mnem-agents")):
+            v = os.environ.get(env) or default
+            if v:
+                out.append(os.path.realpath(os.path.expanduser(v)))
+        for default in ("~/.mnem-vault", "~/mnem", "~/.mnem-reading-room", "~/.mnem-agents"):
+            out.append(os.path.realpath(os.path.expanduser(default)))
+        return list(dict.fromkeys(out))
+
+    def _usable_source(self, source) -> str:
+        """The real path of a package file that may be opened, BEFORE any open: an absolute path to a `.sealed` file, not a
+        vault, not inside one and not containing one. One message for every refusal, so it says nothing about what exists."""
+        from .drafts import under_path
+        no = EnvironmentError_("that is not a usable package: give the absolute path of a .sealed file you made, "
+                               "outside any key vault")
+        if not isinstance(source, str) or not source or len(source) > 1024 or "\x00" in source \
+                or not os.path.isabs(source) or not source.endswith(".sealed"):
+            raise no
+        if os.path.islink(source):                              # a link is never followed, wherever it points
+            raise no
+        real = os.path.realpath(source)
+        low = real.casefold()                                   # APFS is case-insensitive
+        parts = {x.casefold() for x in real.split(os.sep)}
+        if parts & {"vault", "operator-vault", "custody"}:
+            raise no
+        for off in self._off_limits():
+            o = off.casefold()
+            if under_path(low, o) or under_path(o, low):
+                raise no
+        return real
+
+    def attach_package(self, slug: str, source: str, *, replace: bool = False) -> dict:
+        """Record a sealed BACKUP/MOVE package for this agent: a container of kind `agent-move` that the person sealed
+        under their own passphrase elsewhere. The room never sees the passphrase or the seed: it checks the PUBLIC
+        header only, copies the file beside `environment.json` (0600), and writes the copy's `package` and
+        `package_fingerprint` into the file.
+
+        The path is checked BEFORE anything is opened (`_usable_source`). A package of another kind, a damaged or symlinked
+        file, or a copy whose fingerprint is not the source's is refused, and nothing is changed: the copy is written under a
+        temporary name, verified, and only then put in place, so an existing package is never lost. A DIFFERENT package
+        than the one on record is refused (`PackageExists`) unless `replace` is true."""
+        from . import sealed_package as sp
+        self.read(slug)                                               # a missing environment is refused first
+        real = self._usable_source(source)
+        try:
+            container = sp.read_container(real)
+            header = sp.peek_header(container)
+        except (OSError, sp.PackageError):
+            raise EnvironmentError_("that is not a usable package: give the absolute path of a .sealed file you made, "
+                                    "outside any key vault") from None
+        if header["kind"] != "agent-move":
+            raise EnvironmentError_("that package is not an agent backup (its kind is not agent-move)")
+        name = f"{slug}.sealed"
+        d = self.env_dir(slug)
+        dest = os.path.join(d, name)
+        from .environment_sidecar import _FP
+        refused = EnvironmentError_("the package could not be recorded (the disk refused it): nothing was changed")
+        prev = os.path.join(d, f"{name}.prev")
+        try:
+            # in this process (a second request) AND across processes (the person's room and every agent's room share the
+            # agents root): one package swap at a time per agent
+            with self._pkg_lock, _file_lock(os.path.join(d, ".package.lock")):
+                return self._attach_locked(slug, name, d, dest, prev, container, header, replace, refused, sp, _FP)
+        except OSError:
+            raise refused from None
+
+    def _attach_locked(self, slug, name, d, dest, prev, container, header, replace, refused, sp, _FP) -> dict:
+        if os.path.lexists(prev):
+            # an earlier replace was interrupted (or could not put the old package back): `.prev` may be the person's only
+            # copy, so it is never overwritten
+            raise EnvironmentError_(f"{name}.prev is still beside this agent's package from an earlier replace: move or "
+                                    "remove it yourself first, nothing was changed")
+        held = self.read(slug).get("package_fingerprint")
+        held_ok = isinstance(held, str) and _FP.fullmatch(held) is not None
+        if (os.path.lexists(dest) or held_ok) and not replace:
+            # the record is the person's file, not ours to trust: a value that is not a fingerprint is never shown
+            current = held if held_ok else None
+            if current is None:
+                try:
+                    found = sp.peek_header(sp.read_container(dest))["package_fingerprint"]
+                    current = found if isinstance(found, str) and _FP.fullmatch(found) else None
+                except (OSError, sp.PackageError, KeyError, TypeError):
+                    current = None
+            if current != header["package_fingerprint"]:
+                raise PackageExists("this agent already has a package"
+                                    + (f" (fingerprint {current[:12]}…)" if current else "")
+                                    + "; send replace: true to replace it")
+        tmp = os.path.join(d, f".{name}.{_secrets.token_hex(4)}.part")
+        had = os.path.lexists(dest)
+        kept = False                                              # the old package is parked as `.prev`
+        try:
+            try:
+                sp.write_container(tmp, container)                # validates, 0600, atomic
+                copy = sp.peek_header(sp.read_container(tmp))
+                if copy["package_fingerprint"] != header["package_fingerprint"]:
+                    raise EnvironmentError_("the copied package does not match the one given: nothing was recorded")
+                if had:
+                    os.replace(dest, prev)
+                    kept = True
+                os.replace(tmp, dest)
+            except (OSError, sp.PackageError):
+                if not self._restore(dest, prev, kept, had):
+                    raise self._not_restored(name, kept) from None
+                raise refused from None
+            try:
+                self._update(slug, {"package": name, "package_fingerprint": header["package_fingerprint"],
+                                    "last_seen": _stamp()})
+            except (OSError, EnvironmentError_):                  # the record did not take: the old package comes back
+                if not self._restore(dest, prev, kept, had):
+                    raise self._not_restored(name, kept) from None
+                raise refused from None
+            if kept:
+                try:
+                    os.unlink(prev)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return self.view(self.read(slug))
+
+    @staticmethod
+    def _not_restored(name: str, kept: bool) -> "EnvironmentError_":
+        if kept:
+            return EnvironmentError_(f"the package could not be recorded (the disk refused it); the previous package is "
+                                     f"kept as {name}.prev beside the record: put it back yourself, nothing else was changed")
+        return EnvironmentError_("the package could not be recorded (the disk refused it); a file for the new package may "
+                                 f"remain as {name} beside the record, which does not name it")
+
+    @staticmethod
+    def _restore(dest: str, prev: str, kept: bool, had: bool) -> bool:
+        """Put the parked old package back (or remove a new one that has no old one to return to). Never raises; False when it
+        could not, so the refusal can say where the old package is."""
+        try:
+            if kept:
+                os.replace(prev, dest)
+            elif not had:                                             # nothing was there before: leave nothing
+                os.unlink(dest)
+        except OSError:
+            return False
+        return True
+
     # starting
     def launch_env(self) -> dict:
         """The environment `bin/room` starts in: the launching process's basics only (PATH, HOME, locale…). Every
@@ -479,6 +679,8 @@ class Environments:
     def _ours(self, slug: str, port: int) -> dict:
         """The view, once the room listening on `port` says it is `slug`'s; a refusal when something else holds it."""
         who = self._answers_as(port)
+        if who == slug:
+            self.touch_last_seen(slug)
         if who != slug:
             what = "something that is not a Reading Room" if who is None else \
                 ("the person's own room" if who == "" else f"the agent {who!r}")

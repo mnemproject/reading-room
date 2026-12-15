@@ -15,6 +15,7 @@ privileged credential (the custodian capability token) is checked in the app lay
 from __future__ import annotations
 
 import json
+import threading
 from typing import Optional, Protocol
 
 
@@ -32,10 +33,15 @@ class Store(Protocol):
     def put_invite_ref(self, deployment: str, uuid: str, invite_id: str) -> None: ...
     def get_invite_ref(self, deployment: str, uuid: str) -> Optional[str]: ...
     def claim_invite_use(self, deployment: str, invite_id: str, uuid: str) -> str: ...   # -> the FIRST uuid
+    # ---- seat progress (SR7 of docs/design/seat-answer-resend.md): a state word and a time, per join request ----
+    def put_seat_progress(self, deployment: str, uuid: str, state: str, since: str) -> None: ...
+    def get_seat_progress(self, deployment: str, uuid: str) -> Optional[dict]: ...
     # ---- PR C2: the machine fingerprint (per join request) and the deposit count (per invite id) ----
     def put_machine(self, deployment: str, uuid: str, fingerprint: str) -> None: ...
     def get_machine(self, deployment: str, uuid: str) -> Optional[str]: ...
     def note_invite_deposit(self, deployment: str, invite_id: str, uuid: str) -> None: ...
+    def put_received(self, deployment: str, uuid: str, received_at: str) -> None: ...   # FIRST write wins
+    def get_received(self, deployment: str, uuid: str) -> Optional[str]: ...
     def count_invite_deposits(self, deployment: str, invite_id: str) -> int: ...
     # ---- the joiner's preview of a pre-approved invite (A1): published by the custodian, never personal ----
     def put_invite_preview(self, deployment: str, invite_id: str, preview: dict) -> None: ...
@@ -53,6 +59,9 @@ class Store(Protocol):
     def put_ask(self, deployment: str, req: dict) -> None: ...
     def get_ask(self, deployment: str, uuid: str) -> Optional[dict]: ...
     def list_pending_asks(self, deployment: str) -> list: ...
+    def count_asks(self, deployment: str) -> int: ...          # an upper bound, cheap (no downloads): every kept ask
+    def drop_ask(self, deployment: str, uuid: str) -> None: ...
+    def swap_open_ask(self, deployment: str, key: str, uuid: str) -> Optional[str]: ...  # the asker's previous open ask
     def put_ask_answer(self, deployment: str, answer: dict) -> None: ...
     def get_ask_answer(self, deployment: str, uuid: str) -> Optional[dict]: ...
 
@@ -81,11 +90,29 @@ class InMemoryStore:
         self._machines: dict = {}   # (deployment, uuid) -> the deposit's X-Mnem-Machine fingerprint
         self._deposits: dict = {}   # (deployment, invite id) -> {uuid, ...}: the join requests made through it
         self._previews: dict = {}   # (deployment, invite id) -> the joiner's preview of what it brings
+        self._received: dict = {}   # (deployment, uuid) -> the intake's own receipt time of a deposit
         self._asks: dict = {}       # (deployment, uuid) -> address-kind ask
+        self._progress: dict = {}   # (deployment, uuid) -> {state, since}: where the custodian is on the seat
         self._ask_answers: dict = {}
+        self._open_asks: dict = {}      # (deployment, asker key) -> the uuid of that asker's open machine-requests ask
+        self._lock = threading.RLock()   # a re-deposit and an answer each read-then-write: one at a time
 
     def put_request(self, deployment: str, req: dict) -> None:
-        self._req[(deployment, req["uuid"])] = dict(req)
+        with self._lock:
+            self._put_request(deployment, req)
+
+    def _put_request(self, deployment: str, req: dict) -> None:
+        key = (deployment, req["uuid"])
+        old = self._req.get(key)
+        if old is not None and (old.get("status") == "accepted"
+                                or (self._resp.get(key) or {}).get("status") == "accepted"):
+            old["status"] = "accepted"              # an accepted seat is final: a re-deposit never reopens it
+            return
+        # a re-deposit starts the request over: the earlier answer (and seat progress) goes with it, so a poll
+        # never shows `pending` beside a stale verdict.
+        self._resp.pop(key, None)
+        self._progress.pop(key, None)
+        self._req[key] = dict(req)
 
     def get_request(self, deployment: str, uuid: str) -> Optional[dict]:
         r = self._req.get((deployment, uuid))
@@ -96,13 +123,15 @@ class InMemoryStore:
                 if dep == deployment and r.get("status") == "pending"]
 
     def put_response(self, deployment: str, resp: dict) -> None:
-        self._resp[(deployment, resp["request_uuid"])] = dict(resp)
-        # advance the paired request's status to mirror the verdict (accepted/rejected → its own status;
-        # needs_info leaves it pending so the joiner can re-deposit an updated packet).
-        req = self._req.get((deployment, resp["request_uuid"]))
-        if req is not None:
-            verdict = resp.get("status")
-            req["status"] = {"accepted": "accepted", "rejected": "rejected"}.get(verdict, "pending")
+        with self._lock:
+            self._resp[(deployment, resp["request_uuid"])] = dict(resp)
+            self._progress.pop((deployment, resp["request_uuid"]), None)       # the answer itself clears it
+            # advance the paired request's status to mirror the verdict (accepted/rejected → its own status;
+            # needs_info leaves it pending so the joiner can re-deposit an updated packet).
+            req = self._req.get((deployment, resp["request_uuid"]))
+            if req is not None:
+                verdict = resp.get("status")
+                req["status"] = {"accepted": "accepted", "rejected": "rejected"}.get(verdict, "pending")
 
     def get_response(self, deployment: str, request_uuid: str) -> Optional[dict]:
         r = self._resp.get((deployment, request_uuid))
@@ -160,6 +189,18 @@ class InMemoryStore:
                        if dep == deployment and r.get("status") == "pending"),
                       key=lambda r: (r.get("received_at", ""), r.get("uuid", "")))
 
+    def count_asks(self, deployment: str) -> int:
+        return sum(1 for (dep, _u) in self._asks if dep == deployment)
+
+    def drop_ask(self, deployment: str, uuid: str) -> None:
+        self._asks.pop((deployment, uuid), None)
+
+    def swap_open_ask(self, deployment: str, key: str, uuid: str) -> Optional[str]:
+        with self._lock:                            # read-then-write, like a re-deposit: one at a time
+            prev = self._open_asks.get((deployment, key))
+            self._open_asks[(deployment, key)] = uuid
+            return prev
+
     def put_ask_answer(self, deployment: str, answer: dict) -> None:
         self._ask_answers[(deployment, answer["uuid"])] = dict(answer)
         req = self._asks.get((deployment, answer["uuid"]))
@@ -179,11 +220,24 @@ class InMemoryStore:
     def claim_invite_use(self, deployment: str, invite_id: str, uuid: str) -> str:
         return self._first_use.setdefault((deployment, invite_id), uuid)
 
+    def put_seat_progress(self, deployment: str, uuid: str, state: str, since: str) -> None:
+        self._progress[(deployment, uuid)] = {"state": state, "since": since}
+
+    def get_seat_progress(self, deployment: str, uuid: str) -> Optional[dict]:
+        r = self._progress.get((deployment, uuid))
+        return dict(r) if r else None
+
     def put_machine(self, deployment: str, uuid: str, fingerprint: str) -> None:
         self._machines[(deployment, uuid)] = fingerprint
 
     def get_machine(self, deployment: str, uuid: str) -> Optional[str]:
         return self._machines.get((deployment, uuid))
+
+    def put_received(self, deployment: str, uuid: str, received_at: str) -> None:
+        self._received.setdefault((deployment, uuid), received_at)         # the first receipt stands
+
+    def get_received(self, deployment: str, uuid: str) -> Optional[str]:
+        return self._received.get((deployment, uuid))
 
     def note_invite_deposit(self, deployment: str, invite_id: str, uuid: str) -> None:
         self._deposits.setdefault((deployment, invite_id), set()).add(uuid)
@@ -229,9 +283,51 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
             return None
         return json.loads(blob.download_as_bytes())
 
+    def _read_gen(self, deployment: str, folder: str, uuid: str):
+        """(parsed json or None, generation or 0) from ONE download of a FRESH blob. A blob that has loaded a
+        generation keeps asking for exactly that one (google-cloud-storage pins it), so it would read NotFound the
+        moment another writer replaced the object: never reload() and reuse. The generation is the one the bytes
+        came with, so a later conditional write is on what was actually read."""
+        blob = self._blob(deployment, folder, f"{uuid}.json")
+        try:
+            data = blob.download_as_bytes()
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ in ("NotFound", "FileNotFoundError"):
+                return None, 0
+            raise
+        return json.loads(data), blob.generation
+
     def put_request(self, deployment: str, req: dict) -> None:
-        self._blob(deployment, "requests", f"{req['uuid']}.json").upload_from_string(
-            json.dumps(req), content_type="application/json")
+        """A (re-)deposit. A request that is ACCEPTED (its status, or an accepted response already stored: the
+        custodian writes the response first) is final and is only repaired, never reopened. Otherwise the earlier
+        answer and seat progress go, then the pending request is written. Every delete and write is conditional on
+        the generation just read; if the custodian answered meanwhile the precondition fails and the decision is
+        made again from what is stored now, so an accepted answer is never lost and never orphaned."""
+        uuid = req["uuid"]
+        for _attempt in range(8):
+            try:
+                old, rgen = self._read_gen(deployment, "requests", uuid)
+                resp, sgen = self._read_gen(deployment, "responses", uuid)
+                if old is not None and "accepted" in (old.get("status"), (resp or {}).get("status")):
+                    if old.get("status") != "accepted":
+                        old["status"] = "accepted"       # a crash between the custodian's two writes: finish it
+                        self._blob(deployment, "requests", f"{uuid}.json").upload_from_string(
+                            json.dumps(old), content_type="application/json", if_generation_match=rgen)
+                    return
+                if resp is not None:
+                    try:
+                        self._blob(deployment, "responses", f"{uuid}.json").delete(if_generation_match=sgen)
+                    except Exception as exc:  # noqa: BLE001
+                        if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
+                            raise
+                self._drop_progress(deployment, req["uuid"])
+                self._blob(deployment, "requests", f"{uuid}.json").upload_from_string(
+                    json.dumps(req), content_type="application/json", if_generation_match=rgen)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ != "PreconditionFailed":
+                    raise
+        raise RuntimeError("could not store the request: it kept changing")
 
     def get_request(self, deployment: str, uuid: str) -> Optional[dict]:
         return self._read(self._blob(deployment, "requests", f"{uuid}.json"))
@@ -247,10 +343,24 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
     def put_response(self, deployment: str, resp: dict) -> None:
         self._blob(deployment, "responses", f"{resp['request_uuid']}.json").upload_from_string(
             json.dumps(resp), content_type="application/json")
-        req = self.get_request(deployment, resp["request_uuid"])
-        if req is not None:
-            req["status"] = {"accepted": "accepted", "rejected": "rejected"}.get(resp.get("status"), "pending")
-            self.put_request(deployment, req)
+        self._drop_progress(deployment, resp["request_uuid"])                # the answer itself clears it
+        uuid = resp["request_uuid"]
+        status = {"accepted": "accepted", "rejected": "rejected"}.get(resp.get("status"), "pending")
+        for _attempt in range(8):
+            try:
+                req, rgen = self._read_gen(deployment, "requests", uuid)
+                if req is None:
+                    return
+                if self._read_gen(deployment, "responses", uuid)[0] is None:
+                    return          # a re-deposit started the request over and took this answer: its status stays
+                req["status"] = status
+                self._blob(deployment, "requests", f"{uuid}.json").upload_from_string(   # not put_request: that is a re-deposit
+                    json.dumps(req), content_type="application/json", if_generation_match=rgen)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ != "PreconditionFailed":
+                    raise
+        raise RuntimeError("could not advance the request: it kept changing")
 
     def get_response(self, deployment: str, request_uuid: str) -> Optional[dict]:
         return self._read(self._blob(deployment, "responses", f"{request_uuid}.json"))
@@ -333,6 +443,26 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
                 out.append(r)
         return sorted(out, key=lambda r: (r.get("received_at", ""), r.get("uuid", "")))
 
+    def count_asks(self, deployment: str) -> int:
+        """How many ask blobs are kept: a LISTING of names, no download (the cap check runs on every ask)."""
+        return sum(1 for _ in self._bucket.list_blobs(prefix=f"{self._prefix}/{deployment}/asks/"))
+
+    def drop_ask(self, deployment: str, uuid: str) -> None:
+        try:
+            self._blob(deployment, "asks", f"{uuid}.json").delete()
+        except Exception as exc:  # noqa: BLE001 — already gone is the goal
+            if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
+                raise
+
+    def swap_open_ask(self, deployment: str, key: str, uuid: str) -> Optional[str]:
+        """Record `uuid` as the asker's one open ask; return the previous one. Best effort (read, then write): two racing
+        asks of one key may each leave the other, and the cap bounds that."""
+        import hashlib  # noqa: PLC0415
+        blob = self._blob(deployment, "ask-open", hashlib.sha256(key.encode()).hexdigest() + ".json")
+        prev = (self._read(blob) or {}).get("uuid")
+        blob.upload_from_string(json.dumps({"uuid": uuid}), content_type="application/json")
+        return prev
+
     def put_ask_answer(self, deployment: str, answer: dict) -> None:
         self._blob(deployment, "ask-answers", f"{answer['uuid']}.json").upload_from_string(
             json.dumps(answer), content_type="application/json")
@@ -373,6 +503,26 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
             return ""
         return str((d or {}).get("uuid") or "")
 
+    def put_seat_progress(self, deployment: str, uuid: str, state: str, since: str) -> None:
+        self._blob(deployment, "progress", f"{uuid}.json").upload_from_string(
+            json.dumps({"state": state, "since": since}), content_type="application/json")
+
+    def get_seat_progress(self, deployment: str, uuid: str) -> Optional[dict]:
+        return self._read(self._blob(deployment, "progress", f"{uuid}.json"))
+
+    def _drop_progress(self, deployment: str, uuid: str) -> None:
+        self._drop_blob(self._blob(deployment, "progress", f"{uuid}.json"), "seat progress")
+
+    @staticmethod
+    def _drop_blob(blob, what: str) -> None:
+        try:
+            if blob.exists():
+                blob.delete()
+        except Exception as exc:  # noqa: BLE001 — already gone is the goal; any other failure must not cost the answer
+            if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
+                import logging
+                logging.getLogger("mnem.intake").warning("could not clear %s: %s", what, type(exc).__name__)
+
     def put_machine(self, deployment: str, uuid: str, fingerprint: str) -> None:
         self._blob(deployment, "machines", f"{uuid}.json").upload_from_string(
             json.dumps({"fingerprint": fingerprint}), content_type="application/json")
@@ -380,6 +530,19 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
     def get_machine(self, deployment: str, uuid: str) -> Optional[str]:
         d = self._read(self._blob(deployment, "machines", f"{uuid}.json"))
         return (d or {}).get("fingerprint")
+
+    def put_received(self, deployment: str, uuid: str, received_at: str) -> None:
+        """The INTAKE's own receipt time of a deposit (the packet's `created_at` is the depositor's claim). Create-if-absent:
+        a re-deposit never moves it."""
+        try:
+            self._blob(deployment, "received", f"{uuid}.json").upload_from_string(
+                json.dumps({"received_at": received_at}), content_type="application/json", if_generation_match=0)
+        except Exception as exc:  # noqa: BLE001 — by NAME, as `claim_invite_use` does: a FileStore has no google
+            if type(exc).__name__ != "PreconditionFailed":
+                raise
+
+    def get_received(self, deployment: str, uuid: str) -> Optional[str]:
+        return (self._read(self._blob(deployment, "received", f"{uuid}.json")) or {}).get("received_at")
 
     def note_invite_deposit(self, deployment: str, invite_id: str, uuid: str) -> None:
         """One small object per (invite, join request): the count is a listing, so two racing deposits cannot lose
@@ -414,16 +577,55 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
 
 
 class _FileBlob:  # one file, the way GcsStore uses a blob
+    """A file with GCS's generation semantics emulated: `generation` changes on every write (an atomic replace gives
+    a new inode and mtime), and a conditional read, write or delete is checked and done under one lock."""
+
     def __init__(self, root: str, name: str) -> None:
         import os
         if name.startswith("/") or ".." in name.split("/"):
             raise ValueError("not a store name")
         self.path = os.path.join(root, *name.split("/"))
         self.name = name
+        self._root = root
+        self.generation = None
+        self._pinned = None
+
+    def _gen(self) -> int:
+        """The file's generation: a digest of (mtime_ns, inode, size). Every write below leaves a strictly higher
+        mtime than the file it replaces, so a replaced file never repeats a generation even if its inode is reused."""
+        import hashlib
+        import os
+        st = os.stat(self.path)                          # FileNotFoundError when absent (the NotFound of a file)
+        digest = hashlib.sha256(f"{st.st_mtime_ns}:{st.st_ino}:{st.st_size}".encode()).digest()
+        return (int.from_bytes(digest[:7], "big") | 1)   # nonzero: 0 means "absent"
+
+    def _lock(self):
+        import contextlib
+        import fcntl
+        import os
+
+        @contextlib.contextmanager
+        def held():
+            fd = os.open(os.path.join(self._root, ".gen.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)                             # closing releases the lock
+        return held()
 
     def exists(self) -> bool:
         import os
         return os.path.isfile(self.path)
+
+    def reload(self) -> None:
+        """Like the library: once a generation is loaded the blob KEEPS it, and a read or delete of it after
+        another writer replaced the file answers NotFound (an overwritten generation, on a non-versioned bucket)."""
+        self.generation = self._pinned = self._gen()
+
+    def _check_pin(self) -> None:
+        if self._pinned is not None and self._gen() != self._pinned:
+            raise FileNotFoundError(self.path)
 
     def _folders(self) -> None:
         """Every folder down to this file, owner-only (0700 whatever the umask)."""
@@ -436,40 +638,65 @@ class _FileBlob:  # one file, the way GcsStore uses a blob
                 os.mkdir(d, 0o700)
                 os.chmod(d, 0o700)
 
-    def download_as_bytes(self) -> bytes:
-        with open(self.path, "rb") as f:
-            return f.read()
+    def download_as_bytes(self, if_generation_match=None) -> bytes:
+        with self._lock():
+            self._check_pin()
+            if if_generation_match is not None and self._gen() != if_generation_match:
+                raise _precondition_failed()
+            with open(self.path, "rb") as f:
+                data = f.read()
+            self.generation = self._gen()                # the generation these bytes came with (the header, live)
+            return data
 
-    def delete(self) -> None:
+    def delete(self, if_generation_match=None) -> None:
         import os
-        os.unlink(self.path)
+        with self._lock():
+            self._check_pin()
+            if if_generation_match is not None and self._gen() != if_generation_match:
+                raise _precondition_failed()
+            os.unlink(self.path)
 
     def upload_from_string(self, data, content_type: str = "", if_generation_match=None) -> None:
         import os
         import secrets as _s
         raw = data.encode() if isinstance(data, str) else bytes(data)
         self._folders()
-        if if_generation_match == 0:                     # create-if-absent: the first writer wins
+        with self._lock():
+            if if_generation_match == 0:                 # create-if-absent: the first writer wins
+                try:
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    raise _precondition_failed() from None
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                return
+            if if_generation_match is not None:
+                try:
+                    current = self._gen()
+                except FileNotFoundError:
+                    current = 0
+                if current != if_generation_match:
+                    raise _precondition_failed()
+            tmp = f"{self.path}.{os.getpid()}.{_s.token_hex(4)}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                raise _precondition_failed() from None
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            return
-        tmp = f"{self.path}.{os.getpid()}.{_s.token_hex(4)}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                import time as _t  # noqa: PLC0415
+                try:
+                    prev = os.stat(self.path).st_mtime_ns
+                except FileNotFoundError:
+                    prev = 0
+                stamp = max(_t.time_ns(), prev + 1)       # strictly rising: no generation is ever repeated
+                os.utime(tmp, ns=(stamp, stamp))
+                os.replace(tmp, self.path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
 
 
 def _precondition_failed():

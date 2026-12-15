@@ -86,6 +86,13 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _parse_iso(text: Any) -> Optional[datetime]:
+    try:
+        return datetime.strptime(str(text), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def short(address: Optional[str]) -> str:
     """The first 8 and last 4 characters of an address: what both machines show so the person can compare them."""
     a = str(address or "")
@@ -160,8 +167,9 @@ class ActantService:
     `NamespaceService.snapshot`; `inbox(archive)` / `open_item(...)` are the mailbox's."""
 
     def __init__(self, join: Any, books: Any, *, chain: Callable[[str], tuple], snapshot: Callable[[str], dict],
-                 mailbox: Any = None, clock: Callable[[], datetime] = _now_dt) -> None:
+                 mailbox: Any = None, clock: Callable[[], datetime] = _now_dt, machine_requests: Any = None) -> None:
         self.join = join
+        self.machine_requests = machine_requests       # `readingroom.machine_requests.IntakeMachineRequests` or None
         self.books = books
         self._chain = chain
         self._snapshot = snapshot
@@ -169,6 +177,7 @@ class ActantService:
         self._clock = clock
         self.tokens = PageTokens()
         self._plans: dict = {}
+        self._spent_mem: dict = {}      # spent-file path (one per archive AND identity) -> {deposit_uuid: iso}: what this process knows, whatever the file says
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ who acts
@@ -331,18 +340,26 @@ class ActantService:
             self._plans[(archive, sheet["digest"])] = (sheet, now + PLAN_TTL)
         return sheet
 
-    def _take(self, archive: str, digest: Optional[str], flow: str) -> dict:
+    def _take(self, archive: str, digest: Optional[str], flow: str, *, pop: bool = False) -> dict:
+        return self._take_exp(archive, digest, flow, pop=pop)[0]
+
+    def _take_exp(self, archive: str, digest: Optional[str], flow: str, *, pop: bool = False) -> tuple:
+        """`(sheet, expiry)`. With `pop` the sheet is REMOVED under the lock, so only one taker ever gets it."""
         with self._lock:
             v = self._plans.get((archive, str(digest or "")))
+            if pop and v and v[1] >= time.time() and v[0].get("flow") == flow:
+                self._plans.pop((archive, str(digest or "")), None)
         if not v or v[1] < time.time() or v[0].get("flow") != flow:
             raise ActantStale("that sheet is not the one this room is holding (it expired, or was never shown): "
                               "nothing was filed; plan it again")
         sheet = v[0]
         ident = self.join.active_identity(archive)
         if ident != sheet.get("identity"):
+            if pop:
+                self._restore(archive, sheet, v[1])
             raise ActantStale(f"the sheet was for {sheet.get('identity')} and the room now acts as {ident}: nothing "
                               "was filed")
-        return sheet
+        return sheet, v[1]
 
     def _drop(self, archive: str, digest: str) -> None:
         with self._lock:
@@ -448,9 +465,13 @@ class ActantService:
     # ------------------------------------------------------------------ the confirmation card (§7.3)
 
     def plan_confirm(self, archive: str, invite_id: Any, address: Any, handle: Any = None) -> dict:
-        """The card: "a machine asks to join as yours": the invite, the person it binds to, the joining address
-        (first 8 and last 4, to compare with what the new machine shows) and this machine as the confirmer. Signs
-        nothing. A machine never confirms itself."""
+        """The card for the TYPED form: "a machine asks to join as yours": the invite, the person it binds to, the
+        joining address (first 8 and last 4, to compare with what the new machine shows) and this machine as the
+        confirmer. Signs nothing. A machine never confirms itself. Here the person typed the address themselves."""
+        return self._confirm_sheet(archive, invite_id, address, handle)
+
+    def _confirm_sheet(self, archive: str, invite_id: Any, address: Any, handle: Any = None, *,
+                       extra: Optional[dict] = None) -> dict:
         from content import directory_machine as dm
         ident, me = self._me(archive)
         if self.is_headless(archive):
@@ -477,6 +498,7 @@ class ActantService:
                  "deployment": rec["intake_name"], "kind": KIND_CONFIRM, "target": inv,
                  "check": "compare the first 8 and last 4 characters with what the NEW machine shows; if they differ, "
                           "do not confirm"}
+        sheet.update(extra or {})
         sheet["digest"] = digest_of(sheet, CONFIRM_FIELDS)
         return self._keep(archive, sheet)
 
@@ -485,7 +507,26 @@ class ActantService:
         card's is refused before anything is signed (§7.3: a different address than the one confirmed)."""
         from content import directory_machine as dm
         from content.machine_confirm import check_confirmation, confirm_machine_message
-        sheet = self._take(archive, digest, "confirm")
+        sheet, expiry = self._take_exp(archive, digest, "confirm", pop=True)
+        try:
+            return self._confirm_taken(archive, sheet, address, dm, check_confirmation, confirm_machine_message)
+        except BaseException:
+            self._restore(archive, sheet, expiry)          # nothing was filed: the sheet stays usable, same expiry
+            raise
+
+    def _restore(self, archive: str, sheet: dict, expiry: float) -> None:
+        with self._lock:
+            if expiry > time.time():                      # a sheet that has run out is not brought back
+                self._plans[(archive, sheet["digest"])] = (sheet, expiry)
+
+    def _confirm_taken(self, archive, sheet, address, dm, check_confirmation, confirm_machine_message):
+        if sheet.get("checked_at"):          # a sheet from the custodian's list is only as fresh as that list
+            at = _parse_iso(sheet["checked_at"])
+            if at is None or self._clock() - at > self.WAITING_MAX_AGE:
+                raise ActantStale("your custodian's list of waiting machines is out of date: check again, then "
+                                  "admit; nothing was signed")
+        if sheet.get("deposit_uuid") and sheet["deposit_uuid"] in self._spent(archive):
+            raise ActantStale("an admission for this machine was already sent: nothing was signed")
         addr = str(address or "").strip()
         if not addr or not dm.same_address(addr, sheet["address"]) or addr != sheet["address"]:
             raise ActantError(f"the card confirmed {sheet['short']} and this names {short(addr) or 'no address'}: a "
@@ -504,7 +545,213 @@ class ActantService:
         conf = check_confirmation({"invite_id": sheet["invite_id"], "address": sheet["address"],
                                    "confirmer": me, "signature": sig})
         filed = dict(sheet, params=conf)
-        return self._file(archive, filed, f"confirm {sheet['short']} as a machine of mine (invite {sheet['invite_id']})")
+        out = self._file(archive, filed, f"confirm {sheet['short']} as a machine of mine (invite {sheet['invite_id']})")
+        if sheet.get("source") and sheet.get("deposit_uuid"):    # the row is spent: this machine will not sign it twice
+            self._remember_spent(archive, sheet["deposit_uuid"])        # in memory first: it cannot fail
+            try:
+                self._mark_spent(archive, sheet["deposit_uuid"])
+            except Exception as exc:  # noqa: BLE001 — filed already: never report a failure that would put the sheet back
+                import logging
+                logging.getLogger("readingroom").warning(
+                    "the admission was filed but could not be recorded in %s (%s): this room still refuses to plan it "
+                    "again until it restarts", "machines-admitted.json", type(exc).__name__)
+        return out
+
+    # ------------------------------------------------------------------ machines waiting to be admitted (VA4)
+
+    #: a sheet is built only from a lane answer no older than this; an older one means "check again"
+    WAITING_MAX_AGE = timedelta(minutes=5)
+    MAX_DISMISSED = 200
+
+    def _dismissed_path(self, archive: str) -> str:
+        import os
+        return os.path.join(self.join.workspace(archive), "machines-dismissed.json")
+
+    def _dismissed(self, archive: str) -> dict:
+        try:
+            with open(self._dismissed_path(archive), encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError, JoinError):
+            return {}
+
+    def _spent_path(self, archive: str) -> str:
+        import os
+        return os.path.join(self.join.workspace(archive), "machines-admitted.json")
+
+    def _mem_key(self, archive: str) -> Any:
+        """The memory of spent rows is kept per spent FILE, which is per archive and per acting identity: an identity
+        switch neither wipes nor leaks another identity's entries."""
+        try:
+            return self._spent_path(archive)
+        except Exception:  # noqa: BLE001
+            return (archive, None)
+
+    def _spent(self, archive: str) -> dict:
+        try:
+            with open(self._spent_path(archive), encoding="utf-8") as f:
+                d = json.load(f)
+            d = d if isinstance(d, dict) else {}
+        except (OSError, ValueError, JoinError):
+            d = {}
+        with self._lock:
+            return {**d, **self._spent_mem.get(self._mem_key(archive), {})}
+
+    def _remember_spent(self, archive: str, deposit_uuid: str) -> None:
+        with self._lock:
+            self._spent_mem.setdefault(self._mem_key(archive), {})[str(deposit_uuid)] = _iso(self._clock())
+
+    def _write_spent(self, archive: str, spent: dict) -> None:
+        from content.keyring import atomic_write_text
+        if len(spent) > self.MAX_DISMISSED:
+            for k in sorted(spent, key=lambda k: spent[k])[:len(spent) - self.MAX_DISMISSED]:
+                spent.pop(k, None)
+        atomic_write_text(self._spent_path(archive), json.dumps(spent, indent=1, sort_keys=True), mode=0o600)
+
+    def _mark_spent(self, archive: str, deposit_uuid: str) -> None:
+        """This machine filed its `confirm_machine` for this deposit: it will not plan or sign it again while the lane
+        still lists the deposit as waiting (the custodian may not have approved yet)."""
+        spent = self._spent(archive)
+        spent[str(deposit_uuid)] = _iso(self._clock())
+        self._write_spent(archive, spent)
+
+    def waiting(self, archive: str, *, fresh: bool = False) -> dict:
+        """The machines waiting to be admitted, for the page and the badge. NEVER BLOCKS and never raises: no source, a
+        headless machine, or any failure of the lane is `cannot_tell`, which the page shows as "could not check" and
+        which a badge shows as nothing, never as "none". Rows the person pressed "It isn't mine" on are left out of
+        `rows` and counted in `hidden`."""
+        if self.machine_requests is None:
+            return {"state": "cannot_tell", "rows": [], "count": 0, "hidden": 0,
+                    "why": "this room has no machine-requests source"}
+        try:
+            self._me(archive)
+            if self.is_headless(archive):
+                return {"state": "cannot_tell", "rows": [], "count": 0, "hidden": 0,
+                        "why": "a headless machine does not admit others"}
+            res = dict(self.machine_requests.waiting(archive, fresh=fresh))
+        except Exception as exc:  # noqa: BLE001
+            return {"state": "cannot_tell", "rows": [], "count": 0, "hidden": 0,
+                    "why": f"could not check ({type(exc).__name__})"}
+        res.setdefault("rows", [])
+        if res.get("state") == "answered":
+            hid = self._dismissed(archive)
+            try:
+                known = {n["invite_id"]: n["handle"] for n in self.notices(archive) if n.get("handle")}
+            except Exception:  # noqa: BLE001 — notices are a cross-check only
+                known = {}
+            rows = []
+            for r in res["rows"]:
+                r = dict(r)
+                k = known.get(r["invite_id"])
+                if k and res.get("handle") and k != res["handle"]:
+                    r["handle_warning"] = (f"the custodian's answer names person {res['handle']} and the notice for "
+                                           f"this invite named {k}: do not admit until you know why")
+                rows.append(r)
+            spent = self._spent(archive)
+            if spent and not res.get("stale"):           # forget a spent deposit once the lane stops listing it
+                listed = {r.get("deposit_uuid") for r in rows}
+                dropped = {k for k in spent if k not in listed}
+                if dropped:
+                    with self._lock:                       # take out only what the lane stopped listing, nothing else
+                        mem = self._spent_mem.get(self._mem_key(archive))
+                        for k in dropped:
+                            if mem is not None:
+                                mem.pop(k, None)
+                    try:
+                        fresh = {k: v for k, v in self._spent(archive).items() if k not in dropped}   # a fresh read
+                        self._write_spent(archive, fresh)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    spent = {k: v for k, v in spent.items() if k not in dropped}
+            for r in rows:
+                if r.get("deposit_uuid") in spent and r.get("admittable"):
+                    r["admittable"], r["sent"] = False, True       # "admission sent": nothing to sign again
+            res["hidden"] = sum(1 for r in rows if r.get("deposit_uuid") in hid)
+            res["rows"] = [r for r in rows if r.get("deposit_uuid") not in hid]
+        else:
+            res["hidden"] = 0
+        res["count"] = sum(1 for r in res["rows"] if r.get("admittable"))
+        return res
+
+    def _row(self, archive: str, invite_id: Any, address: Any, deposit_uuid: Any = None, *,
+             check_age: bool = True) -> tuple:
+        """`(answer, row)` for a row of the latest verified answer that is still waiting. Nothing else may be signed
+        from the lane: a script that has only this API cannot name an address the custodian did not list."""
+        if self.machine_requests is None:
+            raise ActantError("this room has no machine-requests source: use the typed form")
+        res = self.machine_requests.last_answered(archive)
+        if not res:
+            raise ActantError("the room has no verified answer from your custodian yet: check again, or use the typed "
+                              "form")
+        if check_age:
+            at = _parse_iso(res.get("checked_at"))
+            if at is None or self._clock() - at > self.WAITING_MAX_AGE:
+                raise ActantStale("the list of waiting machines is out of date: check again before admitting")
+        inv, addr = str(invite_id or "").strip(), str(address or "").strip()
+        spent = self._spent(archive)
+        for r in res.get("rows") or []:
+            if (r.get("invite_id") == inv and r.get("address") == addr
+                    and (deposit_uuid in (None, "") or r.get("deposit_uuid") == deposit_uuid)):
+                if r.get("deposit_uuid") in spent:
+                    raise ActantStale(f"Admission sent for {short(addr)}: this machine already signed it and is "
+                                      "waiting for your custodian to approve the seat")
+                if r.get("admittable"):
+                    return res, r
+        raise ActantStale("that machine is no longer in your custodian's list of machines waiting: check again")
+
+    def plan_admit(self, archive: str, invite_id: Any, address: Any, last4: Any, deposit_uuid: Any = None) -> dict:
+        """The admission card for a row of the lane. The person must TYPE the last 4 characters the NEW machine shows:
+        a mismatch with the address of the row is refused here, so a script that has only this API cannot skip the
+        compare (design §3.3a, 2). It builds the same card as the typed form and signs nothing."""
+        # the cheap checks FIRST, against the answer the room already holds, so a wrong tail or a spent row costs no
+        # signed ask (the intake allows 12 a minute). NO age check here: a person who opened the page a while ago (setting
+        # up the new machine) is re-asked below, and the full check runs on that fresh answer.
+        _res0, row0 = self._row(archive, invite_id, address, deposit_uuid, check_age=False)
+        typed = str(last4 or "").strip()
+        if len(typed) != 4 or typed != row0["address"][-4:]:
+            raise ActantError("These do not match. Do not admit this address. Type the last 4 characters the NEW "
+                              "machine shows, as it shows them.")
+        # then a fresh ask right before the sheet is built (design §3.5): a row the custodian no longer lists is not
+        # offered
+        if self.machine_requests is not None:
+            fresh = self.machine_requests.check_now(archive)
+            if fresh.get("state") != "answered":
+                raise ActantStale("the room could not re-check with your custodian just now, so nothing is offered "
+                                  f"for signing ({fresh.get('why') or fresh.get('state')}): try again")
+        res, row = self._row(archive, invite_id, address, deposit_uuid)
+        handle = res.get("handle")
+        known = self.handle_for(archive, row["invite_id"])
+        if known and handle and known != handle:
+            raise ActantError(f"the custodian's answer names person {handle} and the notice for this invite named "
+                              f"{known}: nothing is offered for signing until you know why")
+        extra = {"source": "your custodian's list of waiting machines", "typed_tail": typed,
+                 "deposit_uuid": row.get("deposit_uuid"), "nickname_claim": row.get("nickname"),
+                 "deposits_on_invite": row.get("deposits_on_invite"),
+                 "several": (row.get("deposits_on_invite") or 0) > 1, "checked_at": res.get("checked_at")}
+        return self._confirm_sheet(archive, row["invite_id"], row["address"], handle, extra=extra)
+
+    def dismiss(self, archive: str, invite_id: Any, address: Any, deposit_uuid: Any = None) -> dict:
+        """"It isn't mine". Admits nothing, closes nothing and files nothing: it hides this deposit's row on this
+        machine and hands back the words to tell the custodian (the per-deposit decline, VA8, does not exist yet). The
+        invite stays open on purpose: a revoke is per invite, and closing it would also close the door for a machine
+        that really is the person's."""
+        from content.keyring import atomic_write_text
+        _res, row = self._row(archive, invite_id, address, deposit_uuid)
+        if not row.get("deposit_uuid"):
+            raise ActantError("this row names no deposit, so it cannot be hidden")
+        hid = self._dismissed(archive)
+        hid[row["deposit_uuid"]] = _iso(self._clock())
+        if len(hid) > self.MAX_DISMISSED:
+            for k in sorted(hid, key=lambda k: hid[k])[:len(hid) - self.MAX_DISMISSED]:
+                hid.pop(k, None)
+        atomic_write_text(self._dismissed_path(archive), json.dumps(hid, indent=1, sort_keys=True), mode=0o600)
+        short_ = short(row["address"])
+        return {"hidden": True, "invite_id": row["invite_id"], "address": row["address"], "short": short_,
+                "invite_closed": False,
+                "message": (f"This address is not one of my machines: {row['address']} (it deposited through invite "
+                            f"{row['invite_id']}). I did not admit it. Please decline it and do not seat it."),
+                "note": (f"Not admitted. Tell your custodian this address ({short_}) is not yours, and ask them to "
+                         "Decline it. The invite is still open, so a machine that really is yours can still join.")}
 
     # ------------------------------------------------------------------ the page's read
 
