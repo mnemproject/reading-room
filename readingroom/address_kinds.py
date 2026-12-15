@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -80,6 +81,27 @@ def lookup(source: Optional[Source], archive: str, addresses: Any) -> dict:
         for a in part:
             ans = got.get(a)
             out[a] = ans if isinstance(ans, dict) else unanswered([a], why)[a]
+    return out
+
+
+_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
+_NICK_MAX = 60
+
+
+def lane_labels(answer: Any) -> dict:
+    """The `slug` and `nickname` the custodian's lane gives for an active PERSON or MACHINE (never an agent, never an
+    unknown), each only when it is a plain label: a slug of lowercase letters, digits, `.`, `_`, `-`; a nickname of
+    printable ASCII without `@`, at most 60 characters. Anything else is left out, so a name that is not a label never
+    reaches a page. The room never opens a sealed identity for a name; this is where a name comes from (PT5)."""
+    if not isinstance(answer, dict) or answer.get("kind") not in ("person", "machine"):
+        return {}
+    out = {}
+    slug, nick = answer.get("slug"), answer.get("nickname")
+    if isinstance(slug, str) and _LABEL_RE.fullmatch(slug):
+        out["slug"] = slug
+    if (isinstance(nick, str) and 0 < len(nick) <= _NICK_MAX and "@" not in nick
+            and all(" " <= c <= "~" for c in nick) and nick == nick.strip()):
+        out["nickname"] = nick
     return out
 
 
@@ -268,7 +290,7 @@ class IntakeAddressKinds:
                     if kind not in KINDS:
                         out[a] = unanswered([a], "the custodian gave no answer for this address")[a]
                     else:
-                        out[a] = {"kind": kind, "status": r.get("status") or "unknown"}
+                        out[a] = {"kind": kind, "status": r.get("status") or "unknown", **lane_labels(r)}
                 return {**out, **out_bad}
             if ans.get("status") == "refused":
                 return fail(f"the custodian refused the ask ({ans.get('reason_code') or 'no reason'})")

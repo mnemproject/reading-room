@@ -616,6 +616,18 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         ns_svc, lambda archive: directory_from_books(ns_svc, browse_svc, archive), book_svc.namespace_reader,
         address_kinds=app.state.address_kinds)
     mount_departments(app, app.state.departments)
+    # THIS MACHINE'S TOKEN BUDGETS (readingroom/budgets.py, MC5): typed, shown back as exact text, approved; kept per archive
+    from .budgets import BudgetStore
+    from .budgets_api import mount_budgets
+    app.state.budgets = BudgetStore(os.path.join(cfg.resolved_data_dir, "machine-budgets"))
+    mount_budgets(app, app.state.budgets, address=lambda archive: book_svc.join.address(archive))
+    # THE ACTING PERSON'S TREE (readingroom/people_tree.py, PT5): their machines and agents; names only from the lane
+    from .people_tree import PeopleTreeService
+    from .people_tree_api import mount_people_tree
+    app.state.people_tree = PeopleTreeService(
+        lambda archive: directory_from_books(ns_svc, browse_svc, archive), lambda archive: book_svc.join.address(archive),
+        app.state.address_kinds)
+    mount_people_tree(app, app.state.people_tree)
     # THIS MACHINE'S ID (readingroom/machine_id.py): made once in the room's data dir (never the vault); its per-chain
     # fingerprint rides the join deposit, and the check warns when the directory lists the acting address elsewhere.
     # THE DIRECTORY PROFILE (readingroom/directory_profile.py): the person's own `update_whoami`, staged, shown, and

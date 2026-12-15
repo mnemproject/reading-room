@@ -40,6 +40,7 @@ SYSTEM_NAMESPACES = ("/system", "/directory")
 _HANDLE_PATH = re.compile(r"^/actants(?:/[0-9a-z]){6}/([0-9a-z]{%d})\.yobj$" % HANDLE_LEN)
 TIERS = ("actant", "listener")
 _RANK = {"actant": 2, "listener": 1}
+MAX_AGENT_ENTRIES = 5000    # agent files, counted on their own so they never change what the departments walk reaches
 MAX_ENTRIES = 5000          # a directory walk stops here and says it was cut short
 
 
@@ -54,7 +55,8 @@ class DirectoryUnavailable(Exception):
 
 
 def read_directory(store: Any) -> dict:
-    """`{people: {handle: {handle, name, status, addresses: [{address, status}]}}, machines: [record], truncated}`
+    """`{people: {handle: {handle, name, status, addresses: [{address, status}]}}, machines: [record], agents: [record],
+    truncated}`
     from a store with `list(folder) -> [{path, is_folder}]`, `read(path) -> bytes | None`, `read_kuri(kuri) -> bytes`.
     Walks `/actants` (the handle-keyed pointers and each person's machine folders) and `/departments` (department
     machines). A record that does not parse is skipped, never guessed. Raises DirectoryUnavailable when `/actants`
@@ -63,6 +65,27 @@ def read_directory(store: Any) -> dict:
     machines: list = []
     seen = [0]
     truncated = [False]
+
+    agents: list = []
+    agent_seen = [0]
+    agents_cut = [False]
+
+    def agent_folder(folder: str) -> None:
+        try:
+            entries = store.list(folder)
+        except Exception:  # noqa: BLE001 — an agents folder that cannot be listed is skipped
+            return
+        for e in entries or []:
+            path = e.get("path") or ""
+            if not path.endswith(".yobj") or e.get("is_folder"):
+                continue
+            agent_seen[0] += 1                  # counted APART from `seen`: agent files must not use up the walk's own limit
+            if agent_seen[0] > MAX_AGENT_ENTRIES:
+                agents_cut[0] = True
+                return
+            rec = _json(store.read(path))
+            if isinstance(rec, dict) and rec.get("ytype") == dm.AGENT_IDENTITY_YTYPE and _agent_filed_right(path, rec):
+                agents.append(rec)
 
     def walk(folder: str, root: bool = False) -> None:
         try:
@@ -81,7 +104,8 @@ def read_directory(store: Any) -> dict:
                 return
             if e.get("is_folder"):
                 if path.rstrip("/").endswith("/identities"):
-                    continue            # agents' records: never people, never machines
+                    agent_folder(path.rstrip("/"))      # agents' records: never people, never machines (PT5 lists them)
+                    continue
                 walk(path.rstrip("/"))
                 continue
             m = _HANDLE_PATH.match(path)
@@ -97,7 +121,20 @@ def read_directory(store: Any) -> dict:
     walk("/actants", root=True)
     if not truncated[0]:
         walk("/departments")
-    return {"people": people, "machines": machines, "truncated": truncated[0]}
+    return {"people": people, "machines": machines, "agents": agents, "truncated": truncated[0],
+            "agents_truncated": agents_cut[0]}
+
+
+def _agent_filed_right(path: str, rec: dict) -> bool:
+    """An agent is placed by its record's `person`, so the record must sit where THAT person's agent is filed: the old path
+    for the person, or under `/people/` (handle-owned machine) with the same machine and agent name. A record under another
+    folder than its fields say is not trusted into someone's tree."""
+    try:
+        want = dm.agent_path(rec.get("person"), rec.get("machine"), rec.get("agent"))
+        tail = f"/machines/{dm.check_name(rec.get('machine'))}/identities/{dm.check_name(rec.get('agent'), 'agent')}.yobj"
+    except Exception:  # noqa: BLE001 — a record with bad names is skipped
+        return False
+    return path == want or (path.startswith("/people/") and path.endswith(tail))
 
 
 def _json(raw: Any) -> Any:

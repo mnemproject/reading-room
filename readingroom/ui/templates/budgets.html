@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Token budgets{% endblock %}
+{% block content %}
+<h1>Token budgets</h1>
+<p class="sub">What this machine's agents may spend of your agent software's plan, per window. You type the numbers, read the
+  exact text back, and approve it. They are kept on this machine for <strong>{{ archive }}</strong> only, and changing them
+  is a new approval. Nothing is sent to anyone.</p>
+<p id="bg-current" class="note">Reading…</p>
+<p id="bg-error" class="danger" hidden></p>
+<form id="bg-form" autocomplete="off">
+  <label>5-hour budget (tokens) <input id="bg-5h" inputmode="numeric" required></label>
+  <label>7-day budget (tokens) <input id="bg-week" inputmode="numeric" required></label>
+  <label>Buffer (percent) <input id="bg-buffer" inputmode="numeric" required></label>
+  <button type="submit">Show me the exact text</button>
+</form>
+<div id="bg-sheet" hidden>
+  <p id="bg-text" class="mono"></p>
+  <button id="bg-approve" type="button">I approve this</button>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>window.BG = {archive: {{ archive|tojson }}};</script>
+<script src="{{ static('budgets.js') }}"></script>
+{% endblock %}
