@@ -748,9 +748,7 @@
       var h = r.j;
       offeredApexes = (h.offered && h.offered.apexes) || [];
       $('holdings-note').textContent = h.note || '';
-      // "TRY MNEMBYTE" (hosting design §1a): the room decided from the seats it just read; this only draws it
       if (window.rrYourFolder && $('your-folder')) window.rrYourFolder.render($('your-folder'), h.your_folder);
-      if (window.rrMnembyteOffer && $('mnembyte-offer')) window.rrMnembyteOffer.render($('mnembyte-offer'), h.mnembyte_offer);
       // any held book without its key → one collection attempt (a re-render after it, never a loop)
       if (tryCollect !== false) {
         var keyless = [].concat.apply([], (h.projects || []).map(function (p) { return p.books || []; })

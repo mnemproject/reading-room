@@ -61,6 +61,7 @@ class Store(Protocol):
     def list_pending_asks(self, deployment: str) -> list: ...
     def count_asks(self, deployment: str) -> int: ...          # an upper bound, cheap (no downloads): every kept ask
     def drop_ask(self, deployment: str, uuid: str) -> None: ...
+    def peek_open_ask(self, deployment: str, key: str) -> Optional[str]: ...   # the asker's open ask, changing nothing
     def swap_open_ask(self, deployment: str, key: str, uuid: str) -> Optional[str]: ...  # the asker's previous open ask
     def put_ask_answer(self, deployment: str, answer: dict) -> None: ...
     def get_ask_answer(self, deployment: str, uuid: str) -> Optional[dict]: ...
@@ -194,6 +195,10 @@ class InMemoryStore:
 
     def drop_ask(self, deployment: str, uuid: str) -> None:
         self._asks.pop((deployment, uuid), None)
+
+    def peek_open_ask(self, deployment: str, key: str) -> Optional[str]:
+        with self._lock:
+            return self._open_asks.get((deployment, key))
 
     def swap_open_ask(self, deployment: str, key: str, uuid: str) -> Optional[str]:
         with self._lock:                            # read-then-write, like a re-deposit: one at a time
@@ -453,6 +458,11 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
         except Exception as exc:  # noqa: BLE001 — already gone is the goal
             if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
                 raise
+
+    def peek_open_ask(self, deployment: str, key: str) -> Optional[str]:
+        import hashlib  # noqa: PLC0415
+        blob = self._blob(deployment, "ask-open", hashlib.sha256(key.encode()).hexdigest() + ".json")
+        return (self._read(blob) or {}).get("uuid")
 
     def swap_open_ask(self, deployment: str, key: str, uuid: str) -> Optional[str]:
         """Record `uuid` as the asker's one open ask; return the previous one. Best effort (read, then write): two racing

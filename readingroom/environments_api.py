@@ -20,6 +20,7 @@ from typing import Optional
 from fastapi import Body, FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from . import environments as _environments
 from .environments import DEPARTMENTS, CandidateStore, Environments, EnvironmentError_, PackageExists, slug_for
 
 
@@ -34,7 +35,8 @@ def mount_environments(app: FastAPI, envs: Environments, candidates: CandidateSt
 
     @app.get("/agents/new", response_class=HTMLResponse)
     def agents_new_page() -> HTMLResponse:
-        return app.state.render("agents_new.html", departments=list(DEPARTMENTS))
+        return app.state.render("agents_new.html", departments=list(DEPARTMENTS),
+                                agent_capability=_environments.agents_capability())
 
     @app.get("/api/environments")
     def environments():
@@ -44,10 +46,13 @@ def mount_environments(app: FastAPI, envs: Environments, candidates: CandidateSt
             env["current"] = bool(this_agent and this_agent.get("slug") == env["slug"])
             rows.append(env)
         return {"you": you, "agents": rows, "this_agent": this_agent, "departments": list(DEPARTMENTS),
-                "deployments": deployments(), "skipped": skipped}
+                "deployments": deployments(), "skipped": skipped,
+                "agent_environments": _environments.agents_capability()}
 
     @app.post("/api/environments/{slug}/start")
     def start(slug: str):
+        if (r := _refuse_unsupported()) is not None:      # a copied agent folder on Windows: say why, not "run setup"
+            return r
         try:
             return envs.start(slug)
         except EnvironmentError_ as e:
@@ -56,6 +61,11 @@ def mount_environments(app: FastAPI, envs: Environments, candidates: CandidateSt
     def _refuse_in_agent_room():
         if this_agent is not None:
             return _err(EnvironmentError_("agents are made from the person's own room, not from an agent's"), 409)
+        return None
+
+    def _refuse_unsupported():
+        if not _environments.agents_supported():
+            return _err(EnvironmentError_(_environments.AGENTS_UNSUPPORTED), 409)
         return None
 
     @app.post("/api/environments/{slug}/package")
@@ -109,7 +119,7 @@ def mount_environments(app: FastAPI, envs: Environments, candidates: CandidateSt
 
     @app.post("/api/agents/candidates")
     def offer(body: dict = Body(default_factory=dict)):
-        if (r := _refuse_in_agent_room()) is not None:
+        if (r := _refuse_in_agent_room() or _refuse_unsupported()) is not None:
             return r
         try:
             return candidates.offer(body.get("department") or "", body.get("count", 5))
@@ -118,7 +128,7 @@ def mount_environments(app: FastAPI, envs: Environments, candidates: CandidateSt
 
     @app.post("/api/agents/create")
     def create(body: dict = Body(default_factory=dict)):
-        if (r := _refuse_in_agent_room()) is not None:
+        if (r := _refuse_in_agent_room() or _refuse_unsupported()) is not None:
             return r
         from mnem_core.operator_vault import VaultError
         try:

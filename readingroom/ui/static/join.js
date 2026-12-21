@@ -66,7 +66,12 @@
         if (mint && r.ok && r.j.words && r.j.words.length) {
           shown = { words: r.j.words, positions: r.j.check_positions || [],
                     paper: { label: r.j.label || r.j.identity || '', archive: dep, address: r.j.address || '' } };
-          r.j.words = null;
+          // BORN POST-QUANTUM NATIVE (N5): the second phrase, the 24 PQ words, in the same variable and nowhere else
+          if (r.j.pq_words && r.j.pq_words.length) {
+            shown.pq = r.j.pq_words; shown.pqPositions = r.j.pq_check_positions || [];
+            shown.pqWarning = r.j.pq_warning || '';
+          }
+          r.j.words = null; r.j.pq_words = null;
         }
         if (mint && r.ok && r.j.identity) {
           ident = r.j.identity; fresh = false;
@@ -209,7 +214,8 @@
       portable.forEach(function (row) {
         option('reuse', row, row.label + ' — from ' + row.archives.join(', '),
                'same address ' + addr8(row.address) + ' on ' + dep + ' too' +
-               (row.backed_up ? ' · backed up' : ' · backup not recorded'), null, sub);
+               (row.kind === 'agent' ? ' · agent (disposable, no backup by design)' :
+                row.backed_up ? ' · backed up' : ' · backup not recorded'), null, sub);
       });
     }
     var words = option('words', null, 'From my recovery words, or my encrypted backup file',
@@ -340,9 +346,20 @@
       return loadWho().then(refresh);
     });
   }
+  // Continue opens the next part BELOW the choice; on a short screen that part is off the bottom and it looks as if
+  // nothing happened. Once the step is painted, bring it (or the error, if there is one) into view.
+  function bringIntoView() {
+    var t = (!errEl.hidden && errEl.textContent) ? errEl
+          : !$('restore').hidden ? $('restore')
+          : !$('as-identity').hidden ? $('as-identity')
+          : !$('steps').hidden ? $('steps') : null;
+    if (!t || !t.scrollIntoView) return;
+    var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    t.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'start' });
+  }
   $('go').addEventListener('click', function () {
     var p = goOn();
-    if (p && p.catch) p.catch(function (e) { showError(String(e)); });
+    Promise.resolve(p).then(null, function (e) { showError(String(e)); }).then(bringIntoView);
   });
 
   // the check: a few of the words, each by its number. Positions come from the mint; after a reload (the words are
@@ -368,8 +385,9 @@
     return picked;
   }
   var wordsN = null;     // the pending backup's word count, from /state — known after a reload too
-  function renderChecks(positions) {
-    var box = $('words-checks');
+  var bornNative = false, walletNow = false;   // from /state: a born-post-quantum-native identity has two phrases (N5)
+  function renderChecks(positions, boxId, prefix, what) {
+    var box = $(boxId || 'words-checks');
     if (!box) return;
     var want = positions.join(',');
     if (box.getAttribute('data-positions') === want) return;
@@ -378,18 +396,39 @@
     positions.forEach(function (n) {
       var lab = document.createElement('label');
       lab.className = 'word-check mono';
-      lab.appendChild(document.createTextNode('word ' + n));
+      lab.appendChild(document.createTextNode((what || 'word') + ' ' + n));
       var inp = document.createElement('input');
-      inp.name = 'w' + n; inp.required = true; inp.autocomplete = 'off';
+      inp.name = (prefix || 'w') + n; inp.required = true; inp.autocomplete = 'off';
       inp.setAttribute('autocapitalize', 'off'); inp.spellcheck = false;
       lab.appendChild(inp);
       box.appendChild(lab);
     });
   }
+  // the PQ words' check (N5): shown only for a born-native identity; a wallet identity has no account words to check
+  var pqPicked = null, pqPickedFor = null;
+  function pqPositions(who) {
+    if (shown && shown.pqPositions && shown.pqPositions.length) return shown.pqPositions;
+    if (pqPicked && pqPickedFor === who) return pqPicked;
+    var keep = picked, keepFor = pickedFor;
+    picked = null; pickedFor = null;
+    pqPicked = pickPositions(24, 'pq:' + who); pqPickedFor = who;
+    picked = keep; pickedFor = keepFor;
+    return pqPicked;
+  }
+  function renderPqChecks() {
+    var on = bornNative;
+    $('pq-ask').hidden = !on; $('pq-checks').hidden = !on;
+    if (on) renderChecks(pqPositions(dep + '/' + ident), 'pq-checks', 'p', 'PQ word');
+    else { var b = $('pq-checks'); b.textContent = ''; b.removeAttribute('data-positions'); }
+    // a wallet identity has no account words here: only its PQ words are asked back
+    var wc = $('words-checks'); if (wc) wc.hidden = walletNow;
+    Array.prototype.forEach.call(document.querySelectorAll('#words-checks input'), function (i) { i.required = !walletNow; });
+  }
   // PAGE 1 / PAGE 2 of the backup. `written` turns page 1 (the words, the paper-only warning, “I've written them
   // down”, the backup-file alternative) into page 2 (the words gone from the page, a few asked for by number). After
   // a reload the words are no longer in this page at all, so only page 2 (and the file) can be shown.
   var written = false;
+  var pqWritten = false;    // N5: page 1b (the PQ words) passed — then page 2 asks some of BOTH phrases back
   // THE TWO WAYS, EQUALS: the words on paper, or the encrypted file. The radio says which panel is shown; the
   // words stay in memory either way until the backup is recorded, so switching back and forth loses nothing.
   function backupWay() { var r = document.querySelector('input[name=backup-way]:checked'); return r ? r.value : 'words'; }
@@ -406,6 +445,15 @@
     if (!once || !list || !check) return;
     list.textContent = '';
     var page1 = !!shown && !written;
+    var page1b = !!shown && !!shown.pq && written && !pqWritten;     // the 24 PQ words, on their own page (N5)
+    var pqList = $('pq-list'); if (pqList) pqList.textContent = '';
+    if (page1b && pqList) {
+      shown.pq.forEach(function (w) { var li = document.createElement('li'); li.textContent = w; pqList.appendChild(li); });
+    }
+    var pw = $('pq-warning'); if (pw) pw.textContent = page1b ? (shown.pqWarning || '') : '';
+    $('pq-once').hidden = !page1b;
+    var twoPhrases = !!(shown && shown.pq) || bornNative;
+    $('words-what').hidden = twoPhrases; $('words-what-pq').hidden = !twoPhrases;
     var paper = $('words-paper'); if (paper) paper.textContent = '';
     if (page1 && paper && shown.paper) {
       var d = new Date(), pad = function (x) { return (x < 10 ? '0' : '') + x; };
@@ -429,14 +477,18 @@
       el.textContent = n ? 'the ' + n : 'your recovery';
     });
     once.hidden = !page1;
-    check.hidden = page1;
+    check.hidden = page1 || page1b;
+    renderPqChecks();
     $('words-back').hidden = !shown;                     // only while the words are still in this page's memory
     var file = backupWay() === 'file';
     $('way-words').hidden = file;
     $('file-backup').hidden = !file;
   }
   function forgetWords() {
-    shown = null; written = false;
+    shown = null; written = false; pqWritten = false;
+    var pl = $('pq-list'); if (pl) pl.textContent = '';
+    var pw = $('pq-warning'); if (pw) pw.textContent = '';
+    var po = $('pq-once'); if (po) po.hidden = true;
     var list = $('words-list'); if (list) list.textContent = '';
     var pp = $('words-paper'); if (pp) pp.textContent = '';
     var once = $('words-once'); if (once) once.hidden = true;
@@ -445,7 +497,15 @@
     written = true; showError(''); renderWords();
     var first = document.querySelector('#words-checks input'); if (first) first.focus();
   });
-  $('words-back').addEventListener('click', function () { written = false; renderWords(); });
+  $('words-back').addEventListener('click', function () {
+    // back to the first page of the phrases (the account words); the PQ words come again after them
+    written = false; pqWritten = false; renderWords();
+  });
+  $('pq-written').addEventListener('click', function () {
+    pqWritten = true; showError(''); renderWords();
+    var first = document.querySelector('#words-checks input, #pq-checks input'); if (first) first.focus();
+  });
+  $('pq-back').addEventListener('click', function () { written = false; pqWritten = false; renderWords(); });
   $('open-archive').addEventListener('click', function (e) {
     var to = this.getAttribute('data-switch-to'), a = this.getAttribute('data-archive'), href = this.href;
     if (!to || !a) return;                     // already the active identity: an ordinary link
@@ -534,6 +594,9 @@
                                       : wallet ? 'Back up your encryption key' : 'Back up your new identity';
         $('backup-again-cancel').hidden = !extra;
         if (extra) renderWords();
+        bornNative = !!s.born_native; walletNow = s.signer === 'extension';
+        var again2 = $('pq-warning-again');
+        if (again2) { again2.textContent = s.pq_warning || ''; again2.hidden = !s.pq_warning; }
         if (s.minted && s.backup_pending) {
           wordsN = s.backup_words_n || null;
           renderWords();
@@ -946,8 +1009,10 @@
             // the file must open again with the same password before it counts
             return window.mnemKeyfile.decrypt(file, pw).then(function (back) {
               var same = back.sr25519_mnemonic === material.sr25519_mnemonic &&
-                         back.enc_private_hex === material.enc_private_hex;
+                         back.enc_private_hex === material.enc_private_hex &&
+                         (back.pq_mnemonic || null) === (material.pq_mnemonic || null);
               material.sr25519_mnemonic = material.enc_private_hex = back.sr25519_mnemonic = back.enc_private_hex = null;
+              material.pq_mnemonic = back.pq_mnemonic = null;
               if (!same) throw new Error('the file did not open again — nothing was saved');
               var text = JSON.stringify(file, null, 2);
               var name = window.mnemKeyfile.suggestedName(material);
@@ -1053,7 +1118,8 @@
       if (!fromFile()) {
         var w = form.words.value.trim();
         if (!w) return Promise.reject(new Error('type your recovery words (12 or 24)'));
-        return Promise.resolve({ words: w });
+        var pq = form.pq_words ? form.pq_words.value.trim() : '';
+        return Promise.resolve(pq ? { words: w, pq_words: pq } : { words: w });
       }
       var f = form.file.files && form.file.files[0];
       if (!f) return Promise.reject(new Error('choose your backup file'));
@@ -1127,6 +1193,7 @@
           var dl = document.querySelector('#deposit-form [name=intake_url]');
           if (r.link && dl && !dl.value) dl.value = r.link;      // an unseated restore goes on to the deposit
           if (r.j.package_note) notice(r.j.package_note);       // the identity IS restored; the room could not mark the package used (neutral, and nothing else clears it)
+          if (r.j.pq_words_missing && r.j.note) notice(r.j.note);   // N5: account words alone — what stays closed, and why
           form.reset();
           forgetPackage();
           syncDoor();                       // reset() does not refire the radio's change: show the door that is checked now

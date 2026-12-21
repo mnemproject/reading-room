@@ -176,7 +176,8 @@ data folder {where}, {vaults}, port {env.port}, on {'Windows' if env.os == 'wind
 """
 
 
-_SS58 = re.compile(r"(?<![A-Za-z0-9])[1-9A-HJ-NP-Za-km-z]{47,48}(?![A-Za-z0-9])")   # a public chain address
+# a public chain address (blanked only when its checksum holds: :func:`_address_or_not`)
+_SS58 = re.compile(r"(?<![A-Za-z0-9])[1-9A-HJ-NP-Za-km-z]{47,48}(?![A-Za-z0-9])")
 _NOT_HEX = re.compile(r"[g-zG-Z]")                  # an SS58 has letters past f; a 48-char hex secret has none
 _HEX_SECRET = re.compile(r"(?<![A-Za-z0-9])(?:0x)?[0-9a-fA-F]{32,}(?![A-Za-z0-9])")
 _B64URL = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43,}(?![A-Za-z0-9_-])")
@@ -207,9 +208,29 @@ def _run_of_words(run: str, words: frozenset) -> bool:
     return max(best) >= 12
 
 
+def _address_or_not(m: "re.Match") -> str:
+    """An SS58-shaped match blanked (" ") when it IS a public address, its checksum valid; kept for the key checks
+    when it is not: a hex secret (no letter past f), or a stretch of a random key that only looks like one (a 64-byte
+    base64 key holds a 47-char base58 stretch about 1 time in 500; its checksum is wrong all but 1 time in 65,536)."""
+    tok = m.group(0)
+    if not _NOT_HEX.search(tok):
+        return tok
+    try:
+        from scalecodec.utils.ss58 import ss58_decode
+        ss58_decode(tok)
+    except Exception:                                  # noqa: BLE001 - any refusal of the decode: not an address
+        return tok
+    return " "
+
+
 def _looks_secret_token(tok: str) -> bool:
     classes = (any(c.isdigit() for c in tok), any(c.islower() for c in tok), any(c.isupper() for c in tok))
-    return sum(classes) >= 2 and not tok.isalpha()
+    if tok.isalpha():
+        # letters only: a long word or a CamelCase name is not a key, but a random key can be all letters (a 43-char
+        # base64url key about 1 time in 7,500): upper and lower case each a third or more of it is no name
+        up = sum(c.isupper() for c in tok)
+        return up >= len(tok) / 3 and len(tok) - up >= len(tok) / 3
+    return sum(classes) >= 2
 
 
 def _drop_allowed(text: str, allow) -> str:
@@ -239,7 +260,7 @@ def assert_prompt_clean(text: str, *, allow: tuple = ()) -> str:
     for line in probe.splitlines():
         if _PATHY.search(line) and termout._KEY_COMMAND.search(line):   # noqa: SLF001 - vault, backups, ssh keys
             raise PromptRefused("the prompt names a path to key material, so it was not made")
-    probe = _SS58.sub(lambda m: m.group(0) if not _NOT_HEX.search(m.group(0)) else " ", probe)
+    probe = _SS58.sub(_address_or_not, probe)
     why = termout._material(probe)                    # noqa: SLF001 - PEM, key=value secrets, recovery-word runs
     if why:
         raise PromptRefused(f"the prompt carries {why}, so it was not made")

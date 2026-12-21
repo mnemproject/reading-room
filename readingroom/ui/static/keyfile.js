@@ -3,7 +3,9 @@
 // The password never leaves this page: it is stretched here (PBKDF2-SHA256, 600 000 rounds, a random salt) into
 // an AES-256-GCM key, and only the ciphertext is saved, to wherever the person picks (a pen drive, say). The file
 // carries BOTH keys — the recovery words (12 or 24) and the X25519 enc private key — so it also brings back an older identity
-// whose enc key was not made from its words. The public header (format, archive, label, address, enc public key,
+// whose enc key was not made from its words. A BORN-POST-QUANTUM-NATIVE identity's file (build plan N5) carries its 24 PQ
+// words too, inside the ciphertext: they are the only source of its enc key. Its header says so (`pq: true`, bound into
+// the tag like every header field), so a file that claims to carry them and does not, or the reverse, does not open. The public header (format, archive, label, address, enc public key,
 // the KDF and cipher parameters) is bound into the AES-GCM tag as additional data: a file whose header was
 // edited does not open, any more than one whose ciphertext was.
 //
@@ -36,9 +38,11 @@
   }
   // the additional data: every header field, in one fixed order, so no field can change unseen
   function aad(h) {
-    return new TextEncoder().encode(JSON.stringify([
+    var fields = [
       h.format, h.version, h.archive, h.label, h.address, h.enc_public_hex, h.created_at,
-      h.kdf.name, h.kdf.hash, h.kdf.iterations, h.kdf.salt, h.cipher.name, h.cipher.iv]));
+      h.kdf.name, h.kdf.hash, h.kdf.iterations, h.kdf.salt, h.cipher.name, h.cipher.iv];
+    if (h.pq === true) fields.push('pq');      // N5: only a PQ file adds it, so an older file's tag is unchanged
+    return new TextEncoder().encode(JSON.stringify(fields));
   }
   function deriveKey(password, salt, iterations) {
     var c = subtle();
@@ -72,8 +76,12 @@
       cipher: { name: 'AES-GCM', iv: b64(iv) }
     };
     if (extension) header.signer = 'extension';
-    var plain = new TextEncoder().encode(JSON.stringify({
-      sr25519_mnemonic: material.sr25519_mnemonic, enc_private_hex: material.enc_private_hex }));
+    var inner = { sr25519_mnemonic: material.sr25519_mnemonic, enc_private_hex: material.enc_private_hex };
+    if (material.pq_mnemonic) { header.pq = true; inner.pq_mnemonic = material.pq_mnemonic; }
+    else if (material.born_native) {
+      return Promise.reject(new Error('this identity\'s PQ words are missing, so a file would not back it up'));
+    }
+    var plain = new TextEncoder().encode(JSON.stringify(inner));
     return deriveKey(String(password), salt, ITERATIONS).then(function (key) {
       return c.subtle.encrypt({ name: 'AES-GCM', iv: iv, additionalData: aad(header) }, key, plain);
     }).then(function (ct) {
@@ -105,8 +113,13 @@
                               unb64(f.ciphertext));
     }).then(function (pt) {
       var inner = JSON.parse(new TextDecoder().decode(pt));
-      return { archive: f.archive, label: f.label, address: f.address, enc_public_hex: f.enc_public_hex,
-               sr25519_mnemonic: inner.sr25519_mnemonic, enc_private_hex: inner.enc_private_hex };
+      var out = { archive: f.archive, label: f.label, address: f.address, enc_public_hex: f.enc_public_hex,
+                  sr25519_mnemonic: inner.sr25519_mnemonic, enc_private_hex: inner.enc_private_hex };
+      if (f.pq === true) {
+        if (!inner.pq_mnemonic) throw new Error('the password is wrong, or the file was changed — it does not open');
+        out.pq_mnemonic = inner.pq_mnemonic; out.pq = true;
+      }
+      return out;
     }, function () {
       throw new Error('the password is wrong, or the file was changed — it does not open');
     });
@@ -115,7 +128,9 @@
   // WHAT GOES TO THE ROOM. Confirming a saved file sends its PUBLIC fingerprint only; importing one sends the
   // keys it opened to (to be checked and written into the vault) — never the password, never the file itself.
   function confirmFields(file, filename) {
-    return { filename: String(filename || ''), address: file.address, enc_public_hex: file.enc_public_hex };
+    var out = { filename: String(filename || ''), address: file.address, enc_public_hex: file.enc_public_hex };
+    if (file.pq === true) out.pq = '1';      // the file carries the PQ words (N5): a born-native identity's ack needs it
+    return out;
   }
   function restoreFields(material) {
     if (!material.sr25519_mnemonic) {
@@ -124,7 +139,9 @@
       throw new Error('this backup is of an identity held in a browser extension; restoring it from the file is ' +
                       'not built yet — keep the file safe');
     }
-    return { words: material.sr25519_mnemonic, enc_private_hex: material.enc_private_hex };
+    var out = { words: material.sr25519_mnemonic, enc_private_hex: material.enc_private_hex };
+    if (material.pq_mnemonic) out.pq_words = material.pq_mnemonic;     // both phrases: a born-native identity (N5)
+    return out;
   }
   function suggestedName(material) {
     var slug = String(material.label || 'identity').toLowerCase().replace(/[^a-z0-9_-]+/g, '-');

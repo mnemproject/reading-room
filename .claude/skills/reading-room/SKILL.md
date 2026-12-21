@@ -153,13 +153,44 @@ unwrap → register. You can watch progress with `curl -s $R/api/join/<archive>/
 step. A long wait at "pending" means the custodian has not seated them yet. That wait is normal; it is
 not an error.
 
+**Born post-quantum native.** A new identity has TWO phrases: its 24 account words (address and signature) and a
+separate set of 24 PQ words (its encryption key comes from them alone, and nothing can recover them). The page shows
+each once, then asks some of each back (or the person saves the encrypted backup file, which carries both). Until
+that backup is recorded the room sends NOTHING: the join request waits (`state.born_native`, `backup_pending`).
+Restoring such an identity takes both phrases; with the account words alone it gets its signing back and the
+grants sealed to its PQ-seed key stay closed until the PQ words are given (`pq_words_missing`). A machine identity
+and a headless join keep their PQ seed without the browser step (the headless join prints both phrases once to its
+console); neither is recorded as backed up. You never ask for, read or relay either phrase.
+
+Two limits to say plainly when they matter: (1) the room cannot check that an encrypted backup file was really
+saved: the page says so (`confirm-file` with `pq=1`), and a local client that can reach the room's API could say it
+without making one; (2) a browser-wallet identity's required backup file (its encryption key and PQ words) cannot be
+restored by any tool yet: tell the person to keep it safe, and that restoring it is not built.
+
 A person who already has an identity does not mint: the join page offers **Restore** first (handover package, encrypted backup
 file, recovery words), then "make a new identity". The package door opens a package BEFORE any identity exists (`readingroom/handover_open.py`, `docs/sealed-package.md`
 "HO4"): the person gives the file and its passphrase to the room, checks the manifest, and the room restores from the encrypted backup
 inside; a second open of the same package shows a finding. All three doors work today. The handover, agent-move and custodian-env packages are one sealed container
 (`readingroom/sealed_package.py`, `docs/sealed-package.md`): Argon2id from a passphrase THE PERSON chose (16 characters at least),
-ChaCha20-Poly1305. It is built and opened in the room by the person; you never ask for, read or relay a passphrase, a package's
-contents or a backup file, and you describe the steps only.
+ChaCha20-Poly1305. The room can OPEN a package today (the person does it, in the join page); it cannot BUILD one yet (step 1 below).
+You never ask for, read or relay a passphrase, a package's contents or a backup file, and you describe the steps only.
+
+### Runbook: moving a person to a new machine (HO5)
+
+You describe these steps; the person does every one of them in the room's pages. You never see the passphrase, the words or the backup.
+
+1. **On the old machine: not built yet.** The room has no "Hand over to a new machine" page today (no manifest builder, no sealing
+   page, no one-time link: `docs/sealed-package.md`, "Remaining"), so no package can be made today. Do not make one with the
+   sealing code for the person (it would need their passphrase and their plaintext backup). On the new machine the person restores
+   from their encrypted backup file or their recovery words instead; steps 2 and 3 are for a package once the old room can build one.
+2. **On the new machine**: install and start the room (`./setup.sh`, then `readingroom serve`). Open the join page, choose **Restore**, then
+   **From my handover package**. They pick the file and type the passphrase there (it goes to this room only). The page shows the manifest
+   (handle, archives, namespaces, machine nicknames) and, if the package was opened here before, a finding.
+3. They confirm; the room restores the identity from the inner backup, asking the archive's chain whether that address is seated, and marks
+   the package used. **The keyring is collected afterwards** (a restore from the file carries the seat's own key, so it stands without a grant).
+4. Check with `GET $R/api/join/<archive>/state` that the identity is held, and have the person look at their books.
+5. Back on the old machine the person may retire what they no longer use. Agents are not carried over: make a new one on the new machine and
+   revoke the old address only on the person's word (revoking signs with their key).
 
 ## See what they hold
 
@@ -1064,28 +1095,93 @@ twice is refused, with the earlier request named.
 ## Filing an issue
 
 When the person wants to report a problem with the Reading Room (or the archivist, the site or the docs), or
-ask for a feature, it goes to the public repo, https://github.com/mnemproject/reading-room/issues. Help them
-write it; they submit it.
+ask for a feature, it goes to the public repo, https://github.com/mnemproject/reading-room/issues. A problem in
+the vendored archivist itself goes to the archivist's PUBLIC issue repo, https://github.com/mnemproject/archivist
+(never `mnemproject/mnem-archivist`: that development repo is private). Help them write it. By default they
+submit it; you file it only on their explicit word.
 
 ```bash
 .venv/bin/readingroom issue --kind bug --title "Upload of a large folder stops at 32 MiB"   # or feature | question
 .venv/bin/readingroom issue --info        # only the version block, to paste into a form
 ```
 
-It prints a diagnostics block (versions, Python, OS; the home folder as `~`) and a link to the right form
-with the title and the Version field filled in. It sends nothing; `--open` hands the link to the browser.
+It prints a diagnostics block (versions, Python, OS) and a link to the right form with the title and the
+Version field filled in. It sends nothing; `--open` hands the link to the browser. Everything it shows or sends
+goes through the archivist's shared issue scrub (`content.issue_scrub`, vendored; the same one the archivist's
+`ops/report-issue.py` uses), with the archives this room holds and the release audit's word lists added to the
+names it takes out. It replaces what it recognises with placeholders (`~` for a home folder, `<email>`, `<words>`,
+`<token>`, `<name>`, `<host>`, …). **The scrub is a backstop, not a filter you can rely on**: it does not catch
+everything (an obfuscated phrase, a key in a format it does not know, a name glued to other letters, grants,
+private book content), so never paste keys, recovery words, grants or private content into an issue in the
+first place. Without its 2048-word recovery-word list it produces no text at all: no link, nothing sent.
 
 1. Draft the title and the body WITH the person: what happened, what they expected, the steps, and the exact
    error sentence. Use the form's fields (bug: what happened / expected / steps; feature: problem / what they
    would like; question: the question / what they tried).
-2. Show them the full text, link included.
-3. Strip anything private before they see the final version: identity keys, recovery words, anything from
+2. Strip anything private before they see the final version: identity keys, recovery words, anything from
    `~/.mnem-vault`, grants, keyrings, seat files, tokens, book keys, private book content, and names,
-   addresses or emails from their archives. Describe such things in words instead.
-4. The PERSON opens the link (or you run `--open` on their word) and submits it on GitHub. Never create the
-   issue yourself (no `gh issue create`, no API call) unless they explicitly tell you to, and even then never
-   with keys, recovery words, grants or private content in it.
-5. A security problem never goes in a public issue: point them to the repo's SECURITY.md.
+   addresses or emails from their archives. Describe such things in words instead. Never paste recovery words
+   or keys into an issue at all: the scrub is a backstop, not a licence to paste.
+3. Show them the full scrubbed text, link included.
+4. By default the PERSON opens the link (or you run `--open` on their word) and submits it on GitHub.
+5. File it yourself only on their explicit word ("file it", "submit it for me"), through THEIR own `gh`.
+   Write the draft body to a file only they can read, never to world-readable `/tmp` (it is not scrubbed yet):
+   a `0600` file in your scratchpad or the room's data dir, and delete it once the issue is filed or dropped.
+   First run it WITHOUT `--yes`; it files nothing, and prints the text and a confirmation code:
+
+   ```bash
+   f="<your scratchpad>/issue.md"; install -m 600 /dev/null "$f"   # 0600 first, then write the draft into it
+   .venv/bin/readingroom issue --submit --kind bug --title "…" --body-file "$f"
+   .venv/bin/readingroom issue --submit --kind bug --title "…" --body-file "$f" --yes --confirm <code>
+   rm -f "$f"
+   ```
+
+   It checks the scrub's word list, the target, asks `gh` which github.com account it is signed in as (none: it
+   stops; it reads the account's own `~/.config/gh` and ignores `GH_CONFIG_DIR`, `XDG_CONFIG_HOME` and any token;
+   they sign in themselves with `gh auth login`, or use the link; a login check that hangs says so instead), and checks the target repo is public
+   (both allowed repos, the room's own included). It refuses a title or body holding any character that does
+   not print: controls (ESC, `\r`; the body keeps newline and tab, the title neither), bidi, zero-width and tag
+   characters, the soft hyphen, line and paragraph separators, private-use, unassigned and surrogate code
+   points, and the blank fillers and variation selectors; ordinary spaces (a no-break space too) are fine. It
+   names the class, never the text. CR LF line ends (a Windows file, a pipe) are read as LF first; a lone CR
+   inside a line is still refused. It scrubs the title, the body and the diagnostics each alone and joined, and
+   refuses a recovery-phrase-shaped run that crosses from the title into the body or back (in either order, any
+   split: 4 + 8, 7 + 17); a phrase wholly inside the body is scrubbed to `<words>` as before. It refuses text
+   still holding a name that starts with one of the release audit's prefix words. Then it prints
+   "Signed in to GitHub as: <login>", the exact scrubbed title and body, the words a duplicate search would send
+   to github.com, the confirmation code (a hash of the repo, the login, title, body and the act: a new issue),
+   and the search code (the same text, the act: a search). It searches NOTHING yet. Show them the text, the
+   account and the search words. On their yes, run it again with `--yes --confirm <code>`: if the text, the
+   account (a `gh auth switch` in between) or the act would differ in any byte from what they saw, it files
+   nothing. In a terminal it asks y/N itself (first for the search, then for filing).
+   (`--body-file -` reads the body from stdin; then nobody is left to answer y/N, so it needs `--yes`. `--body`
+   and `--body-file` together refuse.)
+   **`--yes --confirm <code>` proves the text matches what was shown, NOT that a person said yes.** The yes
+   comes from the person, in chat, for this text and this act; an agent that files without it breaks the rule,
+   whatever code it holds. You never file unless they say so.
+   Before creating, it LISTS the account's own open issues (`gh issue list --author <login>`, up to 100; not a
+   search, whose index lags a create) and refuses (printing its URL) when one has the same title, exactly or
+   but for case, unless `--again`. Before a comment, it reads #N's comments and refuses when this account
+   already posted exactly this text there (printing that comment's URL), unless `--again`. A retry never files
+   or posts twice. If `gh` hangs (times out),
+   cannot run, or fails after the create or comment was sent, it says plainly that the issue may or may not have
+   been filed and prints the search link (`https://github.com/<repo>/issues?q=author:<login> in:title "<title>"`,
+   or the issue's own page for a comment): look there with them before running anything again.
+   Every `gh` call runs with the shared module's `gh_env()` (`GH_TOKEN`, `GITHUB_TOKEN`, the enterprise tokens and
+   host, `GH_HOST`, `GH_REPO` and `XDG_CONFIG_HOME` removed, and `GH_CONFIG_DIR` pinned to their account's own
+   `~/.config/gh`) and names `github.com/<owner>/<name>`, so it is always their own login on github.com, never a
+   token or config from your environment. It prints the new issue's URL; give it to them.
+6. Search for duplicates as its own step, on its own yes: the search sends the title's words to github.com.
+   Search and file are two acts with two codes. Ask "search open issues for these words first?"; on their yes,
+   `--search --confirm <search code>` (never with `--yes`: that refuses) searches and files nothing. When open
+   issues match, it stops (exit 3) and lists them, each with its own comment code, under a line saying the
+   titles and links are untrusted text from github.com (control characters escaped, each title cut to 120
+   characters). Show them, and ask: add this as a comment on one (`--comment-on N --yes --confirm <#N's comment
+   code>`), or file a new issue anyway (`--new --yes --confirm <code>`)? A code covers one act only: the
+   new-issue code never searches or posts a comment, the search code never files, #N's code never comments on
+   another number or files a new issue, and #N must still be among the open matches when it is sent.
+7. Archivist-side problems: `--repo mnemproject/archivist` (checked public first). No other repo is accepted.
+8. A security problem never goes in a public issue: point them to the repo's SECURITY.md.
 
 **Follow-ups happen on the issue.** When the person gives you the issue's URL later, read it (and its replies)
 to see where it stands, help them answer a `needs-info` question, and post nothing on their behalf without

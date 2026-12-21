@@ -43,7 +43,7 @@ import os
 from datetime import datetime, timezone
 from typing import Optional
 
-from .session import _LABEL_NAME, SEAT_NAME, JoinError, JoinService
+from .session import _LABEL_NAME, SEAT_NAME, JoinError, JoinService, _call
 
 #: What `apply` leaves in each identity folder it touched: the steps it took, appended as it goes.
 RECORD_NAME = "vault-migration.json"
@@ -375,18 +375,36 @@ def _plan_one(join: JoinService, dep: str, ident: str, merge_keyrings: bool = Fa
         rec: dict = {}
         steps.append({"do": "record", "vault_identity": name, "label": label})
     else:
-        rec = ov.read_identity_safe(root, dep, name) or {}
-        kind = ov.identity_kind(rec)
+        # STRICT: a record that does not read must not pass as an active operator and be seated (it would then
+        # fail closed at every key read and leave the identity stuck)
+        try:
+            rec = ov.read_identity(root, dep, name)
+        except (ov.VaultError, OSError, ValueError) as e:
+            raise Refused(f"the vault's record {name} does not read ({type(e).__name__}) — repair it first") from None
+        if not isinstance(rec, dict):
+            raise Refused(f"the vault's record {name} is missing or not a record — repair it first")
+        problem = join._record_shape_problem(rec)
+        if problem:
+            raise Refused(f"the vault's record {name} does not read ({problem}) — repair it first")
+        try:
+            kind = ov.identity_kind(rec)
+        except ov.VaultError as e:
+            raise Refused(f"the vault's record {name} does not read ({type(e).__name__}) — repair it first") from None
         if kind != ov.OPERATOR:
             raise Refused(f"the vault records this address as the {kind} ({name})")
         if not ov.is_active(rec):
             raise Refused(f"the vault records {name} as {rec.get('status')!r} — set it back to active, or retire the "
                           "room's copy by hand")
     if has_seat:
-        seat = join._seat_unchecked(d)
-        if seat["address"] != address or seat["identity"] != name:
-            raise Refused(f"its seat names {seat['identity']} ({seat['address']}), not the vault's {name} for this "
-                          "address")
+        # which identity the seat names first, so a seat naming another identity says so; then the full check,
+        # which also refuses a seat whose vault record does not read
+        named = _call(join._load().vcli.read_workspace_seat, d)
+        if named is None:
+            raise Refused("its seat went away while it was being read — run the migration again")
+        if named.get("address") != address or named.get("identity") != name:
+            raise Refused(f"its seat names {named.get('identity')} ({named.get('address')}), not the vault's {name} "
+                          "for this address")
+        join._check_seat(d, named)         # the full check, on the SAME read
     else:
         steps.append({"do": "seat", "vault_identity": name})
     kdir = ov.keys_dir(root, dep, name)

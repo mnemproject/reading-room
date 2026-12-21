@@ -50,8 +50,13 @@
         var r = row(env.slug, meta, env.current, function () { start(env, r); });
         box.appendChild(r);
       });
-      var a = node('a', 'id-action', 'New agent…'); a.href = (d.you.current ? '' : d.you.url) + '/agents/new';
-      box.appendChild(a);
+      var cap = d.agent_environments || { supported: true };
+      if (cap.supported === false) {
+        box.appendChild(node('div', 'id-action note', cap.note));   // the server says this machine cannot run one
+      } else {
+        var a = node('a', 'id-action', 'New agent…'); a.href = (d.you.current ? '' : d.you.url) + '/agents/new';
+        box.appendChild(a);
+      }
     }).catch(function (e) { box.textContent = 'could not list environments: ' + e.message; });
   }
   btn.addEventListener('click', function () { if (pop) close(); else open(); });

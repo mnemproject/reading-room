@@ -8,7 +8,7 @@ was told to run.
 Where the facts come from, first match wins per field:
 
   1. the environment: `MNEM_BUILD_VERSION`, `MNEM_BUILD_COMMIT`, `MNEM_BUILD_SERVICE`, `MNEM_BUILD_CORE_VERSION`,
-     `MNEM_BUILD_CORE_SHA256` (the Cloud Run deployer sets these);
+     `MNEM_BUILD_CORE_SHA256`, `MNEM_BUILD_BUILT_AT` (the Cloud Run deployer sets these);
   2. a `BUILD.json` file: the one `MNEM_BUILD_FILE` names (arann's launcher writes one per service start), else one
      inside the installed `content` package (an image build stages it there: `ops/build-tenant-images.sh`, and the
      package data carries it into site-packages), else one at the root of the checkout this module runs from;
@@ -33,9 +33,12 @@ FILE = "BUILD.json"
 #: the folders searched for a BUILD.json when no MNEM_BUILD_FILE is set: this package (an image), the checkout root
 _TREE = (Path(__file__).resolve().parent, Path(__file__).resolve().parents[3])
 ENV = {"version": "MNEM_BUILD_VERSION", "commit": "MNEM_BUILD_COMMIT", "service": "MNEM_BUILD_SERVICE",
-       "core_version": "MNEM_BUILD_CORE_VERSION", "core_sha256": "MNEM_BUILD_CORE_SHA256"}
+       "core_version": "MNEM_BUILD_CORE_VERSION", "core_sha256": "MNEM_BUILD_CORE_SHA256",
+       "built_at": "MNEM_BUILD_BUILT_AT"}
 FILE_ENV = "MNEM_BUILD_FILE"
 UNKNOWN = "unknown"
+#: what `GET /version` may say. Nothing else is served: no hostname, no path, no env, no secret.
+VERSION_FIELDS = ("version", "commit", "service", "built_at", "mnem_core")
 
 
 def _installed_core() -> Optional[str]:
@@ -83,7 +86,7 @@ _THIS_TREE = object()
 
 def build_info(service: Optional[str] = None, *, env: Optional[Mapping[str, str]] = None,
                tree=_THIS_TREE, core_version: Optional[str] = None) -> dict:
-    """`{version, commit, service, mnem_core: {version, sha256[, declared]}}` (plus `error` when a named record could
+    """`{version, commit, service, built_at, mnem_core: {version, sha256[, declared]}}` (plus `error` when a named record could
     not be read). `service` is the caller's own name, used when neither the env nor the record names one. `tree`: the
     folder (or folders, first found wins) whose BUILD.json is the fallback (default `_TREE`; None: no fallback)."""
     env = os.environ if env is None else env
@@ -107,6 +110,7 @@ def build_info(service: Optional[str] = None, *, env: Optional[Mapping[str, str]
             mc["declared"] = declared_core
     out = {"version": pick("version", rec.get("version")) or UNKNOWN,
            "commit": pick("commit", rec.get("commit")) or "",
+           "built_at": pick("built_at", rec.get("built_at")) or "",
            "service": pick("service", rec.get("service")) or (service or UNKNOWN),
            "mnem_core": mc}
     if error:
@@ -127,5 +131,10 @@ def health_fields(service: Optional[str] = None) -> dict:
 
 
 def version_body(service: Optional[str] = None) -> dict:
-    """The body of `GET /version`."""
-    return dict(current(service))
+    """The body of `GET /version`: ONLY `VERSION_FIELDS`, so a field added to the record later is never served by
+    accident, and a read error says that it failed without naming the path (no host or folder on the wire)."""
+    b = current(service)
+    out = {k: b[k] for k in VERSION_FIELDS}
+    if b.get("error"):
+        out["error"] = "the build record could not be read"
+    return out

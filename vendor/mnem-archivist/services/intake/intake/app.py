@@ -151,11 +151,17 @@ def verify_invite(secret: str, token: str, deployment: str, *, now: int) -> tupl
 
 def join_skill_markdown(base: str, deployment: str, info: dict, invite: str) -> str:
     """The SELF-CONTAINED join skill — served ONLY for a valid invite. Everything a fresh operator (or
-    their agent) needs from just this URL: no mnem repo, no cloned tooling. It mints the identity,
-    self-signs the two claims in the EXACT byte formats the custodian re-verifies (`content.joinpackets`:
-    `mnem-join:…` + `content.principal`: `mnem-principal:…`), deposits Packet 1 (carrying the invite), and
-    polls. Depends only on `substrate-interface` + `cryptography` (both pip-installable). The invite is
-    woven into the deposit URL so the actionable step inherits the link's expiry."""
+    their agent) needs from just this URL: no mnem repo, no cloned tooling. It mints the identity BORN
+    POST-QUANTUM NATIVE (design PD1/PD2, build plan N2): the account words sign, and a SEPARATE 24-word PQ seed
+    gives the whole encryption identity (the X25519 `enc_key` and the ML-KEM-1024 key) under the frozen PQ-seed
+    salt and infos (`mnem_core.pq_seed`, vector `contracts/pq-seed-identity-v1.json`; this inline copy is checked
+    against it by the intake tests). The join keys carry the born-native marker (`pq_native: {since}`). The
+    backup gate (PD6) comes BEFORE anything is sent: step 3 deposits only after the person confirms an
+    off-machine copy of both phrases. Packet 1 is a join_request 1.2.0: it carries the PQ-seed hybrid entry and
+    its self-signature covers the hash of the 1,600-byte key (`content.joinpackets.join_claim_msg_v2`), plus the
+    principal claim (`content.principal`: `mnem-principal:…`). Depends only on `substrate-interface` +
+    `cryptography` (with ML-KEM: 50, as the archive's own code pins). The invite is woven into the deposit URL so
+    the actionable step inherits the link's expiry."""
     genesis = info.get("genesis", "")
     ss58 = info.get("ss58_format", 42)
     return f'''# Join **{deployment}** as an operator
@@ -174,58 +180,101 @@ packet and relays the verdict, it signs and decides nothing.
 
 ## 1 — Install
 ```
-pip install substrate-interface cryptography
+pip install substrate-interface "cryptography>=50"
 ```
 
-## 2 — Mint your identity + deposit Packet 1
-Run this. It mints your sr25519 signing key + X25519 encryption key, self-signs the claim, and deposits
-(carrying your invite). **Back up `join-keys.json`** — those keys ARE your operator identity; losing them
-loses your seat.
+## 2 — Mint your identity (nothing is sent yet)
+Run this. It mints **two separate phrases**: your **account words** (your sr25519 signing key) and your
+**PQ seed** (24 words that give your whole post-quantum encryption identity: your X25519 `enc_key` and your
+ML-KEM-1024 key). It saves them in two files in your key vault and sends nothing.
 ```python
-import json, time, urllib.request
+import json, os, re, time
 from substrateinterface import Keypair
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-
-INTAKE, DEPLOYMENT = "{base}", "{deployment}"
-INVITE = "{invite}"                                       # from your invite link (expires)
-FULL_NAME = "Your Name"                                   # ← how you'll appear to the custodian
-
-mnemonic = Keypair.generate_mnemonic(words={MNEMONIC_WORDS})   # {MNEMONIC_WORDS} words, kept in join-keys.json below
-kp = Keypair.create_from_mnemonic(mnemonic, ss58_format={ss58})
-# the enc key is DERIVED from your words (HKDF over the sr25519 mini secret), so the words alone
-# recover this identity — the same derivation as the archivist's keywrap.derive_recipient_keypair
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-enc = X25519PrivateKey.from_private_bytes(HKDF(algorithm=hashes.SHA256(), length=32, salt=b"mnem/identity",
-                                               info=b"mnem/enc-x25519/v1").derive(bytes(kp.seed_hex)))
+
+FULL_NAME = "Your Name"                                   # ← how you'll appear to the custodian
+PQ_LABEL = "hkdf-sha256(pq-seed)/mnem-pq-enc-hybrid/v1"   # the PQ-seed derivation (fixed for good)
+
+mnemonic = Keypair.generate_mnemonic(words={MNEMONIC_WORDS})   # ACCOUNT words: they sign
+pq_words = Keypair.generate_mnemonic(words=24)            # the SEPARATE PQ seed: it encrypts
+kp = Keypair.create_from_mnemonic(mnemonic, ss58_format={ss58})
+pq_kp = Keypair.create_from_mnemonic(pq_words)
+if bytes(pq_kp.public_key) == bytes(kp.public_key):      # never the account's own seed
+    raise SystemExit("the PQ seed came out equal to the account seed; run this again")
+seed = pq_kp.seed_hex
+pq_secret = bytes.fromhex(seed[2:] if seed.startswith("0x") else seed) if isinstance(seed, str) else bytes(seed)
+
+def pq_key(info, length):                                 # HKDF-SHA256 over the PQ seed's mini secret
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=b"mnem/pq-seed", info=info).derive(pq_secret)
+
+enc = X25519PrivateKey.from_private_bytes(pq_key(b"mnem/pq-seed/enc-x25519/v1", 32))
+mlkem = MLKEM1024PrivateKey.from_seed_bytes(pq_key(b"mnem/pq-seed/enc-mlkem1024/v1", 64))
 enc_priv = enc.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                              serialization.NoEncryption()).hex()
-enc_pub = enc.public_key().public_bytes(serialization.Encoding.Raw,
-                                        serialization.PublicFormat.Raw).hex()
-addr, created_at = kp.ss58_address, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+enc_pub = enc.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+entry = {{"scheme": "x25519+ml-kem-1024", "key": enc_pub + mlkem.public_key().public_bytes_raw().hex(),
+         "derivation": PQ_LABEL}}                         # your PUBLIC hybrid key (X25519 || ML-KEM-1024)
+del pq_secret, mlkem
 
-# the TWO claims, signed in the exact byte formats the custodian re-verifies:
-self_sig = kp.sign(f"mnem-join:{{DEPLOYMENT}}:{{addr}}:{{enc_pub}}:{{created_at}}".encode()).hex()
-principal_sig = kp.sign(f"mnem-principal:{{addr}}".encode()).hex()
-
-import os, re
 # Your key VAULT — the SINGLE local key home ($MNEM_VAULT, default ~/mnem), structured by WHO the key is
 # for: `joiner/<your-name>`. A path UNIQUE to you, so creating another operator on this machine never
-# OVERWRITES these keys. This is your identity; losing it loses your seat.
+# OVERWRITES these keys; an existing file is never overwritten.
 NAME_SLUG = re.sub(r"-{{2,}}", "-", re.sub(r"[^a-z0-9]+", "-", FULL_NAME.lower())).strip("-") or "joiner"
 VAULT_ROOT = os.path.abspath(os.path.expanduser(os.environ.get("MNEM_VAULT") or "~/mnem"))
 VAULT = os.path.join(VAULT_ROOT, "joiner", NAME_SLUG)
 os.makedirs(VAULT, exist_ok=True)
-KEYS = os.path.join(VAULT, "join-keys.json")
-json.dump({{"sr25519_mnemonic": mnemonic, "sr25519_address": addr,
-           "enc_public_hex": enc_pub, "enc_private_hex": enc_priv,
-           "enc_derivation": "hkdf-sha256(sr25519-mini-secret)/mnem-enc-x25519/v1"}},
-          open(KEYS, "w"), indent=2)                             # ← BACK THIS UP, then keep it secret
-print("vault dir:", VAULT)
-print("keys saved to:", KEYS)
 
-packet = {{"address": addr, "enc_key": enc_pub, "created_at": created_at,
+def save(name, record):                                   # 0600, never over an existing file
+    fd = os.open(os.path.join(VAULT, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(record, f, indent=2)
+
+minted_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+save("join-keys.json", {{"sr25519_mnemonic": mnemonic, "sr25519_address": kp.ss58_address,
+                        "enc_public_hex": enc_pub, "enc_private_hex": enc_priv, "enc_derivation": PQ_LABEL,
+                        "pq_native": {{"since": minted_at}}}})     # born post-quantum native
+save("pq-words.json", {{"pq_mnemonic": pq_words, "for_address": kp.ss58_address, "derivation": PQ_LABEL}})
+save("join-public.json", {{"address": kp.ss58_address, "enc_key": enc_pub, "enc_keys": [entry]}})  # public
+print("vault dir:", VAULT)
+print("These 24 words are the only key to this identity's protected books from today, and to its signature. If "
+      "you lose them, nothing can recover them: you could not open those books. You would need a new identity. "
+      "Back up BOTH files off this machine now: join-keys.json (your account words) and pq-words.json (your "
+      "PQ seed). Nothing is sent until you confirm that in step 3.")
+```
+
+## 3 — Confirm your backup, then deposit Packet 1
+Run this only after **both** `join-keys.json` and `pq-words.json` are copied somewhere off this machine.
+It signs Packet 1 (the signature covers your whole hybrid key) and deposits it, carrying your invite.
+```python
+import hashlib, json, os, time, urllib.request
+from substrateinterface import Keypair
+
+INTAKE, DEPLOYMENT = "{base}", "{deployment}"
+INVITE = "{invite}"                                       # from your invite link (expires)
+VAULT = os.path.expanduser("PASTE_THE_VAULT_DIR_PRINTED_IN_STEP_2")   # e.g. ~/mnem/joiner/your-name
+FULL_NAME = "Your Name"
+
+answer = input("Type BACKED UP once join-keys.json AND pq-words.json are copied off this machine: ")
+if answer.strip().upper() != "BACKED UP":
+    raise SystemExit("not deposited: back up both phrases off this machine first, then run this again")
+keys = json.load(open(os.path.join(VAULT, "join-keys.json")))
+pub = json.load(open(os.path.join(VAULT, "join-public.json")))
+kp = Keypair.create_from_mnemonic(keys["sr25519_mnemonic"], ss58_format={ss58})
+addr, enc_pub, entry = kp.ss58_address, keys["enc_public_hex"], pub["enc_keys"][0]
+if addr != pub["address"] or entry["key"][:64] != enc_pub:
+    raise SystemExit("join-public.json is not this identity's; re-run step 2 in a fresh vault dir")
+created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+# the TWO claims, signed in the exact byte formats the custodian re-verifies (join_request 1.2.0):
+key_hash = hashlib.sha256(bytes.fromhex(entry["key"])).hexdigest()
+self_sig = kp.sign(f"mnem-join/v2:{{DEPLOYMENT}}:{{addr}}:{{enc_pub}}:{{created_at}}:{{entry['scheme']}}:"
+                   f"{{entry['derivation']}}:{{key_hash}}".encode()).hex()
+principal_sig = kp.sign(f"mnem-principal:{{addr}}".encode()).hex()
+
+packet = {{"address": addr, "enc_key": enc_pub, "enc_keys": [entry], "created_at": created_at,
           "self_signature": self_sig, "principal_signature": principal_sig,
           "profile": {{"full_name": FULL_NAME}}}}
 req = urllib.request.Request(f"{{INTAKE}}/join/{{DEPLOYMENT}}?invite={{INVITE}}",
@@ -236,7 +285,7 @@ json.dump(receipt, open(os.path.join(VAULT, "join-receipt.json"), "w"), indent=2
 print("deposited:", receipt)          # {{"uuid": ..., "poll_token": ..., "status": "pending"}}
 ```
 
-## 3 — Poll for the custodian's verdict (no invite needed — you hold the poll token)
+## 4 — Poll for the custodian's verdict (no invite needed — you hold the poll token)
 ```python
 import json, os, urllib.request
 VAULT = os.path.expanduser("PASTE_THE_VAULT_DIR_PRINTED_IN_STEP_2")   # e.g. ~/mnem/joiner/your-name
@@ -245,10 +294,12 @@ url = f"{base}/join/{deployment}/{{r['uuid']}}?token={{r['poll_token']}}"
 print(json.load(urllib.request.urlopen(url)))     # status: pending | admitted | rejected (+ response)
 ```
 
-## 4 — Once admitted
-The poll `response` carries your **sealed keyring** (per-book keys, each sealed to your `enc_key` — safe
-in transit). Unseal it with your `enc_private_hex` and you're a seated operator: set your channel and you
-can read/file in the books you were granted.
+## 5 — Once admitted
+The poll `response` carries your **sealed keyring** (per-book keys, each sealed to your post-quantum
+hybrid key — safe in transit). Every entry must carry `"scheme": "x25519+ml-kem-1024/v2"`: refuse one that
+does not, and ask the custodian to re-seal it. Unseal them with the key from your **PQ words** (your X25519
+private key and your ML-KEM-1024 seed together) and you're a seated operator: set your channel and you can
+read/file in the books you were granted.
 '''
 
 
@@ -551,9 +602,15 @@ def create_app(store: Store, *, custodian_token: str,
                                      created_at=packet["created_at"],
                                      self_signature=packet.get("self_signature", ""),
                                      principal_signature=packet.get("principal_signature", ""),
-                                     profile=packet.get("profile"), status="pending")
+                                     profile=packet.get("profile"),
+                                     # join_request 1.2.0 (post-quantum build plan N2): a born-native joiner's ONE
+                                     # PQ-seed hybrid entry rides through, checked for shape by the builder; its
+                                     # self_signature covers the key's hash, so dropping it here would turn a valid
+                                     # 1.2.0 packet into one that verifies as nothing (or, unsigned, a v1 seal)
+                                     enc_keys=packet.get("enc_keys") if "enc_keys" in packet else None,
+                                     status="pending")
             validate_yobj(req, strict=True, require_schema=True, load=_load)
-        except (ValueError, YObjValidationError) as e:
+        except (ValueError, TypeError, YObjValidationError) as e:   # TypeError: `enc_keys` that is not iterable
             raise HTTPException(status_code=400, detail=f"invalid join_request: {e}") from e
         if verify is not None and not verify_join_request(req, verify=verify):
             raise HTTPException(status_code=400, detail="signature does not verify")
@@ -919,22 +976,30 @@ def create_app(store: Store, *, custodian_token: str,
         # whatever its spelling (0x hex and ss58 of the same key are one asker)
         if not _mr_limit.allow(mrp.asker_key(req["asker"]), now_):
             raise HTTPException(status_code=429, detail=mrp.REFUSALS["rate_limited"])
+        # NOTE: this handler is sync from the check below to `put_ask` on purpose: nothing awaits between them, so
+        # one instance never overshoots the cap. Separate instances (Cloud Run scales out) each check on their own
+        # listing, so the cap can be exceeded by about one ask per extra instance. Do not add an `await` here.
         # bounded. Fresh keys cost a sender nothing, so (1) ONE open ask per key: a new ask supersedes that key's
-        # previous unanswered one, and (2) past the ceiling the OLDEST unanswered ask of this lane is evicted instead of
-        # refusing the new one (a flood loses its own oldest asks, a real asker is never locked out). Only this lane's
-        # asks count: the address-kind lane's asks share the store, not the cap.
-        # the caller's own previous ask goes FIRST, so a re-ask at the ceiling never evicts a stranger as well
+        # previous unanswered one, and (2) past the ceiling a NEW asker is REFUSED (503, try later): the asks already
+        # waiting are kept, never evicted by a flood of newer ones (the person's decision, 2026-12-13). A key that
+        # already has an unanswered ask only replaces it, so it never needs room. Only this lane's asks count: the
+        # address-kind lane's asks share the store, not the cap.
+        key_ = mrp.asker_key(req["asker"])
         try:
-            prev = store.swap_open_ask(deployment, mrp.asker_key(req["asker"]), req["uuid"])
+            had = store.get_ask(deployment, store.peek_open_ask(deployment, key_) or "")
+        except Exception:  # noqa: BLE001 — cannot tell: treat as a new asker, so the cap still holds
+            had = None
+        replaces = _is_mr(had) and had.get("status") == "pending"
+        if not replaces and store.count_asks(deployment) >= mrp.MAX_PENDING_ASKS:    # a cheap upper bound
+            if len([r for r in store.list_pending_asks(deployment) if _is_mr(r)]) >= mrp.MAX_PENDING_ASKS:
+                raise HTTPException(status_code=503, detail=mrp.INBOX_FULL, headers={"Retry-After": "300"})
+        try:
+            prev = store.swap_open_ask(deployment, key_, req["uuid"])
             before = store.get_ask(deployment, prev) if prev and prev != req["uuid"] else None
             if _is_mr(before) and before.get("status") == "pending":     # an answered ask stays for its poll
                 store.drop_ask(deployment, prev)
         except Exception as exc:  # noqa: BLE001 — the cap bounds the pile if the supersede failed
             logging.getLogger("mnem.intake").warning("could not supersede the previous ask: %s", type(exc).__name__)
-        if store.count_asks(deployment) >= mrp.MAX_PENDING_ASKS:        # a cheap upper bound; exact only when it is high
-            mine = [r for r in store.list_pending_asks(deployment) if _is_mr(r)]
-            for old in mine[:max(0, len(mine) - mrp.MAX_PENDING_ASKS + 1)]:
-                store.drop_ask(deployment, old["uuid"])
         store.put_ask(deployment, req)
         token = new_token()
         store.put_token(token, deployment, f"ask:{req['uuid']}")
@@ -1021,6 +1086,22 @@ def directory_from_env(env: Mapping[str, str]) -> dict:
     return {name: info}
 
 
+_SWITCH_OFF = ("0", "false", "off", "no")
+_SWITCH_ON = ("", "1", "true", "on", "yes")
+
+
+def _lane_switch(name: str) -> bool:
+    """A lane's env switch, ON by default: only `0`/`false`/`off`/`no` close it. A value that is neither is a typo
+    (`of`, `disable`) that would leave a public lane open while the operator thinks it is off, so it is logged."""
+    v = os.environ.get(name, "").strip().lower()
+    if v in _SWITCH_OFF:
+        return False
+    if v not in _SWITCH_ON:
+        logging.getLogger("mnem.intake").warning(
+            "%s=%r is not a recognised value: the lane stays OPEN. To close it set 0, false, off or no.", name, v[:20])
+    return True
+
+
 def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
     """Production wiring: a GCS-backed store + sr25519 self-sig verify, custodian token + INVITE SECRET
     from env. Invite-gating is ALWAYS on in production (INTAKE_INVITE_SECRET required) — no accidental
@@ -1029,7 +1110,8 @@ def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
       INTAKE_CUSTODIAN_TOKEN (bearer)          gates /invites + /pending + /respond
       INTAKE_DEPLOYMENT / INTAKE_GENESIS / INTAKE_SS58_FORMAT   the discovery info (GET /)
       INTAKE_ADDRESS_KIND                      `0` closes the address-kind lane (501); default on
-      INTAKE_MACHINE_REQUESTS                  `0` closes the machine-requests lane (501); default on
+      INTAKE_MACHINE_REQUESTS                  `0` closes the machine-requests lane (501); DEFAULT ON (unset or empty = open; off is
+                                               `0`/`false`/`off`/`no`)
       INTAKE_RPC / INTAKE_CODE                 the chain RPC + code channels, served in the same info
                                                (see `directory_from_env`)
     Invite-gating is ALWAYS on in production — the invite-signing key is DERIVED from the custodian
@@ -1059,5 +1141,4 @@ def live_app() -> FastAPI:  # pragma: no cover — wires GCS + sr25519 from env
                       # the address-kind lane's kill switch: `0` / `false` / `off` / `no` closes it (501)
                       address_kind=os.environ.get("INTAKE_ADDRESS_KIND", "").strip().lower()
                       not in ("0", "false", "off", "no"),
-                      machine_requests=os.environ.get("INTAKE_MACHINE_REQUESTS", "").strip().lower()
-                      not in ("0", "false", "off", "no"))
+                      machine_requests=_lane_switch("INTAKE_MACHINE_REQUESTS"))

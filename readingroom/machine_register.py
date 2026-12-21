@@ -236,7 +236,7 @@ class MachineRegisterService:
                 rec = ov.read_identity_safe(root, archive, n) or {}
             except (ov.VaultError, OSError):
                 continue
-            if machine_mark(rec) and rec.get("status") != "retired":
+            if machine_mark(rec) is not None and rec.get("status") != "retired":
                 out.append((n, rec))
         return out
 
@@ -244,7 +244,7 @@ class MachineRegisterService:
         """`{identity, address, name, root}` of the machine identity this room holds for the archive, or None."""
         for ident in self.join.identities(archive):
             m = self._mark(archive, ident)
-            if m:
+            if m is not None:
                 try:
                     addr = self.join.address(archive, ident)
                 except JoinError:
@@ -258,7 +258,7 @@ class MachineRegisterService:
         ident = self.join.active_identity(archive)
         if not ident:
             raise MachineRegisterError("no identity acts here")
-        if self._mark(archive, ident):
+        if self._mark(archive, ident) is not None:
             raise MachineRegisterError(
                 "the room is acting as this machine's own identity. The root (the identity made from your recovery "
                 "words) approves a new machine: switch to it first, or enter your words on this machine if it is "
@@ -340,13 +340,20 @@ class MachineRegisterService:
             if self.machine_identity(archive):
                 raise MachineRegisterError("this machine already has a machine identity for this archive: it is not "
                                            "minted twice (a machine's key is retired with the machine)")
-            from content.keywrap import ENC_DERIVATION, derive_recipient_keypair
             from content.seed_words import new_mnemonic
             from substrateinterface import Keypair
+
+            from . import pqnative
             phrase = new_mnemonic()          # the archivist's one place a new phrase is minted (24 words, 256 bits)
             kp = Keypair.create_from_mnemonic(phrase, ss58_format=42)
             addr = kp.ss58_address
-            enc_priv, enc_pub = derive_recipient_keypair(bytes(kp.seed_hex))
+            # BORN POST-QUANTUM NATIVE (design PD2, build plan N5): the machine's enc key comes from its OWN separate
+            # 24-word PQ seed, minted here beside its account words. A NO_BACKUP machine identity keeps the PQ seed in
+            # the vault only (0600), unbacked, like its account words: it is retired with the machine, and its grants go
+            # to the next machine identity. It takes no browser backup gate.
+            pq = pqnative.new_pq_keys(bytes(kp.public_key))
+            enc_priv, enc_pub = bytes.fromhex(pq["enc_private_hex"]), bytes.fromhex(pq["enc_public_hex"])
+            pq_words = pq.pop("pq_words")
             del kp
             folder = ov.identity_dirname(label, addr)
             if os.path.lexists(ov.identity_dir(vroot, archive, folder)):
@@ -355,7 +362,7 @@ class MachineRegisterService:
                        "enc_public_hex": enc_pub.hex(), "enc_private_hex": enc_priv.hex(),
                        "profile": {"device": label, MARK: {"name": name, "root": root, "minted_at": _now(),
                                                                  "backup": NO_BACKUP}},
-                       "enc_derivation": ENC_DERIVATION}
+                       "enc_derivation": pq["enc_derivation"], "pq_native": dict(pq["pq_native"])}
             del phrase, enc_priv
             seed = self._seed_read(archive, root_ident)       # BEFORE the staging folder: reads can run the crash finisher
             base = self.join.archive_dir(archive)
@@ -364,8 +371,8 @@ class MachineRegisterService:
             os.makedirs(staging, mode=0o700)
             sink = jr.VaultSink(self.join._ns(archive, label, dep_dir=staging), archive)
             try:
-                vroot2, ident = _call(sink, secrets)
-                del secrets
+                vroot2, ident = _call(sink, secrets, pq_words=pq_words)
+                del secrets, pq_words
                 final = os.path.join(base, ident)
                 if os.path.lexists(final):
                     raise MachineRegisterError("the room already has a folder for that identity: nothing was minted")
@@ -392,9 +399,12 @@ class MachineRegisterService:
                 raise
         return {"minted": True, "identity": ident, "address": addr, "machine": name, "root": root,
                 "backup": "none", "active": False,
+                "born_native": True,
                 "note": ("minted into this machine's keystore. It is not a recovery-word identity: no words, no "
-                         "backup, and it is retired with this machine. Nothing is registered yet; the next step "
-                         "shows a sheet.")}
+                         "backup, and it is retired with this machine. Its post-quantum key comes from its own 24 PQ "
+                         "words, kept in this machine's vault only and never backed up: it is retired with this "
+                         "machine too, and its grants go to the next machine identity. Nothing is registered yet; the "
+                         "next step shows a sheet.")}
 
     def _seed_read(self, archive: str, root_ident: str) -> tuple:
         """The PUBLIC coordinates the machine identity needs to read the archive: the endpoints and the books list less

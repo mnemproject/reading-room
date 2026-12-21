@@ -214,6 +214,31 @@ class BrowseService:
                 return bytes(kl._proxy_store().get(kuri)), False
         return _call(read, kl, kuri)
 
+    def published_principal(self, archive: str) -> Optional[dict]:
+        """The acting identity's PUBLISHED principal record (its `/principals/*.yobj` in its principal book, the one whose
+        `principal_id` is its address), or None when it cannot be read. Public data only; never raises. A born-native
+        restore checks the PQ words it is given against this record's PQ-seed `enc_keys[]` entry (N5)."""
+        try:
+            pb = self.books.principal_book(archive)
+            addr = self.books.join.address(archive)
+            if not pb or not addr:
+                return None
+            listing = self.list_folder(archive, pb["book"], "/principals", None)
+            for e in listing.get("entries") or []:
+                path = e.get("path")
+                if e.get("is_folder") or not path or not str(path).endswith(".yobj"):
+                    continue
+                try:
+                    rec = self.read_record(archive, pb["book"], path)
+                except Exception:  # noqa: BLE001 — one unreadable leaf is not the principal
+                    continue
+                if isinstance(rec, dict) and rec.get("ytype") == "/ytypes/principal/" \
+                        and str(rec.get("principal_id") or "") == addr:
+                    return rec
+        except Exception:  # noqa: BLE001 — unknown is reported as None; the caller decides what that means
+            return None
+        return None
+
     def collect_keys(self, archive: str) -> dict:
         """Collect every content key the custodian has SEALED TO THIS OPERATOR and not yet held.
 
@@ -238,10 +263,11 @@ class BrowseService:
         if not keys.get("enc_private_hex") or not keys.get("enc_public_hex"):
             raise JoinError(f"{archive}: no X25519 keypair in the join workspace — a grant is sealed to the "
                             f"key the join minted")
-        from content.recipient_keys import recipient_private
-        # the 96-byte hybrid private key when the words derive it: a grant sealed v2 (post-quantum) opens only with it,
-        # and a v1 grant still opens with the same value
-        enc_priv, enc_pub = recipient_private(keys), bytes.fromhex(keys["enc_public_hex"])
+        # the 96-byte hybrid private key: a grant sealed v2 (post-quantum) opens only with it, and a v1 grant still
+        # opens with the same value. A born-native identity's comes from its PQ seed ALONE (N5); one restored from its
+        # account words alone opens only what is sealed to those words' own key
+        enc_priv, enc_pub = self.books.join.reader_private(archive), bytes.fromhex(keys["enc_public_hex"])
+        del keys
         held = self.books._held(archive)
 
         # every `.yobj` under /keyring, flat or role-grouped (`/keyring/<role>/<aa>/<bb>/<project>/<book>.yobj`)

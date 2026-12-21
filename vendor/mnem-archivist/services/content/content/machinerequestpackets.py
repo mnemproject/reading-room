@@ -59,6 +59,9 @@ REFUSALS = {
     "unavailable": "the custodian cannot answer this ask now: cannot tell",
     "too_old": "this ask is too old: sign a fresh one",
 }
+# said at the door (503), never a poll status and never a custodian's refusal code: the inbox holds as many asks as it
+# will, and the earlier ones are KEPT (a new asker is turned away rather than an old one evicted)
+INBOX_FULL = "this inbox is holding as many machine requests as it will: try again later"
 STATUSES = ("answered", "refused")
 
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")

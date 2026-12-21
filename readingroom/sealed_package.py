@@ -191,7 +191,11 @@ BACKUP_FIELDS = {
     "format": ("const", "mnem-identity-backup"), "version": ("const", 1), "archive": "str?", "label": "str?",
     "address": "str", "enc_public_hex": "hex64?", "created_at": "iso", "signer": ("const", "extension"), "ciphertext": "b64ct",
     "kdf": ("dict", _KDF_FIELDS), "cipher": ("dict", _CIPHER_FIELDS),
+    # a born-post-quantum-native identity's file (build plan N5): its PQ words are INSIDE the ciphertext; the header says so
+    "pq": ("const", True),
 }
+#: header fields a backup file may leave out
+_OPTIONAL_BACKUP_FIELDS = {"signer", "pq"}
 #: specs whose values are not scanned as free text: exact formats, pinned constants, numbers
 _NO_TEXT_SPECS = {"hex64?", "b64salt16", "b64iv12", "b64ct", "iso", "int"}
 
@@ -560,7 +564,7 @@ def check_backup(backup: Any) -> None:
     or a key (an AES-GCM blob is random bytes); beyond that it is the user's own encrypted key and opaque by design."""
     if not isinstance(backup, dict) or backup.get("format") != "mnem-identity-backup":
         raise ForbiddenContent("the package carries the encrypted backup file, nothing else")
-    missing = set(BACKUP_FIELDS) - {"signer"} - set(backup)
+    missing = set(BACKUP_FIELDS) - _OPTIONAL_BACKUP_FIELDS - set(backup)
     if missing:
         raise ForbiddenContent("backup: not the encrypted backup file (fields missing)")
     spec = ("dict", BACKUP_FIELDS)

@@ -13,7 +13,7 @@ from fastapi import FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .session import JoinError, JoinService, NotSeated
+from .session import JoinError, JoinService, NotSeated, TooManyAttempts
 
 
 def _err(e: JoinError) -> JSONResponse:
@@ -34,9 +34,11 @@ def _as(svc: JoinService, dep: str, identity: Optional[str], form_identity: Opti
     return svc.acting(dep, who) if who else contextlib.nullcontext()
 
 
-def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> None:
+def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, published=None) -> None:
     """`collect(archive)` is the key-collection seam (`BrowseService.collect_keys`) a restore rebuilds its
-    keyring with; `forget(archive, identity)` drops the book caches of a restore that was undone."""
+    keyring with; `forget(archive, identity)` drops the book caches of a restore that was undone; `published(archive)`
+    reads the acting identity's PUBLISHED principal (`BrowseService.published_principal`), which a born-native
+    restore checks its PQ words against (N5)."""
     @app.get("/join", response_class=HTMLResponse)
     def join_page() -> HTMLResponse:
         return app.state.render("join.html", deployments=svc.held_summary())
@@ -161,12 +163,14 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
 
     @app.post("/api/join/{dep}/confirm-file")
     def confirm_file(dep: str, filename: str = Form(...), address: str = Form(...),
-                     enc_public_hex: str = Form(""), identity: str = Query(""),
+                     enc_public_hex: str = Form(""), pq: str = Form(""), identity: str = Query(""),
                      form_identity: str = Form("", alias="identity")):
-        """The encrypted backup file is saved: its public fingerprint and file name, nothing secret."""
+        """The encrypted backup file is saved: its public fingerprint and file name, nothing secret. `pq=1` says the
+        file carries the PQ words (a born-native identity's file must, N5)."""
         try:
             with _as(svc, dep, identity, form_identity):
-                ack = svc.confirm_file(dep, filename, address.strip(), enc_public_hex.strip())
+                ack = svc.confirm_file(dep, filename, address.strip(), enc_public_hex.strip(),
+                                       pq_words=pq.strip().lower() in ("1", "true", "yes"))
             return {k: ack.get(k) for k in ("name", "kinds", "fingerprint", "backed_up_at")}
         except JoinError as e:
             return _err(e)
@@ -174,18 +178,23 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
     @app.post("/api/join/{dep}/confirm-words")
     async def confirm_words(dep: str, request: Request, identity: str = Query("")):
         """The backup is the recovery words (12 or 24) on paper: `w<N>=<word>` for the positions the mint asked about. Nothing
-        typed here is echoed back — a mismatch names the position, never a word."""
+        typed here is echoed back, and a mismatch names neither a word nor which position is wrong; too many wrong checks
+        for one identity are answered 429 for a while."""
         form = await request.form()
         checks = {k[1:]: v for k, v in form.items() if k.startswith("w") and k[1:].isdigit()}
+        # a born-native identity's PQ words, `p<N>=<word>` (N5): the other half of its backup
+        pq_checks = {k[1:]: v for k, v in form.items() if k.startswith("p") and k[1:].isdigit()}
         who = str(form.get("identity") or "")
 
         def run():
             # vault reads, key derivation and the identity lock: off the event loop
             with _as(svc, dep, identity, who):
-                return svc.confirm_words(dep, checks)
+                return svc.confirm_words(dep, checks, pq_checks=pq_checks)
         try:
             ack = await run_in_threadpool(run)
             return {k: ack.get(k) for k in ("name", "kinds", "fingerprint", "backed_up_at")}
+        except TooManyAttempts as e:
+            return JSONResponse(status_code=429, content={"error": str(e)})
         except JoinError as e:
             return _err(e)
 
@@ -217,13 +226,19 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None) -> Non
 
     @app.post("/api/join/{dep}/restore")
     def restore(dep: str, words: str = Form(...), enc_private_hex: str = Form(""), intake_url: str = Form(""),
-                label: str = Form(""), join: str = Form(""), deployment: str = Form(""), package: str = Form("")):
+                label: str = Form(""), join: str = Form(""), deployment: str = Form(""), package: str = Form(""),
+                pq_words: str = Form("")):
         """“I have my recovery words” (or my backup file, which the PAGE opens with its password and sends as the words
         plus `enc_private_hex`): bring a seated identity back on `dep` — or, with `join=1`, file
         an ordinary join request with them when the chain does not seat the address. The words travel from the
-        page to this server on 127.0.0.1 and into the vault; no response carries them."""
+        page to this server on 127.0.0.1 and into the vault; no response carries them.
+
+        `pq_words` (N5): a born-native identity's 24 PQ words, checked against the key its principal publishes before
+        they are accepted. Without them such an identity gets its signing back and nothing sealed to its PQ-seed key,
+        and the answer says so (`pq_words_missing`)."""
         try:
-            out = svc.restore(dep, words, enc_private_hex=enc_private_hex or None,
+            out = svc.restore(dep, words, enc_private_hex=enc_private_hex or None, pq_words=pq_words or None,
+                              published=published,
                               intake_url=intake_url or None, label=label or None,
                               join=join.strip().lower() in ("1", "true", "yes"), collect=collect, forget=forget,
                               intake_name=deployment or None)

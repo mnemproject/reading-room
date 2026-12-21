@@ -221,8 +221,10 @@ class MailboxService:
         if not keys.get("enc_private_hex"):
             raise JoinError(f"{archive}: no enc-private key in the join workspace — the mailbox is sealed "
                             "to the key the join minted")
-        from content.recipient_keys import recipient_private
-        return recipient_private(keys)      # the 96-byte hybrid key when the words derive it: opens v1 and v2 leaves
+        del keys
+        # the 96-byte hybrid key: from the PQ seed alone for a born-native identity (N5), from the words otherwise;
+        # opens v1 and v2 leaves
+        return self.books.join.reader_private(archive)
 
     def _raw(self, kl, kuri: str) -> bytes:
         """The envelope bytes. Delivered envelopes are PUBLIC leaves (plaintext JSON, payload sealed to the

@@ -115,12 +115,13 @@ def env_line(args) -> int:
     Stat only, no key opened; it never fails a script: the reminder is information."""
     try:
         from . import environment_check as ec
-        from .environments import room_answers_as
+        from .environments import agents_capability, room_answers_as
         from .wiring import Config
         cfg = Config.from_env()
         sched = os.path.expanduser(cfg.scheduled_tasks_dir or "~/.claude/scheduled-tasks")
         roots = [r for r in (cfg.archives_dir, cfg.agents_dir) if r]
-        st = ec.status(roots, scheduled_tasks_dir=sched, answers_as=room_answers_as)
+        st = ec.status(roots, scheduled_tasks_dir=sched, answers_as=room_answers_as,
+                       unsupported=agents_capability()["note"] or None)
         if args.json:
             print(json.dumps(st["reminders"]))
         else:

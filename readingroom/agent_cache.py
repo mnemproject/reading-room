@@ -36,13 +36,17 @@ This module never reads a vault, a keyring or a key, and never opens a cached fi
 from __future__ import annotations
 
 import errno
-import fcntl
 import os
 import logging
 import secrets
 import stat
 import time
 from typing import Optional
+
+try:
+    import fcntl  # POSIX only; on Windows hyg._SAFE_OS is False and the cache code refuses before it is used
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from . import agent_hygiene as hyg
 

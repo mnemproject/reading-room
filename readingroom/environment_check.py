@@ -28,6 +28,9 @@ from typing import Callable, Optional
 from readingroom import environment_sidecar as es
 
 OK, WARN, FAIL, ASKED = "ok", "warn", "fail", "asked"
+#: a check this platform cannot make (Windows has no POSIX owner/mode bits): neither safe nor unsafe, just not checked
+UNCHECKED = "unchecked"
+NOT_CHECKED_HERE = "owner-only permissions are not checked on this platform"
 #: a sidecar not touched for longer than this is "not seen recently" (a warning, never a refusal)
 LAST_SEEN_MAX = timedelta(days=3)
 #: a backup package older than this is "not recent"
@@ -55,14 +58,23 @@ def task_id(kind: Optional[str], archive: Optional[str], slug: Optional[str]) ->
     return None
 
 
+def _posix_modes() -> bool:
+    """Whether owner/mode bits mean anything here. On Windows Python reports 0o777 folders and 0o666 files whatever the
+    ACL says, and there is no os.getuid(): the owner-only checks are not made there, and not claimed."""
+    return os.name != "nt" and hasattr(os, "getuid")
+
+
 def _mode_ok(st: os.stat_result, want_dir: bool) -> Optional[str]:
-    """Why this lstat result is not owner-only, or None. Looks at the stat only."""
+    """Why this lstat result is not owner-only, or None. Looks at the stat only. Where `_posix_modes()` is False only the
+    kind of entry is checked (the caller reports the permissions as not checked)."""
     if stat.S_ISLNK(st.st_mode):
         return "is a symlink"
     if want_dir and not stat.S_ISDIR(st.st_mode):
         return "is not a folder"
     if not want_dir and not stat.S_ISREG(st.st_mode):
         return "is not a plain file"
+    if not _posix_modes():
+        return None
     if st.st_mode & 0o077:
         return "can be read by others"
     if st.st_uid != os.getuid():
@@ -75,6 +87,8 @@ def _folder_check(directory: str) -> Check:
         why = _mode_ok(os.lstat(directory), True)
     except OSError:
         return Check("folder", FAIL, "the environment folder cannot be examined")
+    if not why and not _posix_modes():
+        return Check("folder", UNCHECKED, f"the environment folder is here; {NOT_CHECKED_HERE}")
     return Check("folder", FAIL, f"the environment folder {why} (it must be 0700 and yours)") if why else \
         Check("folder", OK, "the environment folder is owner-only")
 
@@ -111,6 +125,8 @@ def _vault_check(directory: str) -> Check:
         return Check("key", FAIL, f"{len(bad)} item(s) in the vault are not owner-only (0700 folders, 0600 files, yours)")
     if not files:
         return Check("key", FAIL, "the vault holds no key file")
+    if not _posix_modes():
+        return Check("key", UNCHECKED, f"{files} file(s) in the vault (not opened); {NOT_CHECKED_HERE}")
     return Check("key", OK, f"{files} file(s) in the vault, all owner-only (not opened)")
 
 
@@ -208,9 +224,10 @@ def scan(roots: list[str]) -> list[str]:
 
 
 def status(roots: list[str], *, scheduled_tasks_dir: str, now: Optional[datetime] = None,
-           answers_as: Optional[Callable[[int], Optional[str]]] = None) -> dict:
+           answers_as: Optional[Callable[[int], Optional[str]]] = None, unsupported: Optional[str] = None) -> dict:
     """{environments: [...checks...], reminders: [{id, line}]}. One reminder per environment with no scheduled task, or one
-    when there is no environment at all. Reminders are information only."""
+    when there is no environment at all. Reminders are information only. `unsupported` is the server's one-line reason
+    this platform cannot make an environment (Windows): then the empty machine is told that, never offered one."""
     dirs = scan(roots)
     # the port probes wait up to a second each: run them side by side so the whole answer takes about one probe, not N
     with ThreadPoolExecutor(max_workers=max(1, min(8, len(dirs)))) as pool:
@@ -225,7 +242,9 @@ def status(roots: list[str], *, scheduled_tasks_dir: str, now: Optional[datetime
                 reminders.append({"id": e["task"], "line":
                                   f"{who} has no scheduled task yet. Say '{ask}' and I will make it and ask you for one "
                                   f"folder grant."})
-    if not envs:
+    if not envs and unsupported:
+        reminders.append({"id": "unsupported", "line": unsupported})
+    elif not envs:
         reminders.append({"id": "none", "line": "This machine has no environment yet. Say 'create the environment' and I "
                                                 "will make one (a plain key in its own folder, and a sealed backup)."})
     return {"environments": envs, "reminders": reminders}

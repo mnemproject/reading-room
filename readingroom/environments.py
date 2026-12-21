@@ -74,6 +74,25 @@ EXTRA_UNSET = ("PYTHONPATH", "PYTHONHOME", "ARANN_HOME", "CLAUDE_CONFIG_DIR")
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "SSL_CERT_FILE")
 
 
+#: the one line shown where an agent environment would be offered, on a platform that cannot run one
+AGENTS_UNSUPPORTED = ("Environments are not available on Windows: an agent's environment and an archive's environment "
+                      "both run through POSIX tools (bin/env, bin/room, ops/run-archive.py), so use macOS or Linux "
+                      "for them.")
+
+
+def agents_supported() -> bool:
+    """Whether this machine can make and run environments, an agent's or an archive's (bin/env and bin/room are POSIX
+    shell scripts; ops/run-archive.py locks with fcntl). The
+    server decides this and tells the pages (`/api/environments`, `/api/environments/status`); no page guesses it."""
+    return os.name != "nt"
+
+
+def agents_capability() -> dict:
+    """{supported, note}: the capability flag the pages read. `note` is the one-line reason when unsupported, else ""."""
+    ok = agents_supported()
+    return {"supported": ok, "note": "" if ok else AGENTS_UNSUPPORTED}
+
+
 class EnvironmentError_(ValueError):
     """An environment that cannot be made, read or started. The message names what is wrong."""
 
@@ -117,16 +136,19 @@ def check_slug(slug: str) -> str:
 
 def mint_keys() -> dict:
     """A fresh identity IN MEMORY: `{sr25519_mnemonic, sr25519_address, enc_public_hex, enc_private_hex,
-    enc_derivation}`, made exactly as `mnem_core.ops.join_request` makes a join's keys (the words, the sr25519
-    keypair, the enc key derived from the words). Nothing is written."""
+    enc_derivation, pq_mnemonic, pq_native}`, made as `mnem_core.ops.join_request` makes a join's keys: the account
+    words and the sr25519 keypair, and (born post-quantum native, design PD2, build plan N5) a SEPARATE 24-word PQ seed
+    the enc key is derived from. An agent is disposable: neither phrase is ever backed up. Nothing is written."""
     from mnem_core.seed_words import new_mnemonic       # the one door to a new phrase (join_request uses it too)
-    from mnem_core.keywrap import ENC_DERIVATION, derive_recipient_keypair
     from substrateinterface import Keypair
+
+    from .pqnative import new_pq_keys
     mnemonic = new_mnemonic()
     kp = Keypair.create_from_mnemonic(mnemonic)
-    enc_priv, enc_pub = derive_recipient_keypair(bytes(kp.seed_hex))
+    pq = new_pq_keys(bytes(kp.public_key))
     return {"sr25519_mnemonic": mnemonic, "sr25519_address": kp.ss58_address,
-            "enc_public_hex": enc_pub.hex(), "enc_private_hex": enc_priv.hex(), "enc_derivation": ENC_DERIVATION}
+            "enc_public_hex": pq["enc_public_hex"], "enc_private_hex": pq["enc_private_hex"],
+            "enc_derivation": pq["enc_derivation"], "pq_mnemonic": pq["pq_words"], "pq_native": pq["pq_native"]}
 
 
 @dataclass
@@ -757,8 +779,14 @@ def write_agent_identity(vault_root: str, deployment: str, slug: str, keys: dict
         ident = ov.init_identity(root, deployment, label=slug, ss58=keys["sr25519_address"],
                                  enc_public_hex=keys["enc_public_hex"], profile=profile, kind=agent_kind(ov))
     secrets = {"name": deployment, "profile": profile, **{k: keys[k] for k in (
-        "sr25519_mnemonic", "sr25519_address", "enc_public_hex", "enc_private_hex", "enc_derivation") if k in keys}}
+        "sr25519_mnemonic", "sr25519_address", "enc_public_hex", "enc_private_hex", "enc_derivation", "pq_native")
+        if k in keys}}
     ov.write_join_keys(root, deployment, ident, secrets)
+    if keys.get("pq_mnemonic"):
+        # its PQ seed (N5), in its own vault at 0600 beside its join keys, never a field of them. The agent record
+        # cannot carry the born-native marker (`init_agent_identity` takes no `pq_native_since` in mnem-core 0.24):
+        # its keys' `enc_derivation` says it, which `register_join.is_born_native` and the room both read.
+        ov.write_pq_words(root, deployment, ident, keys["pq_mnemonic"], for_address=keys["sr25519_address"])
     ov.write_active_identity(root, deployment, ident, set_by="readingroom agent environments")
     for dirpath, dirnames, filenames in os.walk(root):       # the vault tree owner-only, whatever the umask was
         os.chmod(dirpath, 0o700)

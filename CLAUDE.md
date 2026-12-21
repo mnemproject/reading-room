@@ -69,7 +69,20 @@ anything, propose its folder path and get a yes.
 
 ## Filing an issue
 
-To report a problem or ask for a feature, run `readingroom issue --kind bug|feature|question`, draft the title and body WITH the
-person, show the full text with anything private stripped (keys, recovery words, grants, private content), and let THEM open the
-link and submit it. Never create the issue yourself (`gh issue create`) unless they say so. See the skill, "Filing an issue".
+To report a problem or ask for a feature, run `readingroom issue --kind bug|feature|question`. Draft the title and body WITH the
+person, never putting keys, recovery words, grants, tokens or private content in it, and show them the full scrubbed text (their
+names, hosts and archives taken out too). The scrub (the archivist's shared `content.issue_scrub`, vendored) is a backstop: it
+does not catch everything, so never paste keys, recovery words, grants or private content and count on it. By default THEY open
+the link and submit it. File it yourself with `readingroom issue --submit` only on their
+explicit word; it goes through their own `gh`, signed in as them, and never through a token of yours. The duplicate search
+sends the title's words to github.com, so it is a step of its own: show them the text and the search words first, and run
+`--search --confirm <search code>` only on their yes to that: search and file are two acts with two codes, and
+`--search` never goes with `--yes`. `--yes --confirm <code>` proves the text matches what was shown,
+NOT that a person said yes: the yes comes from the person in chat, and an agent that files without it breaks the rule.
+When one matches, ask them whether to comment on it (`--comment-on N`,
+with the comment code printed beside #N) instead of filing a duplicate (`--new`). If `gh` hangs or fails
+after sending, it may or may not have filed: look at the link it prints before running it again (a rerun refuses while an open
+issue of theirs has that title, or their identical comment is already on #N, unless `--again`). A problem
+in the vendored archivist goes to `mnemproject/archivist` (`--repo mnemproject/archivist`), never to its private development
+repo. See the skill, "Filing an issue".
 

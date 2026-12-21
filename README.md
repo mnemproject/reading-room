@@ -41,6 +41,13 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 .venv\Scripts\readingroom.exe serve
 ```
 
+On Windows, unzip the download into a short path such as `C:\rr`. Windows limits a path to 260 characters by
+default, and the longest path inside the zip is about 107, so a long parent folder (a deep Downloads or OneDrive
+folder) makes `Expand-Archive` fail part way. Keep the short path after unzipping too: setup builds `.venv` inside
+the same folder, and its installed packages nest deeper than anything in the zip. Environments, an agent's or an
+archive's, are macOS and Linux only (they run through POSIX tools); the room says so on Windows instead of offering
+one.
+
 Setup creates `.venv`, installs mnem-core from the vendored wheel (by its sha256, with no package index),
 then the six vendored service packages editable plus the room itself, and ends with a checks table
 (`python -m readingroom.preflight`): mnem-core and the yettagam schema it carries, every service imports, Pillow and

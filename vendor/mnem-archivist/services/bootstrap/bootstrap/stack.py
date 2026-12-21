@@ -957,9 +957,10 @@ class Stack:
             raise ValueError(
                 f"{where}: this stack mints PER-BOOK keys but has no keyring ESCROW configured, "
                 "so the key would exist only off chain and the custodian's words could not recover it. "
-                "Build the stack with "
-                "escrow=EscrowConfig.from_signer(<custodian keypair from its mnemonic>), or escrow=False to "
-                "opt out deliberately (a throwaway chain or a test).")
+                "Build the stack with escrow=content.custodian_escrow.custodian_escrow_config(<custodian keypair "
+                "from its mnemonic>, pq_seed=<its PQ words>, pq_native_since=<its born-native marker>): "
+                "EscrowConfig.from_pq_seed for a custodian born post-quantum native, EscrowConfig.from_signer for "
+                "any other; or escrow=False to opt out deliberately (a throwaway chain or a test).")
 
     def escrow_home_book(self) -> "Optional[str]":
         """The escrow HOME book uuid (the configured custodian's principal book), or None when escrow is off or
@@ -1067,13 +1068,18 @@ class Stack:
         return filed, [b for b in self.escrow_pending if b not in settled]
 
     def plan_escrow(self, home: tuple, *, secrets: "Optional[dict]" = None,
-                    recovery_public: "Optional[bytes]" = None, verify: Any = ()) -> "tuple[str, dict]":
+                    recovery_public: "Optional[bytes]" = None, recovery_hybrid_public: "Optional[bytes]" = None,
+                    verify: Any = ()) -> "tuple[str, dict]":
         """What a flush WOULD file into the home book, without filing it → `(base_root, want)` where `want` is
         `{path: (yobj, ytype, label)}` (label = the book uuid, or `secret:<name>`). Every yObj carries
         ciphertext only, so a plan is safe to stage to disk (`ops/keyring-escrow.py stage`).
 
         Covers: every keyring book on this chain with no escrow entry; the home key's grant to
-        `recovery_public` (default `self.escrow.recovery_public`) when that recipient has none; and each
+        `recovery_public` (default `self.escrow.recovery_public`) when that recipient has none, or has one that is
+        not post-quantum while this config holds the recipient's hybrid key (`recovery_hybrid_public`, default
+        `self.escrow.recovery_hybrid_public` when `recovery_public` is the config's own: a custodian born
+        post-quantum native, `EscrowConfig.from_pq_seed`), in which case the grant is written v2 through
+        `EscrowConfig.home_grant_yobj`'s rule (build plan N2); and each
         `secrets[name] = (purpose, secret_bytes)` with no entry yet (an existing secret is never overwritten —
         a re-seal under a different value is a deliberate, separate act).
 
@@ -1087,8 +1093,25 @@ class Stack:
                                     open_escrowed_key, secret_leaf_path)
         from content.keygrants import KEYGRANTS_YTYPE
 
+        from content.keygrants import scheme_for
+        from content.keywrap import PUB_V2_LEN, WRAP_SCHEME_V2
+
         home_cid, home_bk = home
-        recovery_public = recovery_public or (self.escrow.recovery_public if self.escrow else None)
+        cfg = self.escrow if self.escrow else None
+        if recovery_public is None and cfg is not None:
+            recovery_public = cfg.recovery_public
+        # The hybrid key goes with ITS X25519 key only: the config's when the recipient is the config's own, or one
+        # given explicitly for the given recipient. A different recipient (ops/keyring-escrow.py's words-derived
+        # key) is written as the caller asked, and core refuses a v1 add to a leaf that holds a v2 grant.
+        hybrid = recovery_hybrid_public
+        if hybrid is None and cfg is not None and recovery_public is not None \
+                and bytes(recovery_public) == bytes(cfg.recovery_public):
+            hybrid = getattr(cfg, "recovery_hybrid_public", None)
+        if hybrid is not None:
+            hybrid = bytes(hybrid)
+            if recovery_public is None or len(hybrid) != PUB_V2_LEN or hybrid[:32] != bytes(recovery_public):
+                raise ValueError("plan_escrow: recovery_hybrid_public must be the 1600-byte hybrid key whose X25519 "
+                                 "half is recovery_public")
         home_key = self.key_for(home_bk)
         book = self.open_book(home_bk, home_cid, key=home_key)
         base = self.mnembook.channel_custodian_metadata(home_cid) or ""
@@ -1100,8 +1123,14 @@ class Stack:
         if recovery_public is not None:
             grant_path = home_grant_path(home_bk)
             existing = json.loads(book.read_public(grant_path)) if grant_path in present else None
-            if not existing or recovery_public.hex() not in (existing.get("grants") or {}):
-                want[grant_path] = (home_grant_yobj(home_bk, home_key, recovery_public, existing),
+            # SCHEME-AWARE presence (build plan N2): for a post-quantum recipient a grant is "present" only when it
+            # is v2. A v1 grant to the PQ-seed X25519 key also opens with the PQ bundle (so a recovery drill would
+            # pass on it), and a presence check by key alone would leave it v1 for good.
+            granted = recovery_public.hex() in ((existing or {}).get("grants") or {})
+            current = granted and (hybrid is None or scheme_for(existing, recovery_public) == WRAP_SCHEME_V2)
+            if not existing or not current:
+                want[grant_path] = (home_grant_yobj(home_bk, home_key, recovery_public, existing,
+                                                    hybrid_public=hybrid),
                                     KEYGRANTS_YTYPE, home_bk)
         for b in self._escrow_candidates(home_bk):
             p = escrow_leaf_path(b)

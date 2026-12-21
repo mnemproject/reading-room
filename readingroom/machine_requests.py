@@ -334,7 +334,6 @@ class IntakeMachineRequests:
         """Unseal, verify, then rebuild: the only door by which a row reaches the page."""
         from content import machinerequestpackets as mrp  # noqa: PLC0415
         from content.keywrap import unwrap_key_any  # noqa: PLC0415
-        from content.recipient_keys import recipient_private  # noqa: PLC0415
         sealed = ans.get("sealed")
         if not isinstance(sealed, str):
             return cannot_tell("the answer carries nothing sealed")
@@ -342,7 +341,10 @@ class IntakeMachineRequests:
             keys = self._join.keys(archive, identity) or {}
             if not keys.get("enc_private_hex"):
                 return cannot_tell("this identity has no key to open the answer with")
-            payload = unwrap_key_any(bytes.fromhex(sealed), recipient_private(keys), context=mrp.seal_context(uuid))
+            del keys
+            # the PQ-seed bundle for a born-native identity (N5), else the words' bundle or the 32-byte key
+            payload = unwrap_key_any(bytes.fromhex(sealed), self._join.reader_private(archive, identity),
+                                     context=mrp.seal_context(uuid))
             body = mrp.answer_body(bytes(payload))
         except Exception as exc:  # noqa: BLE001 — sealed to another key, another ask, or damaged
             _LOG.info("machine-requests answer for %s did not open (%s)", archive, type(exc).__name__)

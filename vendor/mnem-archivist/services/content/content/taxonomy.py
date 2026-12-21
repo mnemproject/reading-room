@@ -144,7 +144,7 @@ class Taxonomy:
 
 
 def _bundle_path(book_type: str) -> str:
-    return os.path.join(_BUNDLE, f"{book_type}.taxonomy.json")
+    return os.path.join(_BUNDLE, f"{book_type}.taxonomy.json")  # ship-closure: optional (a file in the shipped taxonomy bundle named by the book type; a missing one is handled)
 
 
 def available(book_type: str) -> bool:

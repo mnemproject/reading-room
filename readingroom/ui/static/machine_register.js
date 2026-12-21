@@ -90,6 +90,8 @@
       if (j.state === 'no_machine_identity') {
         box.appendChild(el('p', 'note', 'Everyday work on this machine can use a key of its own, kept in this machine’s ' +
           'keystore. It is not a recovery-word identity: no words, no backup, and it is retired with this machine. ' +
+          'Its post-quantum key comes from its own 24 PQ words, kept in this machine’s vault only and never backed ' +
+          'up: no browser backup step, and its grants go to the next machine identity when it is retired. ' +
           'Your root (your recovery words) approves it.'));
         if (j.orphan) {
           note('The vault holds a machine key for this archive that this room does not hold (a mint that did not finish).');

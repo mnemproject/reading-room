@@ -1089,10 +1089,30 @@ def read_status(data_dir: str) -> dict:
     return got if isinstance(got, dict) else {}
 
 
-def describe(status: dict) -> str:
-    """One line a person (or Claude, saying it to them) can read."""
+#: The room's own folder: the one holding `readingroom/` (a git checkout's root, or the unzipped download's folder).
+ROOM_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def install_kind(root: Optional[str] = None) -> str:
+    """`checkout` when the room runs from a git checkout (a `.git` folder, or a worktree's `.git` file, beside
+    `readingroom/`), else `unzipped` (the download zip, unzipped: there is no git here to update with). Wording only:
+    nothing about how an update happens depends on it."""
+    return "checkout" if os.path.lexists(os.path.join(root or ROOM_ROOT, ".git")) else "unzipped"
+
+
+#: What a room with no update status says, by `install_kind`.
+NO_STATUS_LINE = {
+    "checkout": "run from source: update with git",
+    "unzipped": ("an unzipped Reading Room build that has not checked for updates yet: use Check now if it is shown, "
+                 f"or download the next build from {FEED_BASE.split('/')[2]} and run setup again"),
+}
+
+
+def describe(status: dict, *, kind: Optional[str] = None) -> str:
+    """One line a person (or Claude, saying it to them) can read. `kind` is `install_kind()` (read when not given);
+    it only changes the words for a room with no status."""
     if not status:
-        return "run from source: update with git"
+        return NO_STATUS_LINE.get(kind or install_kind(), NO_STATUS_LINE["checkout"])
     offer = status.get("offer") if isinstance(status.get("offer"), dict) else None
     if status.get("busy"):
         return str(status.get("note") or "updating…")

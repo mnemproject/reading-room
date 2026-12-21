@@ -1,7 +1,7 @@
 {
-  "archivist_commit": "ab047a1f1dce2bc5b08fd586a643ead765c81d20",
+  "archivist_commit": "b01d87dd26358436ec103cbdb89db30e8ad03824",
   "archivist_ref": "origin/main",
-  "exported_at": "2026-12-13T03:27:48+00:00",
+  "exported_at": "2026-12-18T12:11:40+00:00",
   "services": [
     "content",
     "physical",
@@ -24,21 +24,21 @@
     "tests/_metarium_fake.py",
     "LICENSE"
   ],
-  "files": 213,
-  "exported": 366,
-  "pruned": 153,
+  "files": 214,
+  "exported": 377,
+  "pruned": 163,
   "unvendored_imports": [],
   "mnem_core": {
-    "version": "0.20.1",
-    "sha256": "3f3c248b14d56c1d7ebd37449b6e7a7a4f15223ab1849d67201faca883fcd63f",
-    "wheel": "services/_wheels/mnem_core-0.20.1-py3-none-any.whl",
+    "version": "0.24.0",
+    "sha256": "9f0644482263142fc723bb192dfa0b3487b96d296d24c577801ada7513e0d960",
+    "wheel": "services/_wheels/mnem_core-0.24.0-py3-none-any.whl",
     "pin": "services/_wheels/mnem-core.txt"
   },
   "ship": [
     "LICENSE",
     "LICENSE-FREE-TRIAL",
     "services/_wheels/mnem-core.txt",
-    "services/_wheels/mnem_core-0.20.1-py3-none-any.whl",
+    "services/_wheels/mnem_core-0.24.0-py3-none-any.whl",
     "services/bootstrap/README.md",
     "services/bootstrap/bootstrap/__init__.py",
     "services/bootstrap/bootstrap/core_wiring.py",
@@ -105,6 +105,7 @@
     "services/content/content/invite_prefill.py",
     "services/content/content/invites.py",
     "services/content/content/ipfs_cid.py",
+    "services/content/content/issue_scrub.py",
     "services/content/content/joinpackets.py",
     "services/content/content/key_cleanup.py",
     "services/content/content/keygrants.py",

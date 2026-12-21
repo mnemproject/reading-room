@@ -27,7 +27,8 @@ same process, for exactly the version the person was shown.
 
 `line` in the view is the one-line description; the release line is `settings.line`.
 
-`state` is one of `source` (a run from source: update with git), `off`, `current`, `available`, `installer`
+`state` is one of `source` (no update status: a git checkout updates with git, an unzipped build is told how to get
+the next build; `updates.install_kind` picks the words, never the behaviour), `off`, `current`, `available`, `installer`
 (the desktop program needs a new installer), `shell` (an install from the zip needs a new install: download it and
 run ./setup.sh), `updating`, `stale` (the program that wrote the status is gone).
 """
@@ -129,7 +130,9 @@ def mount_updates(app: FastAPI, data_dir: str) -> None:
     def updates_check():
         if loop() is None:
             why = ("the desktop program checks from its menu-bar icon" if updates.read_status(data_dir)
-                   else "a run from source updates with git")
+                   else "a run from source updates with git" if updates.install_kind() == "checkout"
+                   else "this unzipped build is not checking for updates itself: download the next build from "
+                   + updates.FEED_BASE.split("/")[2] + " and run setup again")
             return JSONResponse(status_code=409, content={"error": why})
         loop().check_now()
         return JSONResponse(status_code=202, content={"asked": True, "line": "checking for updates…"})

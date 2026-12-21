@@ -532,7 +532,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .code import CodeService
     from .code_api import mount_code
     code_svc = CodeService(book_svc, browse_svc)
-    mount_join(app, join_svc, collect=browse_svc.collect_keys, forget=book_svc.forget_identity)
+    mount_join(app, join_svc, collect=browse_svc.collect_keys, forget=book_svc.forget_identity,
+               published=lambda archive: browse_svc.published_principal(archive))
     from .identities_api import mount_identities
     mount_identities(app, join_svc, book_svc)
     # YOUR ARCHIVE'S SERVICES (A6): an archive that runs on this machine, through the arann CLI the room is set up with
@@ -1015,7 +1016,7 @@ def main() -> None:  # pragma: no cover — the console entrypoint
     sub.add_parser("build-check", help="is this build current? reads the public release feed, writes nothing")
     t = sub.add_parser("tls", help="the room's local certificate authority for https://<name>.local")
     t.add_argument("what", choices=["status", "init", "trust-command"])
-    issue.add_parser(sub)       # `readingroom issue`: a prefilled GitHub issue link; sends nothing
+    issue.add_parser(sub)       # `readingroom issue`: a prefilled GitHub issue link; --submit files on the person's word
     from . import headless_join
     headless_join.add_parser(sub)   # `readingroom join --headless`: a machine with no browser (actants design §8)
     from . import agent_cache
@@ -1032,7 +1033,7 @@ def main() -> None:  # pragma: no cover — the console entrypoint
     if a.cmd == "tls":
         raise SystemExit(tls_main(a.what, Config.from_env().resolved_data_dir))
     if a.cmd == "issue":
-        raise SystemExit(issue.run(a.kind, a.title, info=a.info, open_=a.open_))
+        raise SystemExit(issue.dispatch(a))
     import uvicorn
     # without this every INFO line (the anchoring committer's progress among them) is dropped: the
     # module loggers inherit the root's WARNING (a lesson from an earlier dashboard)

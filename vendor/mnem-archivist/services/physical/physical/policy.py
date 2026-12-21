@@ -159,7 +159,12 @@ NON_DELEGABLE_KINDS = ("revoke_address", "add_validator", "decommission", "decom
                        # may approve them; the one auto path is the autoapprover's narrow rule, behind
                        # AUTOAPPROVER_MACHINE_INVITES (OFF by default). In both tuples, so decision_policy's x:enum is
                        # unchanged.
-                       "invite_machine", "invite_actant", "confirm_machine", "revoke_machine_invite")
+                       "invite_machine", "invite_actant", "confirm_machine", "revoke_machine_invite",
+                       # decline_machine_deposit (mnem-core request 1.24.0, VA8): an active address of the invite's
+                       # person says ONE deposit through it is not theirs. It only narrows, but no STANDING rule may
+                       # approve it. mnem-core's REQUEST_KINDS is imported here, so a pin move that left it out of
+                       # this tuple would put it in decision_policy's x:enum (delegable): it is in both tuples.
+                       "decline_machine_deposit")
 
 # The PARAMS-level wall. `NON_DELEGABLE_KINDS` gates by
 # `kind` alone, which is the right grain for acts that are asymmetric however they are parameterized. But

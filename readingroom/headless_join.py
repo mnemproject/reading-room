@@ -26,7 +26,7 @@ import os
 import sys
 from typing import Optional, TextIO
 
-from .actants import HEADLESS_MARK, short
+from .actants import short
 from .session import JoinError, JoinService
 
 LINK_MAX = 4096
@@ -78,15 +78,28 @@ def join_headless(svc: JoinService, *, link_file: str, nickname: str, out: TextI
         raise HeadlessRefusal(look.get("note") or "this machine cannot hold that archive under its own name")
     minted = svc.mint(dep, nickname)
     words = minted.pop("words", None) or []
+    pq_words = minted.pop("pq_words", None) or []
     minted.pop("check_positions", None)
+    minted.pop("pq_check_positions", None)
     if words:
         print("THIS MACHINE'S RECOVERY WORDS, shown once. Write them down for this machine alone; they are never "
               "shown again and never shared with another machine:", file=out)
         print("  " + " ".join(words), file=out)
-    del words
-    from content.keyring import atomic_write_text
-    atomic_write_text(os.path.join(svc.workspace(dep), HEADLESS_MARK),
-                      json.dumps({"headless": True, "nickname": nickname}), mode=0o600)
+    if pq_words:
+        # BORN POST-QUANTUM NATIVE (design PD2/PD6, build plan N5): the machine's enc key comes from a SEPARATE 24-word
+        # PQ seed. A headless machine has no browser backup gate: both phrases are printed once, to its owner's console
+        print("THIS MACHINE'S 24 PQ WORDS, shown once. " + (minted.get("pq_warning") or "") + " Write them down beside "
+              "the recovery words, for this machine alone:", file=out)
+        print("  " + " ".join(pq_words), file=out)
+    printed_both = bool(words) and bool(pq_words)
+    del words, pq_words
+    if minted.get("born_native") and not printed_both:
+        raise HeadlessRefusal("this machine's two phrases could not be shown, so nothing is sent: its PQ seed has no "
+                              "recovery. Set this identity aside and join again")
+    # THE MACHINE PATH (N5): a headless machine takes no browser backup gate, and NO backup is recorded for it — a print
+    # to a console is not a backup anyone can check. The headless mark below (written BEFORE the deposit) is what lets
+    # its join request go; the identity stays un-backed-up, so it is never a root and its ack is never carried.
+    svc.mark_headless(dep, nickname)        # the vault record (the gate reads it) and the room folder's mark
     receipt = svc.deposit(dep, link)
     from .machine_id import MachineId
     fp = None

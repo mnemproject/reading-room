@@ -59,8 +59,12 @@ SHARED_ACTIVE_NAME = "active-identity.json"
 #: An identity folder minted or added since identity plan I3 holds THIS instead of keys: which operator-vault
 #: identity it is (`mnem_core.ops.vault_cli` SEAT_NAME). Its keys are read from the vault, never copied here.
 SEAT_NAME = "seat.json"
+#: A headless machine's workspace mark (`actants.HEADLESS_MARK`; literal here, actants imports this module).
+HEADLESS_MARK_NAME = "headless.json"
+#: The vault record's field a headless join writes (`JoinService.mark_headless`): `{since, nickname}`.
+HEADLESS_FIELD = "headless"
 #: Key files a folder may NOT be read for through `_read` — keys go through `keys()`, which follows a seat.
-_KEY_FILES = ("join-keys.json",)
+_KEY_FILES = ("join-keys.json", "pq-words.json")
 #: Who signs for an identity (docs/extension-identity-plan.md): the vault (it holds the recovery words) or a browser
 #: extension (it holds the chain key; the vault holds the generated encryption key and the keyring).
 VAULT = "vault"
@@ -107,7 +111,8 @@ _STAGING = (".minting-", ".adopting-", ".reusing-")
 def machine_mark(rec) -> Optional[dict]:
     """The non-secret `machine` block of a vault identity record (organization plan O16): the mark of a MACHINE identity,
     which is not a recovery-word identity and never leaves the machine it was minted on. Written inside the
-    record's `profile` by the same call that records the identity, so there is no unmarked moment."""
+    record's `profile` by the same call that records the identity, so there is no unmarked moment. Test it with
+    `is not None`: the mark is the block, and an EMPTY block (`"machine": {}`) still marks a machine."""
     if not isinstance(rec, dict):
         return None
     for src in (rec, rec.get("profile")):
@@ -118,6 +123,7 @@ def machine_mark(rec) -> Optional[dict]:
 
 
 NO_BACKUP_NOTE = "not a recovery-word identity"
+UNREADABLE_RECORD = "this identity's record could not be read, so its key material is not served"
 
 
 def is_disposable_agent(rec) -> bool:
@@ -130,7 +136,11 @@ def is_disposable_agent(rec) -> bool:
     try:
         from mnem_core.operator_vault import is_disposable_agent as core_test
     except ImportError:
-        return rec.get("kind") == "agent" and rec.get("disposable") is True
+        # mnem-core 0.20's predicate, restated: the kind, the flag, and WHO set it WHEN
+        dec = rec.get("disposable_decision")
+        return (rec.get("kind") == "agent" and rec.get("disposable") is True and isinstance(dec, dict)
+                and isinstance(dec.get("set_by"), str) and bool(dec["set_by"].strip())
+                and isinstance(dec.get("set_at"), str) and bool(dec["set_at"].strip()))
     try:
         return bool(core_test(rec))
     except Exception:  # noqa: BLE001 — a record the test cannot read is not an agent
@@ -186,8 +196,21 @@ class NotSeated(JoinError):
         self.address = address
 
 
+class TooManyAttempts(JoinError):
+    """Too many wrong recovery-word checks for one identity in a short while (answered 429)."""
+
+
 #: How many of the recovery words the backup check asks for, by position.
 WORD_CHECKS = 3
+
+#: At most this many WRONG word checks per KEY (its address) in `WORD_FAIL_WINDOW` seconds (in memory, per process): a check
+#: answers only "match" or "no match", and this keeps guessing even that slow.
+WORD_FAIL_LIMIT = 10
+WORD_FAIL_WINDOW = 600.0
+
+#: The one refusal a wrong word check gets: it never says WHICH typed word is wrong, so a check cannot be walked
+#: word by word into the phrase (one position at a time is 2048 guesses each).
+WORDS_DO_NOT_MATCH = "those words do not match the ones you were shown — check what you wrote down"
 
 #: How many BIP39 words a recovery phrase may have. Every identity minted since 2026-12-05 has 24; an older one
 #: keeps its 12 (and its address), and both must keep working.
@@ -232,6 +255,23 @@ def _derive_from_words(phrase: str) -> tuple:
     except Exception:  # noqa: BLE001 — the library's message may quote the phrase; never pass it on
         raise JoinError(f"those are not {n} valid recovery words — a word is misspelt or out of order") from None
     return kp.ss58_address, enc_priv, enc_pub
+
+
+def _channel_of(v):
+    """A Packet-2 keyring entry's channel as the room keeps it (an int). mnem-core 0.24's `seal_keyring_entry`, which
+    a custodian's v2 seal goes through, writes it as a string (`"3"`); an older sealer wrote the int."""
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v.strip())
+    return v
+
+
+def _address_from_words(phrase: str) -> Optional[str]:
+    """The sr25519 address the account words give, or None. Never raises, never echoes."""
+    try:
+        from substrateinterface import Keypair
+        return Keypair.create_from_mnemonic(" ".join(str(phrase or "").split()), ss58_format=42).ss58_address
+    except Exception:  # noqa: BLE001 — the library's message may quote the phrase
+        return None
 
 
 def _enc_from_words(phrase: str, enc_public_hex: Optional[str]) -> bool:
@@ -619,6 +659,8 @@ class JoinService:
         self._lock_depth = 0
         self._challenge_lock = threading.Lock()
         self._challenges: dict = {}         # nonce -> (archive, expires, address, text): extension sign-ins
+        self._word_fail_lock = threading.Lock()
+        self._word_fails: dict = {}         # ("address", ss58) -> [monotonic times of wrong (or in-flight) checks]
 
     def _jr(self):
         # every POST the join deposit makes carries this machine's per-chain fingerprint (readingroom/machine_id.py);
@@ -925,25 +967,98 @@ class JoinService:
     def _seat_unchecked(self, folder: str) -> dict:
         """`_seat`'s checks on a folder's seat whether or not a legacy key file sits beside it (a migration cut
         short leaves both)."""
+        return self._seat_and_record(folder)[0]
+
+    @staticmethod
+    def _record_shape_problem(rec: dict) -> Optional[str]:
+        """What makes a vault identity record's guard fields unreadable, or None. The guards in front of key
+        material read `kind`, the machine mark, the agent mark and `backed_up`; a field of the wrong type there
+        cannot say whether the identity is a custodian, a machine or an agent, so it is refused rather than read
+        as "none of those". A `null` is read as absent (mnem-core itself tolerates `"backed_up": null`)."""
+        kind = rec.get("kind")
+        if kind is not None and not isinstance(kind, str):
+            return f"its kind is a {type(kind).__name__}"
+        if isinstance(kind, str) and not kind.strip():
+            # mnem-core reads `kind or OPERATOR`, so an emptied kind would read as an operator: it is refused instead
+            return "its kind is empty"
+        if rec.get("custodian") is not None and kind != "custodian":
+            # a custodian block on a record of another kind: the kind field is the part that is broken
+            return f"it carries a custodian block but its kind is {kind!r}"
+        prof = rec.get("profile")
+        if prof is not None and not isinstance(prof, dict):
+            return f"its profile is a {type(prof).__name__}"
+        for where, src in (("record", rec), ("profile", prof or {})):
+            for mark in ("machine", "agent"):
+                m = src.get(mark)
+                if m is not None and not isinstance(m, dict):
+                    return f"its {where}'s {mark} mark is a {type(m).__name__}"
+        acks = rec.get("backed_up")
+        if acks is not None and not (isinstance(acks, list) and all(isinstance(a, dict) for a in acks)):
+            return "its backed_up is not a list of acknowledgements"
+        return None
+
+    @classmethod
+    def _shaped_record(cls, ov, root: str, dep: str, name: str) -> Optional[dict]:
+        """A vault identity record for a LISTING (what the room offers to adopt or carry), or None when it does not
+        read as an object or its guard fields are unreadable (`_record_shape_problem`) — such a record is not
+        offered, the same way the key guards refuse it (an emptied kind must not read as an operator here either)."""
+        rec = ov.read_identity_safe(root, dep, name)
+        if not isinstance(rec, dict) or cls._record_shape_problem(rec):
+            return None
+        return rec
+
+    def _seat_and_record(self, folder: str) -> tuple:
+        """The folder's checked seat and the vault record behind it, read STRICTLY: this check stands in front of
+        key material, so it FAILS CLOSED. A seated folder whose record is missing, not JSON, not an object, not
+        readable (permissions, a directory in its place) or carries guard fields of the wrong type is refused —
+        the custodian kind, the machine mark or the agent mark may be in exactly the part that is broken. A
+        missing record is refused too: a seated identity was recorded by its mint (`_ensure_vault_record`
+        repairs only unseated folders). A LEGACY folder with no seat never reaches here; it keeps its keys beside
+        it and has no vault record to consult, so its keys are still served, by design, until it migrates."""
+        seat = _call(self._load().vcli.read_workspace_seat, folder)
+        if seat is None:
+            raise JoinError(f"{os.path.basename(folder)} has no seat that reads — {UNREADABLE_RECORD}")
+        return self._check_seat(folder, seat)
+
+    def _check_seat(self, folder: str, seat: dict) -> tuple:
+        """`_seat_and_record`'s checks on a seat ALREADY READ (once) from the folder: `(seat, record)`. Nothing here
+        reads seat.json again — the vault it names is compared with this room's on this one dict."""
         from content import operator_vault as ov
-        jr = self._load()
-        seat = _call(jr.vcli.read_workspace_seat, folder)
-        _call(jr.vcli.check_seat_vault, folder, self._vault_root())
+        mine = self._vault_root()
+        if os.path.realpath(os.path.expanduser(seat["vault"])) != os.path.realpath(os.path.expanduser(mine)):
+            raise JoinError(f"the workspace {folder} belongs to the operator vault at {seat['vault']}, and this room "
+                            f"uses {mine} — refusing to act with another vault's identity")
         dep = os.path.basename(os.path.dirname(folder))
         if seat["deployment"] != dep:
             raise JoinError(f"{dep}: {os.path.basename(folder)} is seated on {seat['deployment']!r}, not this "
                             "archive — refusing to act with another archive's identity")
         try:
-            rec = ov.read_identity_safe(seat["vault"], dep, seat["identity"])
+            rec = ov.read_identity(seat["vault"], dep, seat["identity"])
+        except (ov.VaultError, OSError, ValueError) as e:
+            raise JoinError(f"{dep}: the vault's record for {seat['identity']} does not read "
+                            f"({type(e).__name__}) — {UNREADABLE_RECORD}") from e
+        if not isinstance(rec, dict):
+            raise JoinError(f"{dep}: the operator vault has no record for {seat['identity']} — {UNREADABLE_RECORD}")
+        problem = self._record_shape_problem(rec)
+        if problem:
+            raise JoinError(f"{dep}: the vault's record for {seat['identity']} does not read ({problem}) — "
+                            f"{UNREADABLE_RECORD}")
+        ss58 = rec.get("ss58")
+        if not isinstance(ss58, str) or not ss58 or ss58 != seat["address"]:
+            # the record must be THIS seat's: a record copied or linked over from another identity would otherwise
+            # open this folder's keys under that other identity's kind
+            raise JoinError(f"{dep}: the vault records {seat['identity']} as {ss58!r}, and its seat here names "
+                            f"{seat['address']} — refusing to guess which seat this is; {UNREADABLE_RECORD}")
+        try:
             # a disposable agent acts in its OWN room as an operator does (docs/agent-environments.md)
             kind = ov.OPERATOR if is_disposable_agent(rec) else ov.identity_kind(rec)
         except ov.VaultError as e:
             raise JoinError(f"{dep}: the vault's record for {seat['identity']} does not read "
-                            f"({type(e).__name__})") from e
+                            f"({type(e).__name__}) — {UNREADABLE_RECORD}") from e
         if kind != ov.OPERATOR:
             raise JoinError(f"{dep}: {seat['identity']} is the {kind} in the vault — the room acts only as "
                             "an operator")
-        return seat
+        return seat, rec
 
     def keys(self, dep: str, identity: Optional[str] = None) -> Optional[dict]:
         """The identity's join keys (mnemonic, enc private key) for THIS process to sign or unseal with —
@@ -951,17 +1066,135 @@ class JoinService:
         Never returned to a caller outside the process, never logged. None when nothing is minted."""
         if identity is None and self.active_identity(dep) is None:
             return None
-        d = self.workspace(dep, identity)
-        self._seat(d)                       # the seat's checks, before any key is opened
-        return _call(self._load().vcli.workspace_join_keys, d)
+        return self._checked_keys(self.workspace(dep, identity))[1]
+
+    def _checked_keys(self, folder: str, guard=None) -> tuple:
+        """`(record, keys)` for a room identity folder, with seat.json and the vault record read ONCE
+        (`_check_seat`) and the keys opened from THAT checked seat: no later read of seat.json decides whose
+        keys these are, so a seat swapped after the checks cannot hand out another identity's keys. `guard(rec)`
+        runs on the checked record BEFORE any key is opened. The record is None for a LEGACY folder (no seat: its
+        keys are beside it, and there is no vault record to consult); its keys are read as they always were."""
+        from content import operator_vault as ov
+        # seat.json is read ONCE, and that one read decides both the branch and whose keys open: a seat that
+        # appears after it is never followed, and a seat swapped after it is never re-read
+        seat = _call(self._load().vcli.read_workspace_seat, folder)
+        legacy = os.path.join(folder, "join-keys.json")
+        if seat is None:
+            if guard is not None:
+                guard(None)
+            try:
+                with open(legacy, encoding="utf-8") as f:
+                    keys = json.load(f)
+            except FileNotFoundError:
+                return None, None          # nothing minted here
+            except (OSError, ValueError) as e:
+                raise JoinError(f"the join keys beside {os.path.basename(folder)} do not read "
+                                f"({type(e).__name__})") from None
+            if not isinstance(keys, dict):
+                raise JoinError(f"the join keys beside {os.path.basename(folder)} do not read (not an object)")
+            return None, keys
+        # the seat's checks, before any key is opened — also for a folder a migration left with both a seat and
+        # its legacy key file (`_seat` would skip that one as legacy)
+        seat, rec = self._check_seat(folder, seat)
+        if guard is not None:
+            guard(rec)
+        if os.path.exists(legacy):
+            try:
+                with open(legacy, encoding="utf-8") as f:
+                    keys = json.load(f)
+            except (OSError, ValueError) as e:
+                raise JoinError(f"the join keys beside {os.path.basename(folder)} do not read "
+                                f"({type(e).__name__})") from None
+            where = "the join-keys.json beside it"
+        else:
+            try:
+                keys = ov.read_join_keys(seat["vault"], seat["deployment"], seat["identity"])
+            except (ov.VaultError, OSError, ValueError) as e:
+                raise JoinError(f"{seat['deployment']}: the vault's keys for {seat['identity']} do not read "
+                                f"({type(e).__name__})") from None
+            if not keys:
+                raise JoinError(f"{seat['deployment']}: the vault holds no keys for {seat['identity']}")
+            where = "the vault's keys"
+        if not isinstance(keys, dict) or str(keys.get("sr25519_address") or "") != seat["address"]:
+            # bound to the seat that was CHECKED, not to whatever seat.json says by now
+            raise JoinError(f"{seat['deployment']}: {where} for {seat['identity']} are not {seat['address']}'s "
+                            "(the seat that was checked); refusing to act with another seat's keys")
+        return rec, keys
+
+    # ------------------------------------------------------------------ post-quantum native (build plan N5)
+
+    def _pq_words_in(self, folder: str) -> Optional[str]:
+        """The PQ words of the identity in `folder`, IN PROCESS ONLY (never returned to a caller outside it, never
+        logged): the vault's `keys/pq-words.json` for a seated identity, the legacy `<folder>/pq-words.json` else."""
+        jr = self._load()
+        try:
+            return _call(jr.read_pq_words, folder)
+        except JoinError:
+            return None
+
+    def born_native(self, dep: str, identity: Optional[str] = None) -> bool:
+        """Whether the identity was born post-quantum native (its vault record's marker, or join keys that say their
+        enc key comes from the PQ seed). Nothing secret leaves; a seat that does not read says False here."""
+        from . import pqnative
+        if identity is None and self.active_identity(dep) is None:
+            return False
+        try:
+            rec, keys = self._checked_keys(self.workspace(dep, identity))
+        except JoinError:
+            return False
+        return pqnative.born_native(rec, keys)
+
+    def pq_words_missing(self, dep: str, identity: Optional[str] = None) -> bool:
+        """A born-native identity whose PQ words are not on this machine (restored from its account words alone)."""
+        from . import pqnative
+        if identity is None and self.active_identity(dep) is None:
+            return False
+        try:
+            folder = self.workspace(dep, identity)
+            rec, keys = self._checked_keys(folder)
+        except JoinError:
+            return False
+        return pqnative.born_native(rec, keys) and not self._pq_words_in(folder)
+
+    def reader_private(self, dep: str, identity: Optional[str] = None) -> bytes:
+        """The private key this identity's grants are opened with, in process only. A born-native identity opens with
+        the 96-byte bundle from its PQ seed ALONE (checked to give its enc key); one restored from its account words
+        alone opens only what is sealed to the account words' own key, and its PQ-seed grants stay closed. Every other
+        identity: `recipient_keys.recipient_private`, as before. Raises JoinError (plain, no word or key in it)."""
+        from . import pqnative
+        folder = self.workspace(dep, identity)
+        rec, keys = self._checked_keys(folder)
+        if not keys or not keys.get("enc_private_hex"):
+            raise JoinError(f"{dep}: no X25519 keypair for this identity — a grant is sealed to the key the join minted")
+        born = pqnative.born_native(rec, keys)
+        words = self._pq_words_in(folder) if born else None
+        if born and not words and not pqnative.pq_derived(keys):
+            # restored from the account words alone: their own key opens the old content, nothing sealed to the PQ seed
+            born = False
+        try:
+            return pqnative.reader_private(keys, born=born, pq_words=words)
+        except pqnative.PqRefused as e:
+            raise JoinError(f"{dep}: {e}") from None
+        finally:
+            del words, keys
 
     def hybrid_enc_key_entry(self, dep: str, identity: Optional[str] = None) -> Optional[dict]:
         """The principal `enc_keys[]` entry (YIP-0038) publishing this identity's hybrid X25519+ML-KEM-1024 PUBLIC key,
         derived on demand from the words in the vault (PQ plan Q1.2). Opens the keys inside this process, returns only the
         public entry, and never keeps or logs the words. None when nothing is minted, there are no words, the enc key was
         not derived from them (an older identity: its enc key must be rotated first), or ML-KEM is unavailable here."""
-        keys = self.keys(dep, identity)
+        if identity is None and self.active_identity(dep) is None:
+            return None
+        try:
+            rec, keys = self._checked_keys(self.workspace(dep, identity))
+        except JoinError:
+            return None
         if not keys or not keys.get("sr25519_mnemonic") or not keys.get("enc_public_hex"):
+            return None
+        from . import pqnative
+        if pqnative.born_native(rec, keys):
+            # a BORN-NATIVE identity (N5) never builds the old-seed entry (design PD1): its hybrid key is the PQ-seed one.
+            # By the MARKER too, not only by its keys: one restored from its account words alone has account-word keys
             return None
         try:
             from content.keywrap import hybrid_enc_key_entry
@@ -1239,7 +1472,9 @@ class JoinService:
             if not _IDENT_RE.match(n):
                 continue
             try:
-                rec = ov.read_identity_safe(root, dep, n) or {}
+                rec = self._shaped_record(ov, root, dep, n)
+                if rec is None:
+                    continue        # a record whose guard fields do not read is not offered
                 has_keys = os.path.exists(os.path.join(ov.keys_dir(root, dep, n), "join-keys.json"))
                 # one record with a kind nobody knows is that record's problem: skipped, never every row's
                 if not is_disposable_agent(rec) and ov.identity_kind(rec) != ov.OPERATOR:
@@ -1247,11 +1482,12 @@ class JoinService:
             except ov.VaultError:
                 continue
             ss58 = str(rec.get("ss58") or "")
-            if not ss58 or ss58 in held or machine_mark(rec):
+            if not ss58 or ss58 in held or machine_mark(rec) is not None:
                 continue            # a machine identity is never offered back (it is not adopted or carried)
             out.append({"identity": n, "label": rec.get("label") or n.split("--")[0],
                         "address": ss58, "status": str(rec.get("status") or "active"),
-                        "backed_up": ov.is_backed_up(rec), "has_keys": has_keys, "adoptable": True})
+                        "backed_up": ov.is_backed_up(rec), "has_keys": has_keys, "adoptable": True,
+                        "kind": "agent" if is_disposable_agent(rec) else ov.OPERATOR})
         return out
 
     SET_ASIDE_DIR = ".set-aside"
@@ -1473,7 +1709,8 @@ class JoinService:
         as for every identity, its content keyring. The room never sees or stores the extension's secret."""
         from content import operator_vault as ov
         from content.keyring import atomic_write_text
-        from content.keywrap import generate_recipient_keypair
+
+        from . import pqnative
         address = _ss58(address)
         source = re.sub(r"[^A-Za-z0-9._ -]", "", str(source or ""))[:60] or "browser extension"
         label = (label or "").strip()
@@ -1518,26 +1755,35 @@ class JoinService:
             if slug in {h.split("--")[0] for h in self.identities(dep)} or slug in vault_labels or label in vault_labels:
                 raise JoinError(f"{dep}: an identity labelled {slug!r} is already here or in the vault — give "
                                 "this one a label of its own")
-            priv, pub = generate_recipient_keypair()
+            # BORN POST-QUANTUM NATIVE (design PD2, build plan N5): the encryption key the room holds for this identity
+            # comes from a SEPARATE 24-word PQ seed minted here (it used to be a random X25519 key), kept in the vault at
+            # 0600 beside the join keys; the record carries the born-native marker. The wallet holds the chain key only.
+            from substrateinterface.utils.ss58 import ss58_decode
+            pq = pqnative.new_pq_keys(bytes.fromhex(ss58_decode(address)))
+            priv, pub = bytes.fromhex(pq["enc_private_hex"]), bytes.fromhex(pq["enc_public_hex"])
             vdir = ov.identity_dir(root, dep, ident)
             base = self.archive_dir(dep)
             staging = None
             try:
-                name = ov.init_identity(root, dep, label=label, ss58=address, enc_public_hex=pub.hex())
+                name = ov.init_identity(root, dep, label=label, ss58=address, enc_public_hex=pub.hex(),
+                                        pq_native_since=pq["pq_native"]["since"])
                 rec = ov.read_identity(root, dep, name) or {}
                 rec["signer"] = {"kind": EXTENSION, "source": source}
                 ov.write_identity(root, dep, name, rec)
                 ov.write_join_keys(root, dep, name, {
                     "name": dep, "sr25519_address": address, "sr25519_mnemonic": None,
                     "enc_public_hex": pub.hex(), "enc_private_hex": priv.hex(), "profile": {},
-                    "signer": EXTENSION})
+                    "signer": EXTENSION, "enc_derivation": pq["enc_derivation"],
+                    "pq_native": dict(pq["pq_native"])})
+                ov.write_pq_words(root, dep, name, pq["pq_words"], for_address=address)
                 os.makedirs(base, mode=0o700, exist_ok=True)
                 staging = os.path.join(base, f".adding-{_secrets.token_hex(4)}")
                 os.makedirs(staging, mode=0o700)
                 jr.vcli.write_workspace_seat(staging, deployment=dep, identity=name, address=address, root=root)
                 atomic_write_text(os.path.join(staging, jr.PENDING_NAME), json.dumps({
                     "name": dep, "keyfile": os.path.join(ov.keys_dir(root, dep, name), ov.JOIN_KEYS_NAME),
-                    "kinds": ["x25519_enc_key"],   # the chain key is the extension's to back up
+                    # the chain key is the extension's to back up; the enc key AND the PQ seed it comes from are the room's
+                    "kinds": ["x25519_enc_key", pqnative.PQ_SEED_KIND],
                     "fingerprint": {"sr25519_address": address, "enc_public_hex": pub.hex()}}, indent=2),
                     mode=0o600)
                 os.rename(staging, os.path.join(base, name))
@@ -1555,6 +1801,7 @@ class JoinService:
                 raise
             finally:
                 del priv
+                pq.clear()
             switched = True
             try:
                 self._write_active(dep, name)
@@ -1568,8 +1815,10 @@ class JoinService:
                 self._refresh_local_md(dep)
             except Exception:  # noqa: BLE001 — the identity is added; the projection catches up later
                 pass
+        # the backup IS asked for now (N5): the room holds this identity's PQ seed, which nothing can recover. Its
+        # backup is the encrypted file (it carries the enc key and the PQ words), on the join page, before the request
         return {"identity": name, "address": address, "active": switched, "signer": EXTENSION, "source": source,
-                "backup_pending": False}
+                "backup_pending": True, "born_native": True}
 
     def chain_signer(self, dep: str, identity: Optional[str] = None, *, what: str = ""):
         """What signs as this identity: a `Keypair` from the vault's words, or, for an identity held in a browser
@@ -1593,26 +1842,12 @@ class JoinService:
         except Exception:  # noqa: BLE001 — a seat that does not read says nothing here; state() must not fail
             return None
 
-    def _vault_record(self, dep: str, identity: str) -> Optional[dict]:
-        """The vault identity record behind this room identity's seat, or None."""
-        from content import operator_vault as ov
-        try:
-            seat = self._any_seat(self.workspace(dep, identity))
-            return ov.read_identity_safe(seat["vault"], dep, seat["identity"]) if seat else None
-        except Exception:  # noqa: BLE001
-            return None
-
-    def _is_machine(self, dep: str, identity: str) -> bool:
-        """Whether the vault marks this room identity as a MACHINE identity (`machine_mark`)."""
-        from content import operator_vault as ov
-        try:
-            seat = self._any_seat(self.workspace(dep, identity))
-            rec = ov.read_identity_safe(seat["vault"], dep, seat["identity"]) if seat else None
-            return bool(rec and (machine_mark(rec) or any(
-                NO_BACKUP_NOTE in str(a.get("where") or "") for a in (rec.get("backed_up") or [])
-                if isinstance(a, dict))))
-        except Exception:  # noqa: BLE001 — an identity that does not read is not offered a key either way
-            return False
+    @staticmethod
+    def _machine_record(rec) -> bool:
+        """Whether a vault identity record is a MACHINE identity's (`machine_mark`, or a no-recovery-words ack)."""
+        return bool(isinstance(rec, dict) and (machine_mark(rec) is not None or any(
+            NO_BACKUP_NOTE in str(a.get("where") or "") for a in (rec.get("backed_up") or [])
+            if isinstance(a, dict))))
 
     def signer_of(self, dep: str, identity: Optional[str] = None) -> dict:
         """`{"kind": "vault"}` for an identity whose words the vault holds; `{"kind": "extension", "source": …}`
@@ -1662,7 +1897,8 @@ class JoinService:
                 where = str(ov._ack_where(ack) or "").strip()
             except (AttributeError, TypeError, ValueError):
                 where = ""
-            if not set(ov.REQUIRED_BACKUP_KINDS).issubset(kinds) or not where or NO_BACKUP_NOTE in where:
+            # a born-native identity's ack must cover its PQ seed too (`required_backup_kinds`, design PD6)
+            if not set(ov.required_backup_kinds(rec)).issubset(kinds) or not where or NO_BACKUP_NOTE in where:
                 continue            # "none kept" (a machine identity) is not a backup that carries
             fp = ack.get("fingerprint") or {}
             if not isinstance(fp, dict):
@@ -1726,11 +1962,13 @@ class JoinService:
                 continue
             for n in names(other):
                 try:
-                    rec = ov.read_identity_safe(root, other, n) or {}
-                    if not isinstance(rec, dict) or ov.identity_kind(rec) != ov.OPERATOR or not ov.is_active(rec):
+                    rec = self._shaped_record(ov, root, other, n)
+                    if rec is None or ov.identity_kind(rec) != ov.OPERATOR or not ov.is_active(rec):
                         continue
-                    if machine_mark(rec):
+                    if machine_mark(rec) is not None:
                         continue        # a machine's key stays on its machine and its archive
+                    if agent_seed_withheld(rec):
+                        continue        # an agent's seed is never handed out (also one recorded as an operator)
                     has_keys = os.path.exists(os.path.join(ov.keys_dir(root, other, n), ov.JOIN_KEYS_NAME))
                     if isinstance(rec.get("signer"), dict) and rec["signer"].get("kind") == EXTENSION:
                         continue        # its chain key is in a browser extension: carrying it is not built yet
@@ -1742,7 +1980,7 @@ class JoinService:
                     continue
                 row = rows.setdefault(ss58, {"identity": n, "label": str(rec.get("label") or n.split("--")[0]),
                                              "address": ss58, "from_archive": other, "archives": [],
-                                             "sources": [], "backed_up": False})
+                                             "sources": [], "backed_up": False, "kind": ov.OPERATOR})
                 row["archives"].append(other)
                 row["sources"].append([other, n])
                 # prefer, as the source, an archive whose backup ack carries over
@@ -1786,9 +2024,14 @@ class JoinService:
             except ov.VaultError as e:
                 raise JoinError(f"{dep}: {e}") from e
             try:
-                src = ov.read_identity_safe(root, from_archive, identity) or {}
+                src = ov.read_identity_safe(root, from_archive, identity)
             except (ov.VaultError, OSError) as e:
                 raise JoinError(f"{dep}: {from_archive}/{identity} could not be read from the vault ({e})") from e
+            src = src if isinstance(src, dict) else {}      # no record: the offer check below refuses it
+            problem = self._record_shape_problem(src)
+            if problem:
+                raise JoinError(f"{dep}: the vault's record for {from_archive}/{identity} does not read ({problem}) — "
+                                f"{UNREADABLE_RECORD}")
             # the SAME offer the page showed, by the exact (archive, identity) pair that passed its filters
             offered = next((r for r in self.portable_identities(dep)
                             if [from_archive, identity] in r["sources"]), None)
@@ -1842,6 +2085,18 @@ class JoinService:
                 raise JoinError(f"{dep}: the vault already has a folder {folder} on this archive — nothing was "
                                 "added; it needs a look by hand")
             carried = self._carryable_ack(ov, src, addr, enc_pub_hex)
+            # BORN POST-QUANTUM NATIVE (design PD1/PD2, N5): the source's enc key comes from its PQ seed. The new seat
+            # carries the PQ words, the born-native marker and `enc_derivation` with it, as core's `--same-key-as` does;
+            # without them it would read as an older identity and send a 1.1.0 packet carrying a PQ-seed key (a PD1
+            # downgrade). Its PQ words must be in the vault and must give the enc key, or nothing is carried.
+            from . import pqnative
+            born = pqnative.born_native(src, keys)
+            pq_words = None
+            if born:
+                pq_words = (ov.read_pq_words(root, from_archive, identity) or {}).get("pq_mnemonic") or None
+                if not pq_words or pqnative.pq_identity_for(pq_words, enc_pub_hex) is None:
+                    raise JoinError(f"{dep}: {from_archive}/{identity} was born post-quantum native and its PQ words are "
+                                    "not in the vault, or do not give its enc key — refusing to reuse it without them")
             # the wording of the carried ack depends on whether the recovery words alone recover the enc key —
             # checked, not taken from the key file's say-so
             try:
@@ -1856,6 +2111,11 @@ class JoinService:
                        "profile": _with_device(keys.get("profile") or src.get("profile") or {}, label)}
             if keys.get("enc_derivation") and enc_from_words:
                 secrets["enc_derivation"] = keys["enc_derivation"]
+            if born:
+                since = ov.pq_native_since(src) or ((keys.get("pq_native") or {}).get("since")
+                                                    if isinstance(keys.get("pq_native"), dict) else None)
+                secrets["enc_derivation"] = pqnative.PQ_LABEL
+                secrets["pq_native"] = {"since": since or pqnative.now_iso()}
             n_words = len(str(keys["sr25519_mnemonic"]).split())   # the record states the real count
             del keys
             base = self.archive_dir(dep)
@@ -1863,9 +2123,10 @@ class JoinService:
             staging = os.path.join(base, f".reusing-{_secrets.token_hex(4)}")
             os.makedirs(staging, mode=0o700)
             sink = jr.VaultSink(self._ns(dep, label, dep_dir=staging), dep)
+            kinds = list(ov.REQUIRED_BACKUP_KINDS) + ([pqnative.PQ_SEED_KIND] if born else [])
             try:
-                vroot, ident = _call(sink, secrets)
-                del secrets
+                vroot, ident = _call(sink, secrets, pq_words=pq_words)
+                del secrets, pq_words
                 final = os.path.join(base, ident)
                 if not _IDENT_RE.match(ident) or os.path.lexists(final):
                     raise JoinError(f"{dep}: the identity {ident!r} cannot be placed in the room (its folder "
@@ -1873,15 +2134,16 @@ class JoinService:
                 jr.vcli.write_workspace_seat(staging, deployment=dep, identity=ident, address=addr, root=vroot)
                 fingerprint = {"sr25519_address": addr, "enc_public_hex": enc_pub_hex}
                 if carried is not None:
-                    what = (f"the same {n_words} words" if enc_from_words
+                    what = (f"the same {n_words} words and 24 PQ words" if born
+                            else f"the same {n_words} words" if enc_from_words
                             else f"the same key file ({n_words} words and enc key)")
-                    ov.record_backup(vroot, dep, ident, kinds=ov.REQUIRED_BACKUP_KINDS, fingerprint=fingerprint,
+                    ov.record_backup(vroot, dep, ident, kinds=kinds, fingerprint=fingerprint,
                                      where=f"{what} as {from_archive}/{identity}, backed up at: "
                                            f"{ov._ack_where(carried).strip()}")
                 else:
                     atomic_write_text(os.path.join(staging, jr.PENDING_NAME), json.dumps({
                         "name": dep, "keyfile": os.path.join(ov.keys_dir(vroot, dep, ident), ov.JOIN_KEYS_NAME),
-                        "kinds": list(ov.REQUIRED_BACKUP_KINDS), "fingerprint": fingerprint}, indent=2), mode=0o600)
+                        "kinds": kinds, "fingerprint": fingerprint}, indent=2), mode=0o600)
                 # where these keys came from — public facts, so the vault can answer "why is this address here
                 # too" a year from now
                 ov.write_state(vroot, dep, ident, "reused-from.json",
@@ -2030,8 +2292,10 @@ class JoinService:
                                     "vault (the identities switcher) instead")
 
     def restore(self, dep: str, words: str, *, enc_private_hex: Optional[str] = None,
+                pq_words: Optional[str] = None,
                 intake_url: Optional[str] = None, label: Optional[str] = None,
-                join: bool = False, collect=None, forget=None, intake_name: Optional[str] = None) -> dict:
+                join: bool = False, collect=None, forget=None, intake_name: Optional[str] = None,
+                published=None) -> dict:
         """Bring an identity back from its recovery words (12 or 24) — or from the encrypted backup file, which the PAGE opens with
         its password and which gives the words AND the enc private key (`enc_private_hex`) — on `dep`.
 
@@ -2051,20 +2315,45 @@ class JoinService:
         refused, and so is any restore whose grants all refuse the key. A restore from the FILE carries the seat's
         own enc key, so it stands without a grant, and says the keyring is still to be collected.
 
+        BOTH PHRASES (design PD1/PD6, build plan N5). A born-native identity's enc key comes from its separate 24-word
+        PQ seed. Given `pq_words`, they must not be the account's own (compared by key), must give the file's enc key
+        when there is a file, and, for a seated address, must give the PQ-seed key the identity's PUBLISHED principal
+        carries (`published(dep)`, read as the restored identity) — or the restore is undone; a published match is the
+        proof, so it stands without a grant. The identity is written born-native, with its PQ words in the vault.
+        Given the account words ALONE for an identity whose published principal carries a PQ-seed key, it is restored
+        for SIGNING and old content only (what is sealed to the account words' own key): it is written born-native
+        WITHOUT PQ words, no grant sealed to the PQ seed opens, and the answer says so (`pq_words_missing`). Giving the
+        PQ words later (a restore with both phrases) completes it in place.
+
         The network is asked BEFORE the identity lock is taken, so a slow chain never holds up a mint elsewhere.
         The words never leave this process except into the vault; no response and no log line carries them."""
         from content import operator_vault as ov
         from content.keywrap import ENC_DERIVATION
+
+        from . import pqnative
         if not _DEP_RE.match(dep or ""):
             raise JoinError("name the archive to restore on")
         phrase = _words_of(words)
         addr, enc_priv, enc_pub = _derive_from_words(phrase)
         n_words = len(phrase.split())   # 12 for an older identity, 24 for a mint since 2026-12-05
+        pq_phrase = _words_of(pq_words) if str(pq_words or "").strip() else None
         # the words pasted into the WRONG box would become a folder name, a URL and a refusal's text
-        mine = set(phrase.split())
+        mine = set(phrase.split()) | set((pq_phrase or "").split())
         for what, text in (("link", intake_url), ("label", label)):
             if len(mine & set(_words_of(text or "").split())) >= 2:
                 raise JoinError(f"the {what} box holds some of your words — they go only in the words box")
+        pq_ident = pq_entry = None
+        if pq_phrase is not None:
+            if len(pq_phrase.split()) != pqnative.PQ_WORDS:
+                raise JoinError(f"your PQ words are {pqnative.PQ_WORDS} words — that was {len(pq_phrase.split())}")
+            pq_ident = pqnative.pq_identity_for(pq_phrase)
+            if pq_ident is None:
+                raise JoinError("those are not 24 valid PQ words — a word is misspelt or out of order")
+            from substrateinterface import Keypair
+            pq_entry = pqnative.entry_for(pq_phrase, account_public=bytes(Keypair(ss58_address=addr).public_key),
+                                          enc_public_hex=pq_ident.x25519_public.hex())
+            if pq_entry is None:
+                raise JoinError("those PQ words are your account words: the PQ words are your OTHER 24-word phrase")
         from_file = bool((enc_private_hex or "").strip())
         if from_file:
             # THE FILE'S enc key, which for an older identity is not the one the words make
@@ -2076,10 +2365,19 @@ class JoinService:
                     serialization.Encoding.Raw, serialization.PublicFormat.Raw)
             except Exception:  # noqa: BLE001 — never echo key material
                 raise JoinError("the backup file's enc key is not a key — the file is damaged") from None
+            if pq_ident is not None and enc_priv != pq_ident.x25519_private:
+                raise JoinError("the backup file's enc key is not the one its PQ words make — the file is damaged")
         derived_enc = (not from_file) or _derive_from_words(phrase)[2] == enc_pub
+        if pq_ident is not None:
+            enc_priv, enc_pub, derived_enc = pq_ident.x25519_private, pq_ident.x25519_public, True
         jr = self._load()
         root = self._vault_root()
         if addr in self.held_addresses(dep):
+            held = self._held_missing_pq(dep, addr) if pq_phrase is not None else None
+            if held is not None:
+                # the PQ words given LATER, for an identity restored from its account words alone: completed in place
+                return self._give_pq_words(dep, held, addr, pq_phrase, pq_entry, collect=collect,
+                                           published=published)
             raise JoinError(f"{dep}: this room already holds {addr} — nothing to restore")
         self._vault_knows(root, addr, enc_pub.hex(), dep)
         endpoints, source = self._archive_endpoints(dep, intake_url, intake_name)
@@ -2104,88 +2402,141 @@ class JoinService:
             folder = ov.identity_dirname(label, addr)
         except ValueError as e:
             raise JoinError(f"that label cannot name an identity ({e})") from e
-        with self._identity_lock(dep):
-            # AGAIN, under the lock: nothing above held it
-            if addr in self.held_addresses(dep):
-                raise JoinError(f"{dep}: this room already holds {addr} — nothing to restore")
-            self._vault_knows(root, addr, enc_pub.hex(), dep)
-            try:
-                in_vault = ov.list_identities(root, dep) if dep in ov.list_deployments(root) else []
-            except (ov.VaultError, OSError):
-                in_vault = []
-            if folder.split("--")[0] in {h.split("--")[0] for h in list(self.identities(dep)) + list(in_vault)}:
-                raise JoinError(f"{dep}: an identity labelled {folder.split('--')[0]!r} is already here — give "
-                                "this one a label of its own")
-            if os.path.lexists(ov.identity_dir(root, dep, folder)):
-                raise JoinError(f"{dep}: the vault already has a folder {folder} on this archive — nothing was "
-                                "added; it needs a look by hand")
-            secrets = {"name": dep, "sr25519_address": addr, "sr25519_mnemonic": phrase,
-                       "enc_public_hex": enc_pub.hex(), "enc_private_hex": enc_priv.hex(),
-                       "profile": _with_device({}, label)}
-            if derived_enc:
-                secrets["enc_derivation"] = ENC_DERIVATION
-            del phrase, enc_priv
-            base = self.archive_dir(dep)
-            os.makedirs(base, mode=0o700, exist_ok=True)
-            staging = os.path.join(base, f".reusing-{_secrets.token_hex(4)}")
-            os.makedirs(staging, mode=0o700)
-            sink = jr.VaultSink(self._ns(dep, label, dep_dir=staging), dep)
-            from content.keyring import atomic_write_text
-            try:
-                vroot, ident = _call(sink, secrets)
-                del secrets
-                final = os.path.join(base, ident)
-                if not _IDENT_RE.match(ident) or os.path.lexists(final):
-                    raise JoinError(f"{dep}: the identity {ident!r} cannot be placed in the room — nothing was added")
-                jr.vcli.write_workspace_seat(staging, deployment=dep, identity=ident, address=addr, root=vroot)
-                when = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                ov.record_backup(vroot, dep, ident, kinds=ov.REQUIRED_BACKUP_KINDS,
-                                 fingerprint={"sr25519_address": addr, "enc_public_hex": enc_pub.hex()},
-                                 where=(f"the encrypted backup file (opened to restore this seat, {when})"
-                                        if from_file else
-                                        f"the {n_words} recovery words (typed in to restore this seat, {when})"))
-                if seated:
-                    pch = seat["principal_channel"]
-                    # the INTAKE's name for the archive, which an alias restore keeps (`archive_record` and the
-                    # machine confirmation send it to the intake, which knows the archive only under it)
-                    named = intake_name if (intake_name and intake_name != dep and intake_url
-                                            and parse_intake_url(intake_url)[1] == intake_name) else dep
-                    ov.write_state(vroot, dep, ident, "join-response.json", {
-                        "status": "accepted", "deployment": named, "principal_channel": pch, "keyring": [],
-                        "restored_from_words": True, **endpoints})
-                    if endpoints.get("genesis"):
-                        from content.book_id import book_uuid
-                        atomic_write_text(os.path.join(staging, "books.json"), json.dumps(
-                            {book_uuid(endpoints["genesis"], pch): {"channel": pch, "label": "principal book"}},
-                            indent=2), mode=0o600)
-                ov.write_state(vroot, dep, ident, "restored-from-words.json", {
-                    "address": addr, "at": when, "seated": seated, "principal_channel": seat["principal_channel"],
-                    "scribe": seat["scribe"], "endpoints_from": source, "from": "file" if from_file else "words"})
-                os.rename(staging, final)
-            except BaseException as e:
-                import shutil
-                shutil.rmtree(staging, ignore_errors=True)
-                sink.rollback()
-                if isinstance(e, ov.VaultError):
-                    raise JoinError(f"{dep}: the vault refused ({type(e).__name__}) — nothing was added") from None
-                if isinstance(e, SystemExit):
-                    raise JoinError(f"{dep}: the vault refused the identity — nothing was added") from None
-                if isinstance(e, OSError):
-                    raise JoinError(f"{dep}: {type(e).__name__}: {e.strerror or 'could not write'} — nothing was "
-                                    "added") from None
-                raise
+        when = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        base_secrets = {"name": dep, "sr25519_address": addr, "sr25519_mnemonic": phrase,
+                        "enc_public_hex": enc_pub.hex(), "enc_private_hex": enc_priv.hex(),
+                        "profile": _with_device({}, label)}
+        if pq_ident is not None:
+            base_secrets["enc_derivation"] = pqnative.PQ_LABEL
+            base_secrets["pq_native"] = {"since": pqnative.now_iso()}
+        elif derived_enc:
+            base_secrets["enc_derivation"] = ENC_DERIVATION
+        del enc_priv, pq_ident
+        placed: dict = {}
 
-        def undo(why: str):
+        def place(secrets: dict, *, account_only: bool = False) -> None:
+            """Write the identity (vault + room seat) under the identity lock; `placed` holds what to undo."""
+            with self._identity_lock(dep):
+                # AGAIN, under the lock: nothing above held it
+                if addr in self.held_addresses(dep):
+                    raise JoinError(f"{dep}: this room already holds {addr} — nothing to restore")
+                self._vault_knows(root, addr, enc_pub.hex(), dep)
+                try:
+                    in_vault = ov.list_identities(root, dep) if dep in ov.list_deployments(root) else []
+                except (ov.VaultError, OSError):
+                    in_vault = []
+                if folder.split("--")[0] in {h.split("--")[0] for h in list(self.identities(dep)) + list(in_vault)}:
+                    raise JoinError(f"{dep}: an identity labelled {folder.split('--')[0]!r} is already here — give "
+                                    "this one a label of its own")
+                if os.path.lexists(ov.identity_dir(root, dep, folder)):
+                    raise JoinError(f"{dep}: the vault already has a folder {folder} on this archive — nothing was "
+                                    "added; it needs a look by hand")
+                base = self.archive_dir(dep)
+                os.makedirs(base, mode=0o700, exist_ok=True)
+                staging = os.path.join(base, f".reusing-{_secrets.token_hex(4)}")
+                os.makedirs(staging, mode=0o700)
+                sink = jr.VaultSink(self._ns(dep, label, dep_dir=staging), dep)
+                from content.keyring import atomic_write_text
+                try:
+                    vroot, ident = _call(sink, dict(secrets), pq_words=pq_phrase)
+                    final = os.path.join(base, ident)
+                    if not _IDENT_RE.match(ident) or os.path.lexists(final):
+                        raise JoinError(f"{dep}: the identity {ident!r} cannot be placed in the room — nothing was added")
+                    jr.vcli.write_workspace_seat(staging, deployment=dep, identity=ident, address=addr, root=vroot)
+                    # THE ACK FOLLOWS WHAT WAS GIVEN: the PQ seed is covered only when its words were typed (or the file
+                    # carried them); account words alone back up the account seed and the key they make
+                    kinds = list(ov.REQUIRED_BACKUP_KINDS) + ([pqnative.PQ_SEED_KIND] if pq_phrase else [])
+                    what = (f"the {n_words} recovery words and the 24 PQ words" if pq_phrase
+                            else f"the {n_words} recovery words")
+                    ov.record_backup(vroot, dep, ident, kinds=kinds,
+                                     fingerprint={"sr25519_address": addr, "enc_public_hex": enc_pub.hex()},
+                                     where=(f"the encrypted backup file (opened to restore this seat, {when})"
+                                            if from_file else
+                                            f"{what} (typed in to restore this seat, {when})"))
+                    if seated:
+                        pch = seat["principal_channel"]
+                        # the INTAKE's name for the archive, which an alias restore keeps (`archive_record` and the
+                        # machine confirmation send it to the intake, which knows the archive only under it)
+                        named = intake_name if (intake_name and intake_name != dep and intake_url
+                                                and parse_intake_url(intake_url)[1] == intake_name) else dep
+                        ov.write_state(vroot, dep, ident, "join-response.json", {
+                            "status": "accepted", "deployment": named, "principal_channel": pch, "keyring": [],
+                            "restored_from_words": True, **endpoints})
+                        if endpoints.get("genesis"):
+                            from content.book_id import book_uuid
+                            atomic_write_text(os.path.join(staging, "books.json"), json.dumps(
+                                {book_uuid(endpoints["genesis"], pch): {"channel": pch, "label": "principal book"}},
+                                indent=2), mode=0o600)
+                    restored = {"address": addr, "at": when, "seated": seated,
+                                "principal_channel": seat["principal_channel"], "scribe": seat["scribe"],
+                                "endpoints_from": source, "from": "file" if from_file else "words"}
+                    if account_only:
+                        restored["pq_words"] = "missing"
+                    elif pq_phrase:
+                        restored["pq_words"] = "given"
+                    ov.write_state(vroot, dep, ident, "restored-from-words.json", restored)
+                    os.rename(staging, final)
+                except BaseException as e:
+                    import shutil
+                    shutil.rmtree(staging, ignore_errors=True)
+                    sink.rollback()
+                    if isinstance(e, ov.VaultError):
+                        raise JoinError(f"{dep}: the vault refused ({type(e).__name__}) — nothing was added") from None
+                    if isinstance(e, SystemExit):
+                        raise JoinError(f"{dep}: the vault refused the identity — nothing was added") from None
+                    if isinstance(e, OSError):
+                        raise JoinError(f"{dep}: {type(e).__name__}: {e.strerror or 'could not write'} — nothing was "
+                                        "added") from None
+                    raise
+                placed.update(ident=ident, sink=sink)
+
+        def teardown() -> None:
             with self._identity_lock(dep):
                 import shutil
-                shutil.rmtree(os.path.join(self.archive_dir(dep), ident), ignore_errors=True)
-                sink.rollback()
+                shutil.rmtree(os.path.join(self.archive_dir(dep), placed["ident"]), ignore_errors=True)
+                placed["sink"].rollback()
             if forget is not None:
                 try:
-                    forget(dep, ident)
+                    forget(dep, placed["ident"])
                 except Exception:  # noqa: BLE001 — a stale cache entry is not worth hiding the refusal for
                     pass
+
+        def undo(why: str):
+            teardown()
             raise JoinError(why)
+
+        place(base_secrets)
+        ident = placed["ident"]
+
+        # THE PUBLISHED KEY (N5), read as the restored identity: what its principal says its enc key is
+        principal = None
+        if seated and published is not None:
+            try:
+                with self.acting(dep, ident):
+                    principal = published(dep)
+            except BaseException as e:  # noqa: BLE001 — unknown is None; an interrupt undoes the write
+                if not isinstance(e, Exception):
+                    undo(f"{dep}: the restore was interrupted — nothing was added")
+                principal = None
+        pq_proven = account_only = False
+        if pq_phrase is not None and principal is not None:
+            pe = pqnative.published_pq_entry(principal)
+            if pe is None or str(pe.get("key") or "").lower() != pq_entry["key"] \
+                    or str(principal.get("enc_key") or "").lower() != enc_pub.hex():
+                undo(f"{dep}: these PQ words do not give the post-quantum key {addr}'s principal publishes — nothing "
+                     "was added. Check them against your paper: the PQ words are your second 24-word phrase.")
+            pq_proven = True
+        elif pq_phrase is None and pqnative.carries_pq_entry(principal):
+            # BORN-NATIVE, ACCOUNT WORDS ALONE: placed again, as born-native WITHOUT its PQ words — signing and the old
+            # content only. The marker is written when an identity is created, never added, so the first write goes.
+            teardown()
+            again = dict(base_secrets, pq_native={"since": pqnative.now_iso()})
+            if again.get("enc_derivation") == pqnative.PQ_LABEL:      # never: no PQ words were given
+                again.pop("enc_derivation")
+            place(again, account_only=True)
+            ident = placed["ident"]
+            account_only = True
+        del base_secrets
 
         # THE KEYRING, and with it the proof — before the identity becomes the active one, so a refusal can
         # still be undone as if nothing happened
@@ -2203,14 +2554,18 @@ class JoinService:
                            "note": str(e) if isinstance(e, JoinError) else f"{type(e).__name__} while collecting"}
             collected = rebuilt.get("collected") or []
             errs = rebuilt.get("errors") or {}
-            if not collected and errs and all("did not unwrap" in str(v) for v in errs.values()):
-                undo(f"{dep}: the grants in {addr}'s principal book are sealed to another enc key — nothing was "
-                     "added. Bring this seat back from its encrypted backup file, which carries that key.")
-            if not collected and not from_file:
-                undo(f"{dep}: no grant in {addr}'s principal book opened with the enc key these words make "
-                     f"({rebuilt.get('note') or 'none was found'}), so nothing proves they are this seat's whole "
-                     "identity — nothing was added. Restore from your encrypted backup file, or try again once "
-                     "your custodian has filed your grants.")
+            pq_hint = ("" if pq_phrase is not None else
+                       " If this identity was made with 24 PQ words too, give them as well: its grants are sealed to "
+                       "the key they make.")
+            if not (pq_proven or account_only):
+                if not collected and errs and all("did not unwrap" in str(v) for v in errs.values()):
+                    undo(f"{dep}: the grants in {addr}'s principal book are sealed to another enc key — nothing was "
+                         "added. Bring this seat back from its encrypted backup file, which carries that key." + pq_hint)
+                if not collected and not from_file:
+                    undo(f"{dep}: no grant in {addr}'s principal book opened with the enc key these words make "
+                         f"({rebuilt.get('note') or 'none was found'}), so nothing proves they are this seat's whole "
+                         "identity — nothing was added. Restore from your encrypted backup file, or try again once "
+                         "your custodian has filed your grants." + pq_hint)
         pin = _PIN.get()
         if pin is not None:
             pin[dep] = ident
@@ -2219,11 +2574,127 @@ class JoinService:
             self._write_active(dep, ident)
         except JoinError:
             switched = False
-        return {"identity": ident, "address": addr, "active": switched, "seated": seated,
-                "principal_channel": seat["principal_channel"], "scribe": seat["scribe"],
-                "endpoints_from": source, "from": "file" if from_file else "words",
+        out = {"identity": ident, "address": addr, "active": switched, "seated": seated,
+               "principal_channel": seat["principal_channel"], "scribe": seat["scribe"],
+               "endpoints_from": source, "from": "file" if from_file else "words",
+               "keyring": {k: rebuilt.get(k) for k in ("collected", "errors", "note")} if rebuilt else None,
+               "next": "keys" if seated else "deposit",
+               "born_native": pq_phrase is not None or account_only, "pq_words_missing": account_only}
+        if account_only:
+            out["note"] = pqnative.ACCOUNT_WORDS_ONLY
+        return out
+
+    def _held_missing_pq(self, dep: str, addr: str) -> Optional[str]:
+        """The identity this room holds for `addr` on `dep` when it is born-native and its PQ words are missing, else
+        None."""
+        for h in self.identities(dep):
+            try:
+                if self.address(dep, h) == addr and self.pq_words_missing(dep, h):
+                    return h
+            except JoinError:
+                continue
+        return None
+
+    def _give_pq_words(self, dep: str, ident: str, addr: str, pq_phrase: str, pq_entry: dict, *, collect=None,
+                       published=None) -> dict:
+        """Complete a born-native identity restored from its account words alone: its PQ words are checked against
+        the key its PUBLISHED principal carries (required: unreadable is a refusal, never a guess), then written to the
+        vault (0600), its enc key moves to the PQ-seed one, and the account words' own key is KEPT beside it for its
+        old content (design PD6). Then its keyring is collected again."""
+        from content import operator_vault as ov
+
+        from . import pqnative
+        if published is None:
+            raise JoinError(f"{dep}: the room cannot read {addr}'s published key here, so the PQ words cannot be checked")
+        principal = None
+        try:
+            with self.acting(dep, ident):
+                principal = published(dep)
+        except Exception:  # noqa: BLE001
+            principal = None
+        pe = pqnative.published_pq_entry(principal)
+        if principal is None or pe is None:
+            raise JoinError(f"{dep}: {addr}'s principal could not be read, so these PQ words cannot be checked against "
+                            "its published key — nothing was changed; try again where the archive is reachable")
+        if str(pe.get("key") or "").lower() != pq_entry["key"] \
+                or str(principal.get("enc_key") or "").lower() != pq_entry["key"][:64]:
+            raise JoinError(f"{dep}: these PQ words do not give the post-quantum key {addr}'s principal publishes — "
+                            "nothing was changed. The PQ words are your second 24-word phrase.")
+        ident_pq = pqnative.pq_identity_for(pq_phrase, pq_entry["key"][:64])
+        if ident_pq is None:
+            raise JoinError(f"{dep}: these PQ words do not give the published key — nothing was changed")
+        with self._identity_lock(dep):
+            folder = self.workspace(dep, ident)
+            seat = self._seat(folder)
+            if seat is None or self._pq_words_in(folder):
+                raise JoinError(f"{dep}: {ident} is not waiting for its PQ words — nothing was changed")
+            vroot, vident = seat["vault"], seat["identity"]
+            keys = ov.read_join_keys(vroot, dep, vident) or {}
+            if str(keys.get("sr25519_address") or "") != addr:
+                raise JoinError(f"{dep}: the vault's keys for {ident} are not {addr}'s — nothing was changed")
+            new = dict(keys, enc_public_hex=ident_pq.x25519_public.hex(), enc_private_hex=ident_pq.x25519_private.hex(),
+                       enc_derivation=pqnative.PQ_LABEL,
+                       # the retired key (PD6), KEPT in the vault: the room does not open grants with it today
+                       retired_enc_private_hex=keys.get("enc_private_hex"),
+                       retired_enc_derivation=keys.get("enc_derivation"))
+            rec_before = ov.read_identity(vroot, dep, vident) or {}
+            pq_path = os.path.join(ov.keys_dir(vroot, dep, vident), ov.PQ_WORDS_NAME)
+            pq_existed = os.path.lexists(pq_path)
+            step = "pq"
+            # ALL OR NOTHING: the PQ words, the keys, the record and the ack go together, or each step already taken is
+            # undone (the PQ words removed, the keys and the record put back), so a failure leaves the identity exactly
+            # as it was: still waiting for its PQ words, and a restore with both phrases can try again
+            try:
+                ov.write_pq_words(vroot, dep, vident, pq_phrase, for_address=addr)
+                step = "keys"
+                ov.write_join_keys(vroot, dep, vident, new)
+                step = "record"
+                rec = dict(rec_before)
+                rec["enc_public_hex"] = ident_pq.x25519_public.hex()
+                ov.write_identity(vroot, dep, vident, rec)
+                when = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                ov.record_backup(vroot, dep, vident, kinds=list(ov.REQUIRED_BACKUP_KINDS) + [pqnative.PQ_SEED_KIND],
+                                 fingerprint={"sr25519_address": addr, "enc_public_hex": ident_pq.x25519_public.hex()},
+                                 where=f"the recovery words and the 24 PQ words (typed in to restore this seat, {when})")
+                state = ov.read_state(vroot, dep, vident, "restored-from-words.json") or {}
+                ov.write_state(vroot, dep, vident, "restored-from-words.json", dict(state, pq_words="given"))
+            except BaseException as e:
+                if step == "pq" and not pq_existed:
+                    # a write that created the file and then failed leaves a partial one: it was not there before
+                    # (checked under this lock), so it goes, and a retry is not stuck on "already has PQ words"
+                    try:
+                        os.remove(pq_path)
+                    except OSError:
+                        pass
+                if step in ("keys", "record"):
+                    # each undo is tried on its own: one that fails must not stop the next (the PQ words go last,
+                    # so the identity reads as waiting for them, never as holding words its keys do not match)
+                    undo = ([lambda: ov.write_identity(vroot, dep, vident, rec_before)] if step == "record" else []) \
+                        + [lambda: ov.write_join_keys(vroot, dep, vident, keys), lambda: os.remove(pq_path)]
+                    for fn in undo:
+                        try:
+                            fn()
+                        except Exception:  # noqa: BLE001 — best effort; the refusal below is what the person sees
+                            pass
+                if isinstance(e, (ov.VaultError, OSError, ValueError)):
+                    raise JoinError(f"{dep}: the vault refused the PQ words ({type(e).__name__}) — nothing was "
+                                    "changed; the identity still waits for them") from None
+                raise
+            finally:
+                del new
+            del keys, ident_pq
+        rebuilt = None
+        if collect is not None:
+            try:
+                with self.acting(dep, ident):
+                    rebuilt = collect(dep) or {}
+            except Exception as e:  # noqa: BLE001 — the words are in; the keys can be collected again
+                rebuilt = {"collected": [], "errors": {},
+                           "note": str(e) if isinstance(e, JoinError) else f"{type(e).__name__} while collecting"}
+        return {"identity": ident, "address": addr, "pq_words": "given", "born_native": True,
+                "pq_words_missing": False,
                 "keyring": {k: rebuilt.get(k) for k in ("collected", "errors", "note")} if rebuilt else None,
-                "next": "keys" if seated else "deposit"}
+                "next": "keys"}
 
     @staticmethod
     def _vault_coords(ov, root: str, dep: str, identity: str, resp: dict) -> dict:
@@ -2240,7 +2711,7 @@ class JoinService:
             except ov.VaultError:
                 b = None
             if b:
-                coords[b] = {"channel": entry.get("channel"), "label": entry.get("book_label") or b}
+                coords[b] = {"channel": _channel_of(entry.get("channel")), "label": entry.get("book_label") or b}
         for b in ov.list_books(root, dep, identity):
             rec = ov.read_book(root, dep, identity, b) or {}
             prior = coords.get(b) or {}
@@ -2409,6 +2880,7 @@ class JoinService:
         # per-render read and a chain probe here would make every page load wait on a node.
         bind = self._read(dep, "principal-channel.json")
         signer = self._signer_kind(dep) if d else None
+        born = bool(d) and self.born_native(dep)
         state = {
             "deployment": dep,
             "identity": ident,
@@ -2421,7 +2893,15 @@ class JoinService:
             "enc_public": (keys or {}).get("enc_public_hex"),
             # A BROWSER-WALLET IDENTITY NEEDS NO BACKUP HERE (the operator, 2026-12-03): its chain key is the wallet's, backed
             # up there. Saving the room's encryption key as a file stays on offer, never asked for.
-            "backup_pending": bool(d) and signer != EXTENSION and jr.is_backup_pending(d),
+            # A BORN-NATIVE wallet identity is the exception (N5): the room holds its PQ seed, the only source of its
+            # enc key, so its backup is asked for and gates the join like any other born-native identity's.
+            "backup_pending": bool(d) and (signer != EXTENSION or born) and jr.is_backup_pending(d),
+            # BORN POST-QUANTUM NATIVE (design PD2, N5): its enc key comes from a separate 24-word PQ seed; its backup is
+            # BOTH phrases and the join request is not sent before it is recorded
+            "born_native": born,
+            "backup_pq_words_n": (24 if born and d and jr.is_backup_pending(d) else None),
+            "pq_words_missing": bool(d) and born and self.pq_words_missing(dep),
+            "pq_warning": None,
             # how many words the pending backup is (12 or 24) — the COUNT only, so a reloaded page can say it and ask
             # back positions across the whole phrase; the words themselves never leave the mint's answer
             "backup_words_n": self._backup_words_n(dep, d, signer, jr),
@@ -2465,6 +2945,9 @@ class JoinService:
                          if status == "accepted"
                          else "rejected")   # rejected/deferred/anything else: show the answer
         assert state["step"] in JOIN_STEPS, f"undeclared join step {state['step']!r} — see JOIN_STEPS"
+        if born and state["step"] == "deposit":
+            from . import pqnative
+            state["pq_warning"] = pqnative.PD6_WARNING      # PD6: said again before anything is sent
         return state
 
     # ------------------------------------------------------------------ steps
@@ -2579,20 +3062,40 @@ class JoinService:
         # from the vault the mint just wrote, checked to give back BOTH keys, and handed to the page that asked
         # for the mint — never logged, never written anywhere new, never returned by any other route. When they
         # do not give back the enc key, the page offers only the encrypted backup file, which carries both keys.
-        words, positions = None, None
+        #
+        # BORN POST-QUANTUM NATIVE (design PD1/PD2/PD6, build plan N5): the mint also made a SEPARATE 24-word PQ seed, and
+        # the enc key comes from it, not from the account words. Both phrases are the backup, so both go to this one
+        # response (the page shows them, each once, then asks some of each back), read from the vault the mint wrote
+        # and checked: the account words give the address, the PQ words give the enc key.
+        from . import pqnative
+        words, positions, pq_words, pq_positions = None, None, None, None
         try:
-            keys = self.keys(dep, ident) or {}
+            rec, keys = self._checked_keys(self.workspace(dep, ident))
+            keys = keys or {}
         except JoinError:
-            keys = {}           # the identity exists: a seat check failing here costs the words panel, not the mint
+            rec, keys = None, {}  # the identity exists: a seat check failing here costs the words panel, not the mint
+        born = pqnative.born_native(rec, keys)
         phrase = keys.get("sr25519_mnemonic") or ""
-        if phrase and _enc_from_words(phrase, keys.get("enc_public_hex")) \
+        if born:
+            pq_phrase = self._pq_words_in(self.workspace(dep, ident)) or ""
+            if phrase and pq_phrase and _address_from_words(phrase) == out["sr25519_address"] \
+                    and keys.get("enc_public_hex") == out["enc_public_hex"] \
+                    and pqnative.pq_identity_for(pq_phrase, out["enc_public_hex"]) is not None:
+                words, pq_words = phrase.split(), pq_phrase.split()
+                positions, pq_positions = _check_positions(len(words)), _check_positions(len(pq_words))
+            del pq_phrase
+        elif phrase and _enc_from_words(phrase, keys.get("enc_public_hex")) \
                 and keys.get("enc_public_hex") == out["enc_public_hex"]:
             words = phrase.split()
             positions = _check_positions(len(words))
         del keys, phrase
-        return {"address": out["sr25519_address"], "enc_public": out["enc_public_hex"],
-                "vault_copy": out.get("vault_copy"), "identity": ident, "label": name, "active": switched,
-                "words": words, "check_positions": positions, "backup": "words" if words else "file"}
+        res = {"address": out["sr25519_address"], "enc_public": out["enc_public_hex"],
+               "vault_copy": out.get("vault_copy"), "identity": ident, "label": name, "active": switched,
+               "words": words, "check_positions": positions, "backup": "words" if words else "file",
+               "born_native": born}
+        if born:
+            res.update(pq_words=pq_words, pq_check_positions=pq_positions, pq_warning=pqnative.PD6_WARNING)
+        return res
 
     @staticmethod
     def _repoint_pending_marker(jr, folder: str) -> None:
@@ -2638,43 +3141,179 @@ class JoinService:
             return None
         return n or None
 
-    def confirm_words(self, dep: str, checks: dict, identity: Optional[str] = None) -> dict:
+    def confirm_words(self, dep: str, checks: dict, identity: Optional[str] = None,
+                      pq_checks: Optional[dict] = None) -> dict:
         """The backup is the recovery words (12 or 24) on paper: the person types back `WORD_CHECKS` of them by position
         (`{position: word}`), the room compares them with the vault's words in this process, and only then is the
         ack recorded — the SAME `confirm_backup` record, covering both keys, saying the words were written down.
-        A word that does not match names its POSITION, never a word. An identity whose enc key is not derived
-        from its words is refused here: for it the words are half a backup, and the key file is the backup."""
+        A mismatch says only that the words do not match — never which position, never a word — and at most
+        `WORD_FAIL_LIMIT` wrong checks per key (its address) per `WORD_FAIL_WINDOW` are answered (`TooManyAttempts`). A
+        MACHINE or disposable AGENT identity is refused before its words are opened (`_no_seed_out`), with the seat
+        read once (`_checked_keys`). An identity whose enc key is not derived from its words is refused here: for it
+        the words are half a backup, and the key file is the backup.
+
+        A BORN-NATIVE identity (design PD6, build plan N5) has TWO phrases, and both are the backup: `pq_checks`
+        (`{position: word}` of its 24 PQ words) are checked too, with the same rules (`WORD_CHECKS` of them, one from
+        each half), against the vault's PQ words, which must give its enc key. A wallet identity has no account words
+        here: only its PQ words are checked. Every typed word is compared and the answer is still ONE bit."""
         import hmac
-        try:
-            picked = {int(k): str(v) for k, v in (checks or {}).items() if str(v).strip()}
-        except (TypeError, ValueError):
-            raise JoinError("each check is a word's number and the word") from None
-        if len(picked) < WORD_CHECKS:
-            raise JoinError(f"type {WORD_CHECKS} of your words, each beside its number")
-        keys = self.keys(dep, identity) or {}
-        phrase = keys.get("sr25519_mnemonic") or ""
-        if not phrase:
+
+        from . import pqnative
+
+        def numbered(raw) -> dict:
+            try:
+                return {int(k): str(v) for k, v in (raw or {}).items() if str(v).strip()}
+            except (TypeError, ValueError):
+                raise JoinError("each check is a word's number and the word") from None
+        picked, pq_picked = numbered(checks), numbered(pq_checks)
+        if identity is None:
+            identity = self.active_identity(dep)
+        if identity is None:
             raise JoinError(f"{dep}: no minted identity here — nothing to check the words against")
-        if not _enc_from_words(phrase, keys.get("enc_public_hex")):
-            raise JoinError("this identity's enc key was not made from its recovery words, so the words alone do not "
-                            "bring it back — save an encrypted backup file instead (it carries both keys)")
-        words = phrase.split()
-        n_words = len(words)
-        del keys, phrase
-        for pos in sorted(picked):
-            if not 1 <= pos <= len(words):
-                raise JoinError(f"there is no word {pos} — the words are numbered 1 to {len(words)}")
-            got = _words_of(picked[pos])
-            if not hmac.compare_digest(got.encode(), words[pos - 1].encode()):
-                raise JoinError(f"word {pos} is not the word you were shown — check what you wrote down")
+        folder = self.workspace(dep, identity)
+        rec, keys = self._checked_keys(folder, guard=lambda rec: self._no_seed_out(dep, rec))
+        keys = keys or {}
+        born = pqnative.born_native(rec, keys)
+        wallet = keys.get("signer") == EXTENSION
+        if born and not wallet and len(picked) < WORD_CHECKS:
+            raise JoinError(f"type {WORD_CHECKS} of your account words, each beside its number")
+        if not born and len(picked) < WORD_CHECKS:
+            raise JoinError(f"type {WORD_CHECKS} of your words, each beside its number")
+        if born and len(pq_picked) < WORD_CHECKS:
+            raise JoinError(f"type {WORD_CHECKS} of your 24 PQ words too, each beside its number — they are the other "
+                            "half of this identity's backup")
+        if born:
+            return self._confirm_both_phrases(dep, identity, folder, keys, picked, pq_picked, wallet)
+        # the throttle's bucket is the KEY being checked (its address), not the room folder: the same key seated in
+        # several archives, or one folder reached under two spellings, shares one count
+        addr = str(keys.get("sr25519_address") or "")
+        who = ("address", addr) if addr else (dep, identity)
+        # the slot is RESERVED before any slow work, under the lock: parallel checks cannot all pass a count that
+        # each of them reads before any adds to it. Only a mismatch keeps its slot; every other outcome frees it.
+        slot = self._word_fails_reserve(who, identity)
+        mismatch = False
+        try:
+            phrase = keys.get("sr25519_mnemonic") or ""
+            if not phrase:
+                raise JoinError(f"{dep}: no minted identity here — nothing to check the words against")
+            if not _enc_from_words(phrase, keys.get("enc_public_hex")):
+                raise JoinError("this identity's enc key was not made from its recovery words, so the words alone do "
+                                "not bring it back — save an encrypted backup file instead (it carries both keys)")
+            words = phrase.split()
+            n_words = len(words)
+            del keys, phrase
+            for pos in sorted(picked):
+                if not 1 <= pos <= len(words):
+                    raise JoinError(f"there is no word {pos} — the words are numbered 1 to {len(words)}")
+            # every typed word is compared, and the answer is one bit: which of them is wrong is never said
+            ok = True
+            for pos in sorted(picked):
+                ok &= hmac.compare_digest(_words_of(picked[pos]).encode(), words[pos - 1].encode())
+            del words
+            if not ok:
+                mismatch = True
+                raise JoinError(WORDS_DO_NOT_MATCH)
+        finally:
+            if not mismatch:
+                self._word_fails_release(who, slot)
         if n_words > FIRST_HALF and not any(p > FIRST_HALF for p in picked):
             raise JoinError(f"type at least one word numbered {FIRST_HALF + 1} to {n_words} — the second half of "
                             "your paper is part of the backup too")
-        del words
         when = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         return self.confirm_backup(
             dep, f"the {n_words} recovery words, written down (words {', '.join(map(str, sorted(picked)))} checked "
                  f"{when})", identity)
+
+    def _confirm_both_phrases(self, dep: str, identity: str, folder: str, keys: dict, picked: dict, pq_picked: dict,
+                              wallet: bool) -> dict:
+        """`confirm_words` for a born-native identity: the account words (none for a wallet identity) AND the PQ words,
+        compared in one pass, answered with one bit, throttled per key like any check."""
+        import hmac
+
+        from . import pqnative
+        addr = str(keys.get("sr25519_address") or "")
+        who = ("address", addr) if addr else (dep, identity)
+        slot = self._word_fails_reserve(who, identity)
+        mismatch = False
+        try:
+            phrase = "" if wallet else (keys.get("sr25519_mnemonic") or "")
+            if not wallet and (not phrase or _address_from_words(phrase) != addr):
+                raise JoinError(f"{dep}: no minted identity here — nothing to check the words against")
+            pq_phrase = self._pq_words_in(folder) or ""
+            if not pq_phrase or pqnative.pq_identity_for(pq_phrase, keys.get("enc_public_hex")) is None:
+                raise JoinError(f"{dep}: this identity's PQ words are not on this machine, or do not give its enc key — "
+                                "they cannot be checked here")
+            words, pq_words = phrase.split(), pq_phrase.split()
+            n_words = len(words)
+            del keys, phrase, pq_phrase
+            for got, have, what in ((picked, words, "word"), (pq_picked, pq_words, "PQ word")):
+                if not have:
+                    continue
+                for pos in sorted(got):
+                    if not 1 <= pos <= len(have):
+                        raise JoinError(f"there is no {what} {pos} — they are numbered 1 to {len(have)}")
+            ok = True
+            for got, have in ((picked if words else {}, words), (pq_picked, pq_words)):
+                for pos in sorted(got):
+                    ok &= hmac.compare_digest(_words_of(got[pos]).encode(), have[pos - 1].encode())
+            del words, pq_words
+            if not ok:
+                mismatch = True
+                raise JoinError(WORDS_DO_NOT_MATCH)
+        finally:
+            if not mismatch:
+                self._word_fails_release(who, slot)
+        for got, n, what in ((picked if not wallet else {}, n_words, "account word"), (pq_picked, 24, "PQ word")):
+            if got and n > FIRST_HALF and not any(p > FIRST_HALF for p in got):
+                raise JoinError(f"type at least one {what} numbered {FIRST_HALF + 1} to {n} — the second half of your "
+                                "paper is part of the backup too")
+        when = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        acct = "" if wallet else (f"the {n_words} account words (words {', '.join(map(str, sorted(picked)))}) and ")
+        return self.confirm_backup(
+            dep, f"{acct}the 24 PQ words (words {', '.join(map(str, sorted(pq_picked)))}), written down, checked {when}",
+            identity)
+
+    def _word_fails_recent(self, who: tuple) -> list:
+        cut = time.monotonic() - WORD_FAIL_WINDOW
+        fails = [t for t in self._word_fails.get(who, ()) if t > cut]
+        if fails:
+            self._word_fails[who] = fails
+        else:
+            self._word_fails.pop(who, None)
+        return fails
+
+    def _word_fails_reserve(self, who: tuple, identity: str) -> float:
+        """Take one slot in `who`'s window, or refuse (`TooManyAttempts`) when it is full — check and take under ONE
+        hold of the lock. The slot counts as a wrong check until `_word_fails_release` gives it back."""
+        with self._word_fail_lock:
+            fails = self._word_fails_recent(who)
+            if len(fails) >= WORD_FAIL_LIMIT:
+                raise TooManyAttempts(f"too many words that did not match for {identity} — wait "
+                                      f"{int(WORD_FAIL_WINDOW // 60)} minutes, then check what you wrote down")
+            slot = time.monotonic()
+            self._word_fails[who] = fails + [slot]
+            return slot
+
+    def _word_fails_release(self, who: tuple, slot: float) -> None:
+        """Give back a reserved slot: the check it held did not end in a mismatch."""
+        with self._word_fail_lock:
+            fails = self._word_fails.get(who) or []
+            try:
+                fails.remove(slot)
+            except ValueError:
+                pass
+            if not fails:
+                self._word_fails.pop(who, None)
+
+    def _no_seed_out(self, dep: str, rec) -> None:
+        """The guard in front of handing out or checking an identity's words: a MACHINE identity has none to back
+        up, and a disposable AGENT's seed is never handed out — nor confirmed word by word, which would leak it."""
+        if self._machine_record(rec):
+            raise JoinError(f"{dep}: this is this machine's own identity — it has no recovery words or backup file; "
+                            "it is retired with the machine")
+        if agent_seed_withheld(rec):
+            raise JoinError(f"{dep}: this is a disposable agent's identity — its seed is never backed up or handed "
+                            "out; if it is lost, make a new agent")
 
     def backup_material(self, dep: str, identity: Optional[str] = None) -> dict:
         """The identity's keys, for the page to ENCRYPT into a backup file with a password the server never sees.
@@ -2682,20 +3321,31 @@ class JoinService:
         `no-store`, nothing here is logged, and the file is made, sealed and saved in the browser."""
         if identity is None:
             identity = self.active_identity(dep)
-        if identity and self._is_machine(dep, identity):
-            raise JoinError(f"{dep}: this is this machine's own identity — it has no recovery words or backup file; "
-                            "it is retired with the machine")
-        if identity and agent_seed_withheld(self._vault_record(dep, identity)):
-            raise JoinError(f"{dep}: this is a disposable agent's identity — its seed is never backed up or handed "
-                            "out; if it is lost, make a new agent")
-        keys = self.keys(dep, identity) or {}
+        if identity is None:
+            raise JoinError(f"{dep}: no minted identity here — nothing to back up")
+        # FAIL CLOSED: a seat whose record does not read is refused here, before any key is opened; and the keys are
+        # opened from the SAME seat read the guard checked (`_checked_keys`)
+        from . import pqnative
+        folder = self.workspace(dep, identity)
+        rec, keys = self._checked_keys(folder, guard=lambda rec: self._no_seed_out(dep, rec))
+        keys = keys or {}
+        # A BORN-NATIVE identity's file carries its 24 PQ words too (N5): they are the only source of its enc key, and a
+        # file without them would record a `pq_seed` backup that backs nothing up
+        pq = {}
+        if pqnative.born_native(rec, keys):
+            words = self._pq_words_in(folder)
+            if not words or pqnative.pq_identity_for(words, keys.get("enc_public_hex")) is None:
+                raise JoinError(f"{dep}: this identity's PQ words are not on this machine, or do not give its enc key — "
+                                "a backup file without them would not bring it back")
+            pq = {"pq_mnemonic": words, "born_native": True}
+            del words
         if keys.get("signer") == EXTENSION and keys.get("enc_private_hex"):
-            # the chain key is the extension's to back up; what the room holds is the encryption key
+            # the chain key is the extension's to back up; what the room holds is the encryption key (and its PQ seed)
             ident = identity or self.active_identity(dep) or ""
             return {"archive": dep, "label": ident.split("--")[0], "identity": ident,
                     "address": keys.get("sr25519_address"), "enc_public_hex": keys.get("enc_public_hex"),
                     "sr25519_mnemonic": None, "enc_private_hex": keys["enc_private_hex"],
-                    "words_restore": False, "signer": EXTENSION}
+                    "words_restore": False, "signer": EXTENSION, **pq}
         if not keys.get("sr25519_mnemonic") or not keys.get("enc_private_hex"):
             raise JoinError(f"{dep}: no minted identity here — nothing to back up")
         pub = self.public(dep, identity) or {}
@@ -2705,13 +3355,18 @@ class JoinService:
         return {"archive": dep, "label": ident.split("--")[0], "identity": ident,
                 "address": keys.get("sr25519_address"), "enc_public_hex": keys.get("enc_public_hex"),
                 "sr25519_mnemonic": keys["sr25519_mnemonic"], "enc_private_hex": keys["enc_private_hex"],
-                "words_restore": _enc_from_words(keys["sr25519_mnemonic"], keys.get("enc_public_hex"))}
+                "words_restore": bool(pq) or _enc_from_words(keys["sr25519_mnemonic"], keys.get("enc_public_hex")),
+                **pq}
 
     def confirm_file(self, dep: str, filename: str, address: str, enc_public_hex: str,
-                     identity: Optional[str] = None) -> dict:
+                     identity: Optional[str] = None, pq_words: bool = False) -> dict:
         """The encrypted backup file was saved: the page sends the file's PUBLIC fingerprint and the name it was
         saved under — never the password, never the file. The fingerprint must be this seat's (an old file of
-        another seat backs up nothing here), then the SAME backup ack is recorded."""
+        another seat backs up nothing here), then the SAME backup ack is recorded.
+
+        THE ACK FOLLOWS WHAT WAS BACKED UP (N5): a born-native identity's ack covers its PQ seed, so the page must say
+        the file carries the PQ words (`pq_words`, the format's `pq` flag, set only when the file opened again to
+        them). A file that does not (an older page, an older file) is refused here and records nothing."""
         name = os.path.basename(str(filename or "").replace("\\", "/")).strip()[:160]
         if not name:
             raise JoinError("name the file the backup was saved as")
@@ -2721,6 +3376,10 @@ class JoinService:
         if address != pub["sr25519_address"] or (pub.get("enc_public_hex") and
                                                    enc_public_hex != pub["enc_public_hex"]):
             raise JoinError("that backup file is not this identity's — make a new one here")
+        if self.born_native(dep, identity) and not pq_words:
+            raise JoinError("this backup file does not carry your 24 PQ words, so it is not a backup of this identity "
+                            "(its enc key comes from them) — nothing was recorded; reload the page and save the file "
+                            "again")
         when = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         return self.confirm_backup(dep, f"an encrypted backup file ({name}), saved {when}", identity)
 
@@ -2748,7 +3407,9 @@ class JoinService:
             label = ""
         label = label or os.path.basename(folder).split("--")[0]
         secrets = _call(jr._read_secrets, folder)
-        _call(jr.vault_record_mint, self._ns(dep, label, dep_dir=folder), dep, secrets)
+        # a born-native legacy folder's PQ words go with it (the vault would otherwise hold a marker and no seed)
+        _call(jr.vault_record_mint, self._ns(dep, label, dep_dir=folder), dep, secrets,
+              pq_words=self._pq_words_in(folder))
 
     # ------------------------------------------------------------------ the archive's name
 
@@ -2860,6 +3521,7 @@ class JoinService:
         # minutes each); the identity lock is room-wide, so holding it through that wait would hang every other
         # archive's register, mint and key collection. The packet needs only public facts and the intake's answer;
         # the lock below covers what must not race — the address re-check, the send and the receipt.
+        self._backup_before_send(dep)          # a born-native identity: no signature is asked for before the backup
         signed = None
         if (self.keys(dep) or {}).get("signer") == EXTENSION and self.address(dep):
             jr0 = self._load()
@@ -2880,6 +3542,10 @@ class JoinService:
             # operator's to carry: a key lost before it is backed up loses the seat, and no custodian can
             # restore it. So the deposit REPORTS the outstanding ack rather than refusing it, and the page
             # keeps the confirm form in front of them until it is done.
+            # ...EXCEPT FOR A BORN-NATIVE IDENTITY (design PD6, build plan N5). Its PQ seed is the only source of its enc
+            # key and has no recovery at all, so nothing is sent until the person has confirmed an off-machine copy of
+            # BOTH phrases. Checked again here, under the lock, for the identity acting now.
+            self._backup_before_send(dep)
             wallet = (self.keys(dep) or {}).get("signer") == EXTENSION
             pending = not wallet and bool(jr.is_backup_pending(d))     # a wallet identity needs no backup here
             if wallet:
@@ -2899,6 +3565,88 @@ class JoinService:
                     "you record a backup and this seat cannot be recovered, by you or by "
                     "your custodian. Write down your recovery words, or save an encrypted backup file, above.")
             return receipt
+
+    def _backup_before_send(self, dep: str) -> None:
+        """The backup gate of a born-native identity (PQ13): refuse to send anything until its backup is RECORDED.
+
+        Recorded means an ack in the vault record that covers what this identity's backup must cover (the account
+        seed, the enc key and the PQ seed; a wallet identity's chain key is the wallet's, so its ack covers the enc key
+        and the PQ seed), AND no pending marker. The marker alone is not the gate: a deleted marker opens nothing.
+
+        The identities with no human take no gate here and record NO backup (build plan N5): a HEADLESS machine (its
+        workspace carries the headless mark, written before its deposit; it printed both phrases once to its owner's
+        console), a disposable agent and a machine identity. None of them is ever counted as backed up."""
+        from . import pqnative
+        jr = self._load()
+        d = self.workspace(dep)
+        rec, keys = self._checked_keys(d)
+        if not pqnative.born_native(rec, keys):
+            return
+        if isinstance(rec, dict) and isinstance(rec.get(HEADLESS_FIELD), dict):
+            # the headless machine path: no browser gate, and no backup recorded. Bound to the VAULT RECORD, written by
+            # `mark_headless` on a fresh mint only: a bare `headless.json` in the room folder opens nothing
+            return
+        if isinstance(rec, dict):
+            from content import operator_vault as ov
+            if ov.is_disposable_agent(rec) or self._machine_record(rec):
+                return
+        if not jr.is_backup_pending(d) and self._born_native_backed_up(rec, keys, d):
+            return
+        raise JoinError("back up this identity first: nothing is sent before you have confirmed an off-machine copy "
+                        "of BOTH your account words and your 24 PQ words (or saved the encrypted backup file, which "
+                        "carries both). " + pqnative.PD6_WARNING)
+
+    def mark_headless(self, dep: str, nickname: str) -> None:
+        """Record that the ACTIVE identity is a headless machine's (`readingroom join --headless`, build plan N5): in its
+        vault record (`headless: {since, nickname}`), which is what lets its join request past the born-native backup
+        gate with no backup recorded, and in the room folder (`headless.json`, which the actants code reads). Only a
+        FRESH mint can be marked: seated in the vault, its backup still pending and never recorded, nothing sent."""
+        from content import operator_vault as ov
+        from content.keyring import atomic_write_text
+        jr = self._load()
+        with self._identity_lock(dep):
+            d = self.workspace(dep)
+            seat = self._seat(d)
+            if seat is None:
+                raise JoinError(f"{dep}: only an identity seated in the operator vault can be marked headless")
+            rec = ov.read_identity(seat["vault"], dep, seat["identity"]) or {}
+            if rec.get("backed_up") or not jr.is_backup_pending(d) \
+                    or os.path.exists(os.path.join(d, jr.RECEIPT_NAME)) or self._read(dep, "intake-receipt.json"):
+                raise JoinError(f"{dep}: only a fresh mint, never backed up and never sent, is marked headless")
+            if not isinstance(rec.get(HEADLESS_FIELD), dict):
+                rec[HEADLESS_FIELD] = {"since": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                       "nickname": str(nickname or "")[:64]}
+                ov.write_identity(seat["vault"], dep, seat["identity"], rec)
+            atomic_write_text(os.path.join(d, HEADLESS_MARK_NAME),
+                              json.dumps({"headless": True, "nickname": nickname}), mode=0o600)
+
+    def _born_native_backed_up(self, rec, keys: dict, folder: str) -> bool:
+        """A recorded ack, for THESE keys, covering a born-native identity's backup: in the vault record, or (a legacy
+        folder with no record) in the workspace's own ack file."""
+        from content import operator_vault as ov
+
+        from . import pqnative
+        wallet = (keys or {}).get("signer") == EXTENSION
+        need = {"x25519_enc_key", pqnative.PQ_SEED_KIND} | (set() if wallet else {"sr25519_seed"})
+        if isinstance(rec, dict):
+            acks = rec.get("backed_up") or []
+        else:
+            acks = [self._load().last_workspace_ack(folder) or {}]
+        for ack in acks if isinstance(acks, list) else []:
+            if not isinstance(ack, dict):
+                continue
+            kinds = {str(k) for k in (ack.get("kinds") or ())}
+            fp = ack.get("fingerprint") or {}
+            try:
+                where = str(ov._ack_where(ack) or "").strip()
+            except (AttributeError, TypeError, ValueError):
+                where = ""
+            if not need.issubset(kinds) or not where or NO_BACKUP_NOTE in where:
+                continue
+            if isinstance(fp, dict) and fp.get("enc_public_hex") and fp["enc_public_hex"] != keys.get("enc_public_hex"):
+                continue
+            return True
+        return False
 
     def _discover_checked(self, jr, dep: str, intake_url: str, deployment: Optional[str]) -> dict:
         """The intake's answer, with the archive's name checked against the link's and the local one."""
@@ -2931,9 +3679,12 @@ class JoinService:
             name = disco["deployment"]
             signer = self.chain_signer(dep, what=f"Ask to join {name}: prove you hold this identity")
             address = ss58_encode(ss58_decode(keys["sr25519_address"]), ss58_format=int(disco.get("ss58_format", 42)))
+            # a born-native wallet identity (N5): the PQ-seed hybrid entry rides in Packet 1 under the signed 1.2.0
+            # claim; FAIL CLOSED, never a 1.1.0 packet for it
+            enc_keys = self._wallet_packet_enc_keys(dep, keys)
             packet = build_join_request(name, address, keys["enc_public_hex"],
                                         created_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                        profile={})
+                                        profile={}, enc_keys=enc_keys)
         except (KeyError, TypeError, ValueError) as e:
             raise JoinError(f"{dep}: the request to join could not be built ({type(e).__name__}: {e})") from e
         try:
@@ -2942,6 +3693,21 @@ class JoinService:
             raise JoinError(f"{dep}: the request to join was not sent — {e}") from e
         packet["_signed_for"] = keys["sr25519_address"]          # dropped before sending; re-checked under the lock
         return packet
+
+    def _wallet_packet_enc_keys(self, dep: str, keys: dict) -> Optional[list]:
+        """Packet 1's `enc_keys` for a wallet identity: the ONE PQ-seed entry for a born-native one, None otherwise."""
+        from . import pqnative
+        if not pqnative.pq_derived(keys):
+            return None
+        from substrateinterface.utils.ss58 import ss58_decode
+        words = self._pq_words_in(self.workspace(dep))
+        entry = pqnative.entry_for(words or "", account_public=bytes.fromhex(ss58_decode(keys["sr25519_address"])),
+                                   enc_public_hex=keys["enc_public_hex"]) if words else None
+        del words
+        if entry is None:
+            raise JoinError(f"{dep}: this identity's enc key comes from its PQ seed, and its PQ words are missing or do "
+                            "not give it; refusing to send a join request without its post-quantum key")
+        return [entry]
 
     def _extension_send(self, jr, dep: str, folder: str, intake_url: str, disco: dict, packet: dict, *,
                         invite: Optional[str] = None) -> dict:
@@ -2987,6 +3753,7 @@ class JoinService:
         answered = os.path.exists(resp)
         if answered:
             self._check_answer(dep, d, resp)
+            self._refuse_v1_answer(dep, resp)
             os.chmod(resp, 0o600)   # Packet 2 can carry relay_token — a bearer capability
             self._file_packet2_in_vault(dep, d, resp)
         st = self.state(dep)
@@ -3040,6 +3807,34 @@ class JoinService:
             os.replace(path, path + ".refused")
             raise JoinError(f"the custodian's answer is for {got!r}, not {asked!r} — it was set aside as "
                             "join-response.json.refused and not used; ask your custodian")
+
+    def _refuse_v1_packet2(self, dep: str, resp) -> None:
+        """FAIL CLOSED (design PD1, build plan N5): a born-native identity refuses a Packet 2 whose keyring entries are not
+        all sealed v2 (`scheme`). A v1 seal went to the X25519 half alone, which PD1 forbids for a PQ-seed recipient."""
+        from . import pqnative
+        if not self.born_native(dep):
+            return
+        bad = pqnative.v1_keyring_entries(resp)
+        if bad:
+            raise JoinError(pqnative.V1_PACKET2.format(n=len(bad), books=", ".join(bad[:5])))
+
+    def _refuse_v1_answer(self, dep: str, path: str) -> None:
+        """`_refuse_v1_packet2` on the answer a poll just collected. A refused answer is NOT stored: the file the
+        poll wrote is removed (it carries a relay token and sealed keys, and none of it may be used), nothing goes to
+        the vault, and the refusal is what the page shows."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                answer = json.load(f)
+        except (OSError, ValueError):
+            answer = None
+        try:
+            self._refuse_v1_packet2(dep, answer if isinstance(answer, dict) else {"keyring": "?"})
+        except JoinError:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise
 
     def _file_packet2_in_vault(self, dep: str, folder: str, path: str) -> None:
         """A SEATED identity's Packet 2 belongs to the vault: written to its `state/` (the vault moves the relay
@@ -3239,9 +4034,11 @@ class JoinService:
         keys = self.keys(dep)
         if not keys:
             raise JoinError("no minted identity in this workspace")
+        del keys
+        self._refuse_v1_packet2(dep, resp)        # FAIL CLOSED for a born-native identity (design PD1, N5)
+        private = self.reader_private(dep)        # the PQ-seed bundle for a born-native identity, else as before
         try:
-            from content.recipient_keys import recipient_private
-            unwrapped = _call(unwrap_join_keyring, resp, recipient_private(keys))   # hybrid key when derivable (v1 + v2 entries)
+            unwrapped = _call(unwrap_join_keyring, resp, private)   # v1 + v2 entries
         except Exception as e:  # KeyUnwrapError: a tampered/mis-sealed entry is a refusal
             raise JoinError(f"keyring unwrap failed: {e}") from e
         if not unwrapped:
@@ -3273,7 +4070,7 @@ class JoinService:
                 # FIELD-wise merge: a re-join entry that omits a field never erases a
                 # previously good coordinate
                 prior = coords.get(b) or {}
-                ch = entry.get("channel")
+                ch = _channel_of(entry.get("channel"))
                 coords[b] = {"channel": ch if ch is not None else prior.get("channel"),
                              "label": entry.get("book_label") or prior.get("label") or implied.get(b) or b}
                 if coords[b]["label"] == b and b in implied:   # a bare uuid is no label; the invite names it

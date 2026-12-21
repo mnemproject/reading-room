@@ -281,7 +281,6 @@
       loadBooks();
     });
   }
-  if (window.rrMnembyteOffer && $('dr-mnembyte-offer')) window.rrMnembyteOffer.load($('dr-mnembyte-offer'), 'save');
   $('dr-conn-arch').addEventListener('change', loadBooks);
   $('dr-conn-book').addEventListener('change', showUri);
   $('dr-conn-form').elements.sub.addEventListener('input', showUri);

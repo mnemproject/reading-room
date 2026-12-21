@@ -89,6 +89,12 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
+& (Join-Path $PSScriptRoot ".venv\Scripts\readingroom.exe") --help | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "readingroom.exe does not start. Send this output to whoever shared the Reading Room with you." -ForegroundColor Red
+    exit 1
+}
+
 & (Join-Path $PSScriptRoot ".venv\Scripts\readingroom.exe") build-check   # one line about this build's age; never fails the setup
 $global:LASTEXITCODE = 0
 

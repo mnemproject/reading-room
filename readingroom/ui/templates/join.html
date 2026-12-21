@@ -46,6 +46,10 @@ before anything is done. Your keys never leave this computer; the custodian revi
           <div id="restore-words">
             <textarea name="words" rows="3" class="mono" spellcheck="false" autocapitalize="off"
                       placeholder="your recovery words, in order — 12 or 24"></textarea>
+            <!-- N5: an identity made since post-quantum keys has a second phrase. Without it, signing comes back and the
+                 grants sealed to the PQ-seed key stay closed until it is given. -->
+            <textarea name="pq_words" rows="3" class="mono" spellcheck="false" autocapitalize="off"
+                      placeholder="your 24 PQ words, in order, if your identity has them (the second phrase)"></textarea>
           </div>
           <div id="restore-file" hidden>
             <input type="file" name="file" accept=".json,application/json">
@@ -191,9 +195,14 @@ before anything is done. Your keys never leave this computer; the custodian revi
            screen proves nothing. The words exist on this page only between the mint and the check: in one browser
            variable, never stored, never sent anywhere, never shown again. -->
       <div id="words-once" hidden>
-        <p class="sub">These <span class="words-n"></span> words are your identity — your address and your encryption key both come
+        <p class="sub" id="words-what">These <span class="words-n"></span> words are your identity — your address and your encryption key both come
           from them. <strong>Write them down, in order, on paper.</strong> They are shown this once. Anyone
           who has them can act as you; lose them and nobody — not even your custodian — can restore this seat.</p>
+        <!-- BORN POST-QUANTUM NATIVE (N5): these are the ACCOUNT words (address and signature); the encryption key comes
+             from the second phrase, the 24 PQ words, shown on the next page. -->
+        <p class="sub" id="words-what-pq" hidden>These <span class="words-n"></span> words are your <strong>account words</strong>:
+          your address and your signature come from them. <strong>Write them down, in order, on paper.</strong> They are shown
+          this once. Your encryption key comes from a second phrase, your <strong>24 PQ words</strong>, shown next.</p>
         <p class="sub danger-note"><strong>Paper only.</strong> Do not take a screenshot or a photo of these words, and do
           not paste or type them into a chat, an email, a note app or a password field anywhere. A copy anywhere but your
           paper is a copy someone else can read.</p>
@@ -205,10 +214,23 @@ before anything is done. Your keys never leave this computer; the custodian revi
         <ol id="words-list" class="mono words-grid"></ol>
         <button type="button" id="words-written">I've written them down</button>
       </div>
+      <!-- THE SECOND PHRASE (design PD6, build plan N5): the 24 PQ words, shown once, after the account words and on their own
+           page, under the warning. They live in the same page variable as the account words and nowhere else. -->
+      <div id="pq-once" hidden>
+        <p class="sub danger-note" id="pq-warning"></p>
+        <p class="sub">These are your <strong>24 PQ words</strong>, a second phrase, not the words you just wrote down. Your
+          encryption key comes from them alone. <strong>Write them on the same paper, under the heading “PQ words”, in
+          order.</strong> They are shown this once.</p>
+        <ol id="pq-list" class="mono words-grid"></ol>
+        <button type="button" id="pq-written">I've written them down</button>
+        <button type="button" id="pq-back" class="secondary">Show the account words again</button>
+      </div>
       <div id="words-check" hidden>
         <p class="sub" id="words-ask">The words are hidden now. From your paper, type these words, to show the backup works:</p>
         <form id="words-form" autocomplete="off">
           <div id="words-checks"></div>
+          <p class="sub" id="pq-ask" hidden>And these of your 24 PQ words:</p>
+          <div id="pq-checks" hidden></div>
           <button>Check my words</button>
           <button type="button" id="words-back" class="secondary" hidden>Show the words again</button>
         </form>
@@ -251,6 +273,8 @@ before anything is done. Your keys never leave this computer; the custodian revi
 
     <div id="step-deposit" hidden>
       <h2>Send the join request</h2>
+      <!-- PD6: the warning again, before anything is sent, for a born-post-quantum-native identity (N5) -->
+      <p class="sub danger-note" id="pq-warning-again" hidden></p>
       <p class="sub">The intake URL, or the invite link the custodian sent you — it already carries the
         archive name and the invite token when it has them.</p>
       <form id="deposit-form">

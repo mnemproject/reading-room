@@ -24,7 +24,7 @@ def schema_names() -> list[str]:
 
 def load_schema(name: str) -> dict:
     if name not in _cache:
-        path = os.path.join(SCHEMA_DIR, name + _SUFFIX)
+        path = os.path.join(SCHEMA_DIR, name + _SUFFIX)  # ship-closure: optional (a schema in this package's own schema folder, named by the caller)
         if not os.path.exists(path):
             raise KeyError(f"unknown schema {name!r}; have {schema_names()}")
         with open(path, encoding="utf-8") as f:

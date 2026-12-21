@@ -120,7 +120,8 @@
         b.type = 'button';
         b.appendChild(node('span', 'id-label', v.label));
         b.appendChild(node('span', 'id-meta mono', shortAddr(v.address) +
-          (v.status !== 'active' ? ' · ' + v.status : '') + (v.backed_up ? '' : ' · not backed up')));
+          (v.status !== 'active' ? ' · ' + v.status : '') +
+          (v.kind === 'agent' ? ' · agent (disposable, no backup by design)' : v.backed_up ? '' : ' · not backed up')));
         b.title = 'add ' + v.identity + ' to this room and act as it';
         b.addEventListener('click', function () {
           b.disabled = true;

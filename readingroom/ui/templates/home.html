@@ -38,9 +38,6 @@
   </div>
   <div id="holdings-archived" class="ns-archived" hidden></div>
   <div id="holdings-active">
-  <!-- "TRY MNEMBYTE" (hosting design §1a): drawn only when the holdings say the person writes in no namespace
-       (`mnembyte_offer` in the holdings answer); opens mnembyte.net in a new tab, never makes an account -->
-  <div id="mnembyte-offer" hidden></div>
   <!-- "YOUR FOLDER" (Archivist setup plan §3A.6): the person's one namespace under parann/<archive>/, linked, with "Upload here"
        when it has one book to write in; "being made" only when an invite named it; nothing otherwise (`your_folder`) -->
   <div id="your-folder" hidden></div>
@@ -200,7 +197,6 @@
 <script src="{{ static('archived.js') }}"></script>
 <script src="{{ static('star.js') }}"></script>
 <script src="{{ static('services.js') }}"></script>
-<script src="{{ static('mnembyte_offer.js') }}"></script>
 <script src="{{ static('your_folder.js') }}"></script>
 <script src="{{ static('home.js') }}"></script>
 {% endblock %}
