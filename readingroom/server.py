@@ -536,6 +536,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                published=lambda archive: browse_svc.published_principal(archive))
     from .identities_api import mount_identities
     mount_identities(app, join_svc, book_svc)
+    from .pq_status_api import mount_pq_status
+    mount_pq_status(app, join_svc, book_svc, browse_svc)
     # YOUR ARCHIVE'S SERVICES (A6): an archive that runs on this machine, through the arann CLI the room is set up with
     from .arann import ArannService
     from .arann_api import mount_arann
