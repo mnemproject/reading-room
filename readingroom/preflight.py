@@ -84,6 +84,17 @@ def _tool(name: str) -> tuple:
     return (YES, first[:70]) if r.returncode == 0 else (WARN, f"{path} exited {r.returncode}")
 
 
+def _tls() -> tuple:
+    """Whether this Python offers the hybrid key exchange (readingroom/tlsgroup.py). Never required: without it
+    every connection works, with a classical key exchange. No network: the hello is made and not sent."""
+    from . import tlsgroup
+    try:
+        ok, words = tlsgroup.here_line()
+    except Exception as e:  # noqa: BLE001
+        return WARN, f"could not read ({type(e).__name__}: {e})"
+    return (YES, words) if ok else (WARN, words)
+
+
 def _root() -> tuple:
     from . import archivist
     try:
@@ -116,6 +127,7 @@ def checks() -> list:
     for t in ("ffmpeg", "ffprobe"):
         rows.append((t, *_tool(t), False))
     rows.append(("ipfs (kubo)", *_kubo(), False))
+    rows.append(("post-quantum TLS", *_tls(), False))
     return rows
 
 

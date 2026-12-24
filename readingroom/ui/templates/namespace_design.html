@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}Design folders{% endblock %}
+{% block content %}
+<!-- THE NAMESPACE DESIGNER (readingroom/namespace_design.py): the archive's folders, drawn as a draft on this machine and
+     sent as ONE request. Nothing here is signed or filed until the one confirm on the preview sheet. -->
+<nav class="mono nd-crumbs" aria-label="Path"><a href="/">home</a> › <a id="nd-back"></a> › design</nav>
+<h1>Design folders</h1>
+<p class="sub">Arrange folders, books and people here. It is a draft on this machine: nothing changes in the archive until you
+  look at the preview and send it, and your custodian approves it.</p>
+<p id="nd-real" class="note" hidden>Looking for the folder called <span class="mono">/design</span>? <a id="nd-real-link">Open it</a>.</p>
+<p id="nd-say" class="note" role="status" aria-live="polite"></p>
+
+<section id="nd-start" hidden>
+  <div id="nd-list-wrap" hidden><h3>Your designs</h3><ul id="nd-list" class="nd-list"></ul></div>
+  <h3>Start a new design</h3>
+  <p class="note">Choose the folder it starts from. You can change that folder and everything in it.</p>
+  <p id="nd-bases-note" class="nd-warn" hidden></p>
+  <ul id="nd-bases" class="nd-list"></ul>
+</section>
+
+<section id="nd-editor" hidden>
+  <div class="nd-head">
+    <label>Title <input id="nd-title" maxlength="240"></label>
+    <label>Note for your custodian <textarea id="nd-note" rows="1" maxlength="4000" placeholder="optional"></textarea></label>
+  </div>
+  <div class="nd-bar" role="toolbar" aria-label="Design">
+    <button type="button" id="nd-undo" class="secondary">Undo</button>
+    <button type="button" id="nd-redo" class="secondary">Redo</button>
+    <button type="button" id="nd-refresh" class="secondary" title="read the archive again and lay your changes over it">Read the archive again</button>
+    <button type="button" id="nd-discard" class="secondary">Discard</button>
+    <span id="nd-state" class="note mono"></span>
+    <button type="button" id="nd-preview" class="primary">Preview and send</button>
+  </div>
+  <div id="nd-see" class="nd-warn" hidden></div>
+  <div id="nd-problems" class="nd-bad" role="alert" hidden></div>
+  <div id="nd-sent" hidden></div>
+  <div class="nd-cols">
+    <div>
+      <p class="note" id="nd-keys">Drag a row onto a folder, or use its menu. Keys: arrows to walk, Enter for the menu, M to move, F2 to
+        rename, Delete to remove.</p>
+      <ul id="nd-tree" class="nd-tree" role="tree" aria-label="Folders and books" aria-describedby="nd-keys"></ul>
+    </div>
+    <aside>
+      <section id="nd-picked" aria-live="polite"></section>
+      <h3>Changes</h3>
+      <ol id="nd-changes" class="nd-list"></ol>
+    </aside>
+  </div>
+</section>
+
+<div id="nd-menu" class="nd-menu" role="menu" hidden></div>
+<dialog id="nd-dialog" class="dialog"></dialog>
+<dialog id="nd-sheet" class="dialog sheet"></dialog>
+
+<style>
+  .nd-crumbs { margin: 4px 0 2px; font-size: 12px; }
+  #nd-say { min-height: 18px; margin: 6px 0; }          /* its line is always there, so a message never moves the tree under a drag */
+  .nd-head { display: flex; gap: 12px; flex-wrap: wrap; margin: 12px 0 8px; }
+  .nd-head label { flex: 1 1 240px; font-size: 12px; color: var(--ink-muted); }
+  .nd-head input, .nd-head textarea { width: 100%; display: block; box-sizing: border-box; resize: vertical; }
+  .nd-head textarea { field-sizing: content; max-height: 160px; }
+  .nd-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .nd-bar #nd-state { flex: 1; }
+  .nd-warn, .nd-bad { padding: 8px 10px; margin: 8px 0; font-size: 12.5px; line-height: 1.5; background: var(--pending-wash);
+    box-shadow: inset 0 0 0 1px var(--pending); }
+  .nd-bad { background: none; box-shadow: inset 0 0 0 1px var(--danger); }
+  .nd-warn p, .nd-bad p { margin: 0 0 4px; }
+  .nd-cols { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+  #nd-sent { margin-bottom: 14px; }
+  .nd-list { list-style: none; margin: 0 0 12px; padding: 0; }
+  ol.nd-list { list-style: decimal; padding-left: 20px; }
+  .nd-list li { padding: 5px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; overflow-wrap: anywhere; }
+  .nd-list .note { display: block; margin: 0; }
+  .nd-list button, .nd-tree button { font-size: 11.5px; padding: 1px 7px; }
+  .nd-tree { list-style: none; margin: 0; padding: 0; box-shadow: 0 0 0 1px var(--line-strong); background: var(--bg-surface); }
+  .nd-row { user-select: none; -webkit-user-select: none; display: flex; gap: 8px; align-items: center; min-height: 32px; padding: 2px 8px; border-bottom: 1px solid var(--line); }
+  .nd-row[draggable="true"] { cursor: grab; }
+  .nd-row[aria-selected="true"] { background: var(--accent-wash); }
+  .nd-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .nd-row.over { background: var(--accent-wash-strong); box-shadow: inset 0 0 0 2px var(--accent); }
+  .nd-row.dragging { opacity: .5; }
+  .nd-row .name { flex: 1; overflow-wrap: anywhere; }
+  .nd-row.book .name { color: var(--ink-muted); }
+  .nd-row.removed .name { text-decoration: line-through; color: var(--ink-faint); }
+  .nd-row .where { color: var(--ink-faint); font-size: 11px; }
+  .nd-menu { position: fixed; z-index: 20; min-width: 230px; max-width: 340px; max-height: 80vh; overflow: auto; background: var(--bg-surface); box-shadow: var(--shadow-pop); }
+  .nd-menu button { display: block; width: 100%; text-align: left; box-shadow: none; background: none; padding: 6px 12px; white-space: normal; }
+  .nd-menu button:hover, .nd-menu button:focus { background: var(--bg-active); }
+  .nd-menu button[aria-disabled="true"] { color: var(--ink-faint); cursor: not-allowed; }
+  .nd-menu small, .nd-pick small { display: block; font-size: 11px; color: var(--ink-muted); }
+  .nd-pick { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; padding: 3px 0; }
+  .nd-pick.off { color: var(--ink-faint); }
+  #nd-dialog label.field, #nd-dialog select { display: block; width: 100%; font-size: 12px; }
+  #nd-sheet ol, #nd-sheet ul { list-style-position: outside; font-size: 12.5px; }
+  .nd-list li .chip { margin-right: 4px; }
+  .nd-list li button { margin-left: 4px; }
+  .nd-digest { font-size: 11px; overflow-wrap: anywhere; }
+  /* what a move or a send does is read in full: the dialog scrolls, never a list inside it (app.css caps those at 40vh) */
+  #nd-dialog ul, #nd-sheet ul { max-height: none; overflow: visible; }
+  #nd-dialog, #nd-sheet { overflow-wrap: anywhere; }
+  @media (max-width: 900px) { .nd-cols { grid-template-columns: 1fr; } }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.ND = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('namespace_design.js') }}"></script>
+{% endblock %}

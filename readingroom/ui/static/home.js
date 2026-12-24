@@ -101,6 +101,7 @@
 
   // THE BOOKS TABS (organization plan O11): Active is the namespace listing, which leaves archived books and
   // namespaces out; Archived asks /api/archives/<a>/archived ONLY when its tab is clicked (archived.js), never on load.
+  var machineMail = window.rrMachineMail.mount($('machine-mail'));
   var bookTab = 'active';
   var openArchivedBooks = window.rrArchived.mount({archive: function () { return current; },
                                                    path: function () { return '/'; },
@@ -124,6 +125,7 @@
     showBookTab('active');
     window.rrArchive = name; window.dispatchEvent(new Event('rr-archive'));   // the spine follows the selection
     $('arch-title').textContent = name;
+    window.rrGrantWords.show($('v1-grants-note'), []);
     $('feed-link').href = '/feed/' + encodeURIComponent(name);
     $('mail-link').href = '/mailbox/' + encodeURIComponent(name);
     $('machines-link').href = '/me/' + encodeURIComponent(name) + '/machines';
@@ -173,6 +175,7 @@
       badge.textContent = 'mailbox unavailable'; loadBooks();
     });
     $('archive-detail').hidden = false;
+    machineMail.load(name);
     // a new archive starts a new baseline: nothing seen yet, so its first read raises no dialog
     clearTimeout(pollTimer); pollTimer = null; pollSeconds = null; seen = null; anyOpen = false;
     $('requests-poll').textContent = '';
@@ -565,9 +568,9 @@
       return { ok: false, j: { error: String((e && e.message) || e) } };
     }).then(function (h) {
       anchorCell.textContent = '';
-      if (h.ok && h.j.root_kuri) {
-        anchorCell.appendChild(window.chainText.kuri(h.j.root_kuri, bk.channel));
-        var head = h.j.head || {};
+      var head = h.j.head || {}, root = h.j.root_kuri || head.root_kuri;     // the first push: the index may not have it yet
+      if (h.ok && root) {
+        anchorCell.appendChild(window.chainText.kuri(root, bk.channel));
         if (head.anchored_block != null) {
           anchorCell.appendChild(document.createTextNode(' '));
           anchorCell.appendChild(window.chainText.block(head.anchored_block));
@@ -724,7 +727,7 @@
   }
 
   function loadBooks(tryCollect) {
-    var host = $('holdings');
+    var host = $('holdings'), want = current;
     host.textContent = ''; host.appendChild(window.busy.node('reading the books you hold…'));
     Promise.all([
       fetch('/api/archives/' + encodeURIComponent(current) + '/holdings').then(parse).catch(function (e) {
@@ -748,6 +751,7 @@
       var h = r.j;
       offeredApexes = (h.offered && h.offered.apexes) || [];
       $('holdings-note').textContent = h.note || '';
+      if (current === want) window.rrGrantWords.show($('v1-grants-note'), h.v1_for_born_native);
       if (window.rrYourFolder && $('your-folder')) window.rrYourFolder.render($('your-folder'), h.your_folder);
       // any held book without its key → one collection attempt (a re-render after it, never a loop)
       if (tryCollect !== false) {
@@ -776,7 +780,15 @@
       // THE HOME LISTS THE NAMESPACES YOU ARE SEATED IN, starred first (design: namespaces-and-services §1, §3). A
       // namespace is a place that holds namespaces and books; a seat on it covers everything below, so its page
       // (`/n/…`) is the working view. A star is a record in your principal book (staged, not pushed).
-      if (!(bn.groups || []).length && !(bn.unconfirmed || []).length && bn.source !== 'records') {
+      // WHICH FOLDERS YOU ARE SEATED ON is the chain's to say: not asked, or not to the end, is unknown, never "none"
+      var sd = bn.seated || {};
+      if (sd.known === false) {
+        var su = document.createElement('p'); su.className = 'note'; su.id = 'seated-unknown';
+        su.textContent = 'This page could not look up all the folders your address is seated on, so some may be missing' +
+                         (sd.why && sd.why !== bn.note ? ': ' + sd.why : '') + '.';
+        host.appendChild(su);
+      }
+      if (!(bn.groups || []).length && !(bn.unconfirmed || []).length && bn.source !== 'records' && sd.known !== false) {
         var none = document.createElement('p'); none.className = 'note';
         none.textContent = 'You are not seated in any namespace in this archive yet. A namespace shows here once an ' +
                            'invite or the custodian seats your address on it.';
@@ -790,11 +802,19 @@
       (bn.groups || []).forEach(function (g) {
         var actions = [];
         var nl = document.createElement('a'); nl.className = 'hash';
-        nl.href = '/n/' + encodeURIComponent(current) + g.path.split('/').map(encodeURIComponent).join('/');
+        nl.href = '/n/' + encodeURIComponent(current) + g.path.split('/').map(encodeURIComponent).join('/') + (g.path === '/design' ? '/' : '');
         nl.textContent = 'open the namespace →';
         actions.push(nl);
+        if (g.ask_key) {
+          var kl = document.createElement('a'); kl.className = 'hash';
+          kl.href = '/browse/' + encodeURIComponent(current) + '/' + encodeURIComponent(g.ask_key);
+          kl.textContent = 'ask for its key →';
+          actions.push(kl);
+        }
         var counts = g.counts || {};
         var sub = (counts.namespaces ? counts.namespaces + ' namespace' + (counts.namespaces === 1 ? '' : 's') + ' below' : '');
+        if (g.ask_key && g.named === false) sub = 'nobody told this room its name; your custodian can send it with the key' + (sub ? ' · ' + sub : '');
+        if (g.ask_key) sub = (sub ? sub + ' · ' : '') + "Your custodian's software must be new enough to send folder keys. Until it is, the request waits with them.";
         var box = group('namespace · ' + g.path, sub,
                         g.books || [], function (bk) { return bk.seat ? 'your seat: ' + bk.seat : (bk.seat_known ? 'no seat' : ''); },
                         [], actions);
@@ -811,7 +831,7 @@
       // SEATS NOT CONFIRMED: a record or an invite names these, the chain did not say you hold a seat. No seat chip, no star.
       (bn.unconfirmed || []).forEach(function (u) {
         var al = document.createElement('a'); al.className = 'hash';
-        al.href = '/n/' + encodeURIComponent(current) + u.path.split('/').map(encodeURIComponent).join('/');
+        al.href = '/n/' + encodeURIComponent(current) + u.path.split('/').map(encodeURIComponent).join('/') + (u.path === '/design' ? '/' : '');
         al.textContent = 'open the namespace →';
         host.appendChild(group('seat not confirmed · ' + u.path,
                                u.invited_as ? 'an invite named this namespace (as ' + u.invited_as + '); the chain was not asked' :

@@ -73,17 +73,19 @@ _SIG_RE = re.compile(r"^(?:0x)?[0-9a-f]{128}\Z")
 Verifier = Callable[[str, bytes, str], bool]
 
 KEY_CLEANUP_TYPE_DOC = {
-    "$schema": "https://yettagam.net/ytype/1.0.1/schema.json", "$version": "1.0.0",
+    "$schema": "https://yettagam.net/ytype/1.0.1/schema.json", "$version": "1.1.0",
     "$role": "type-definition", "name": "key_cleanup", "label": "Key cleanup command",
     "description": "Book-local: the custodian's signed command to a removed machine to drop its copy of the named "
                    "books' keys, delivered into that machine's own principal book. Cleartext envelope (command_id, "
                    "target, seq, issued_at, expires_at); `sealed` carries the signed command, sealed to the "
-                   "target's enc_key.",
+                   "target's enc_key (v2, X25519 + ML-KEM-1024, to its PQ-seed hybrid key when it publishes one; "
+                   "`scheme` names a v2 seal and is absent for v1).",
     "kind": "concrete", "final": False, "singleton": False, "inherits_from": ["/ytypes/base/"],
     "schema": {"type": "object",
                "properties": {"command_id": {"type": "string"}, "target": {"type": "string"},
                               "seq": {"type": "integer"}, "issued_at": {"type": "string"},
-                              "expires_at": {"type": "string"}, "sealed": {"type": "string"}},
+                              "expires_at": {"type": "string"}, "sealed": {"type": "string"},
+                              "scheme": {"type": "string"}},
                "required": ["command_id", "target", "seq", "issued_at", "expires_at", "sealed"]},
 }
 
@@ -219,18 +221,26 @@ def command_path(issued_at: str, command_id: str) -> str:
     return f"{CLEANUP_FOLDER}/{issued_at[:7]}/{issued_at[8:10]}/{command_id}.yobj"
 
 
-def envelope(cmd: dict, recipient_enc_pub: bytes) -> dict:
+def envelope(cmd: dict, recipient: Any, *, hybrid: bool = True) -> dict:
     """The PUBLIC leaf for `cmd` (a signed command): the ids, the seq and the times in the clear, the signed command
-    sealed to `recipient_enc_pub` under a context bound to the command id."""
-    from .keywrap import seal_key_to  # noqa: PLC0415
+    sealed to `recipient` under a context bound to the command id.
+
+    `recipient` is the target's verified principal RECORD (`enc_key`, `enc_keys[]`): sealed v2 to its PQ-seed hybrid
+    key, never v1 when it carries a PQ-seed entry (`KeyDeliveryError`, nothing built), else by the tier rule
+    (`content.recipient_seal`). Raw 32-byte X25519 bytes are sealed v1 [transition]. A v2 leaf records `scheme`."""
+    from .recipient_seal import seal_to  # noqa: PLC0415
 
     c = check_command(cmd)
-    sealed = seal_key_to(_canon(c), recipient_enc_pub, context=_ctx(c["command_id"]))
-    return {"ytype": KEY_CLEANUP_YTYPE, "ytype_label": "Key cleanup command",
+    sealed, scheme = seal_to(_canon(c), recipient, context=_ctx(c["command_id"]), hybrid=hybrid,
+                             what=f"key cleanup command {c['command_id']}")
+    leaf = {"ytype": KEY_CLEANUP_YTYPE, "ytype_label": "Key cleanup command",
             "name": f"key-cleanup-{c['command_id'][:8]}", "label": f"key cleanup {c['seq']}",
             "description": f"key cleanup command {c['command_id']}", "uuid": c["command_id"], "graph": [],
             "command_id": c["command_id"], "target": c["target"], "seq": c["seq"], "issued_at": c["issued_at"],
             "expires_at": c["expires_at"], "sealed": sealed.hex()}
+    if scheme is not None:
+        leaf["scheme"] = scheme
+    return leaf
 
 
 def open_envelope(leaf: dict, recipient_enc_priv: bytes) -> dict:

@@ -249,11 +249,47 @@ def assert_prompt_clean(text: str, *, allow: tuple = ()) -> str:
     """The text, unchanged, or PromptRefused. `allow` lists strings that may look secret and are not key material
     (this room's own processor tokens, public addresses, this room's own folders), matched as whole tokens of 8+
     characters. Public chain addresses (SS58) are always allowed: they are on every page of the room."""
-    from . import termout
     unboxed = text
     for box in TRUSTED_BOXES:
         unboxed = unboxed.replace(box, " ")
     probe = _drop_allowed(unboxed, allow)
+    _refuse_encoded(_refuse_known(probe))
+    return text
+
+
+#: a piece of an address that is plainly not key material: a word (`Notes`, `YIPS`, `v2`), a name in
+#: CamelCase (`LikedVideos`), a number, `20th`
+_URL_PIECE = re.compile(r"[A-Z]?[a-z]{1,24}[0-9]{0,2}|[A-Z]?[a-z]{2,15}(?:[A-Z][a-z]{2,15}){1,4}[0-9]{0,2}|[A-Z]{1,15}|[0-9]{1,20}|[0-9]{1,4}[a-z]{1,2}")
+_URL_SPLIT = re.compile(r"[/?&=#:]")
+_SLUG_SPLIT = re.compile(r"[-_.]")
+_URL_ODD = 24       # a 32-byte key is 43+ characters encoded; the plain-looking pieces its own - _ / cut off it are few and short
+
+
+def _odd(pieces: list) -> int:
+    """How many characters are left, a separator counted with each piece, once the plain pieces are set aside."""
+    return sum(len(p) + 1 for p in pieces if p and not _URL_PIECE.fullmatch(p))
+
+
+def assert_link_clean(url: str, *, allow: tuple = ()) -> str:
+    """A link's url, unchanged, or PromptRefused. Every rule of `assert_prompt_clean` for things known by their shape or
+    name (key files, key paths, recovery words, tokens) reads the whole url, as written and percent-decoded. Only the
+    rules for long ENCODED strings differ: a long run is judged by what is left of it without its plain words and
+    numbers, so a long page name is not taken for a key and a key cut up by its own `-`, `_` or `/` still is."""
+    from urllib.parse import unquote
+    for text in dict.fromkeys((url, unquote(url))):
+        probe = _refuse_known(_drop_allowed(text, allow))
+        parts = [p for p in _URL_SPLIT.split(probe) if p]
+        runs = [(m.group(0), _SLUG_SPLIT.split(m.group(0))) for p in parts for m in _B64COMP.finditer(p)]
+        runs += [(m.group(0), m.group(0).split("/")) for m in _B64STD.finditer(probe)]
+        if any(_odd(pieces) >= _URL_ODD and _looks_secret_token(tok) for tok, pieces in runs):
+            raise PromptRefused("the prompt carries a long encoded string (a possible key), so it was not made")
+        _refuse_encoded(" ".join(q for p in parts for q in _SLUG_SPLIT.split(p) if not _URL_PIECE.fullmatch(q)))
+    return url
+
+
+def _refuse_known(probe: str) -> str:
+    """Refuse what is known by its name or shape; the text with its public addresses blanked, for the next check."""
+    from . import termout
     # paths first: the key-file and key-path rules read the text WITH its paths
     if _KEY_FILES.search(probe):
         raise PromptRefused("the prompt names a key file, so it was not made")
@@ -266,6 +302,12 @@ def assert_prompt_clean(text: str, *, allow: tuple = ()) -> str:
         raise PromptRefused(f"the prompt carries {why}, so it was not made")
     if termout._apply(probe, {}) != probe:            # noqa: SLF001 - token shapes: GitHub, AWS, JWT, bearer, url credentials
         raise PromptRefused("the prompt carries something shaped like a token or a credential, so it was not made")
+    return probe
+
+
+def _refuse_encoded(probe: str) -> None:
+    """Refuse a long hex or encoded string, or recovery words run together: a key that nothing names."""
+    from . import termout
     parts = _COMP_SEP.sub(" ", probe)                 # every path component is its own token
     if _HEX_SECRET.search(parts):
         raise PromptRefused("the prompt carries a long hex string (a possible key), so it was not made")
@@ -285,7 +327,6 @@ def assert_prompt_clean(text: str, *, allow: tuple = ()) -> str:
     words = termout._bip39()                          # noqa: SLF001
     if words and any(_run_of_words(m.group(0), words) for m in _ALPHA_RUN.finditer(probe)):
         raise PromptRefused("the prompt carries recovery words run together, so it was not made")
-    return text
 
 
 def withhold(label: str, *, allow: tuple = ()) -> str:

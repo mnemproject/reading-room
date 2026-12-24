@@ -93,6 +93,8 @@ def _verify_sr25519(address: str, message: str, signature: str) -> bool:
 
 #: Records a seated identity's folder may leave to the vault's `state/` (an identity added from the vault).
 _VAULT_STATE = ("join-response.json", "intake-receipt.json")
+#: what a restore repeats of the key collection it ran (`BrowseService.collect_keys`)
+_KEYRING_SAID = ("collected", "errors", "note", "v1_for_born_native")
 #: An identity folder: the operator vault's `identity_dirname` — a slugged label, `--`, the first eight
 #: characters of the address, lowercased. Strict on purpose: it is what tells an identity folder apart
 #: from a legacy workspace's `worktrees/` and `lanes/`, a `.minting-…` staging folder, and a
@@ -2577,7 +2579,7 @@ class JoinService:
         out = {"identity": ident, "address": addr, "active": switched, "seated": seated,
                "principal_channel": seat["principal_channel"], "scribe": seat["scribe"],
                "endpoints_from": source, "from": "file" if from_file else "words",
-               "keyring": {k: rebuilt.get(k) for k in ("collected", "errors", "note")} if rebuilt else None,
+               "keyring": {k: rebuilt.get(k) for k in _KEYRING_SAID} if rebuilt else None,
                "next": "keys" if seated else "deposit",
                "born_native": pq_phrase is not None or account_only, "pq_words_missing": account_only}
         if account_only:
@@ -2693,7 +2695,7 @@ class JoinService:
                            "note": str(e) if isinstance(e, JoinError) else f"{type(e).__name__} while collecting"}
         return {"identity": ident, "address": addr, "pq_words": "given", "born_native": True,
                 "pq_words_missing": False,
-                "keyring": {k: rebuilt.get(k) for k in ("collected", "errors", "note")} if rebuilt else None,
+                "keyring": {k: rebuilt.get(k) for k in _KEYRING_SAID} if rebuilt else None,
                 "next": "keys"}
 
     @staticmethod

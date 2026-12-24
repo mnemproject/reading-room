@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
@@ -85,6 +86,20 @@ def _dial(url: str) -> tuple:
         return SHUT, f"{type(e).__name__}: {e} — {url}"
 
 
+def _key_exchange(url: str, asked: dict) -> str:
+    """NOT A DOOR: how the connection to an open one agrees its key (readingroom/tlsgroup.py). A classical
+    exchange is reported and never fails the run, because the connection works. One handshake per host."""
+    from . import tlsgroup
+    try:
+        parts = urllib.parse.urlsplit(url)
+        origin = (parts.scheme, parts.hostname, parts.port or 443)
+    except ValueError as e:
+        return f"not checked ({type(e).__name__})"
+    if origin not in asked:
+        asked[origin] = tlsgroup.line(url, timeout=_DIAL_TIMEOUT)
+    return asked[origin]
+
+
 def _door_archivist() -> tuple:
     from . import archivist
     r = archivist.root()
@@ -143,6 +158,7 @@ def doctor(args) -> int:
     doors = [_probe("archivist", _door_archivist), _probe("data-dir", lambda: _door_data_dir(core))]
     facts: list = []
 
+    asked: dict = {}                             # host -> its key-exchange line: several endpoints share a host
     archives: list = []
     try:
         archives = core.books.archives()
@@ -167,6 +183,8 @@ def doctor(args) -> int:
                 continue
             if str(v).startswith(("http://", "https://")):
                 doors.append(_probe(f"  {name}.{k}", lambda u=str(v): _dial(u)))
+                if doors[-1]["state"] == OPEN:
+                    facts.append({"fact": f"{name}.{k} key exchange", "value": _key_exchange(str(v), asked)})
             else:
                 # NOT A DOOR. A genesis hash is a fact about which chain this is; the first cut listed it
                 # beside the index and the relay with an `ok` against it, which is a category error an

@@ -932,6 +932,8 @@ class Stack:
         if self.keyring is None:
             raise ValueError("stack has no keyring (build_stack always sets one) — cannot mint a per-book key")
         self.require_escrow("mint_book_key")
+        if self.pinned_escrow_home() == book_uuid:
+            raise ValueError(f"mint_book_key: {book_uuid} is the keyring escrow home; its key is never re-minted")
         k = generate_key()
         self.keyring.set(book_uuid, k)
         if self.keyring_paths:
@@ -961,11 +963,16 @@ class Stack:
                 "from its mnemonic>, pq_seed=<its PQ words>, pq_native_since=<its born-native marker>): "
                 "EscrowConfig.from_pq_seed for a custodian born post-quantum native, EscrowConfig.from_signer for "
                 "any other; or escrow=False to opt out deliberately (a throwaway chain or a test).")
+        self.pinned_escrow_home()              # two pins, or a malformed one, refuse here: before a channel is made
 
     def escrow_home_book(self) -> "Optional[str]":
-        """The escrow HOME book uuid (the configured custodian's principal book), or None when escrow is off or
-        the custodian has no principal book yet. Its key opens every escrowed key, so it is never delivered to
-        another principal (D5: `KeyDeliverer`, `join_accept`)."""
+        """The configured custodian's PRINCIPAL BOOK uuid, or None when escrow is off or it has none yet. Its key is
+        the home key, or the RETIRED home key once the escrow moved to a successor (PQ4), and either way it opens
+        every key escrowed under it, so it is never delivered to another principal (D5: `KeyDeliverer`,
+        `join_accept`). This stays the principal book after the move ON PURPOSE: these guards protect it. The
+        successor's SEATS are guarded beside it (`refuse_escrow_home`, the grant lanes). Its key needs no guard,
+        because the keyring holds it under its pin: `key_for(<its uuid>)` never gives it (it raises, or on a
+        single-key ring gives that ring's key)."""
         cfg = self.escrow
         if not cfg:
             return None
@@ -974,15 +981,98 @@ class Stack:
         return _canonical(self.mnembook.genesis_hash(), int(cid)) if cid else None
 
     def escrow_home(self) -> "Optional[tuple]":
-        """`(channel_id, book_uuid)` of the escrow HOME — the custodian's principal book — or None while it
-        cannot take a filing yet: no `PrincipalChannelOf(custodian)`, the custodian not seated as an actant
-        there, or its key not in this keyring. (Founding mints the first keys before any of those hold.)"""
+        """`(channel_id, book_uuid)` of the escrow HOME — the custodian's principal book, or the successor this
+        keyring pins (PQ4, `content.home_successor`) — or None while it cannot take a filing yet: no
+        `PrincipalChannelOf(custodian)`, the custodian not seated as an actant there, or its key not in this
+        keyring. (Founding mints the first keys before any of those hold.)"""
         home, _why = self._escrow_home_status()
         return home
 
+    def escrowed_key(self, book_uuid: str) -> "Optional[bytes]":
+        """The key the on-chain escrow holds for `book_uuid`, or None when it holds none (or escrow is off by name). RAISES
+        when that cannot be told: a caller about to mint must never take "could not read" for "there is no key"."""
+        if not self.escrow:
+            return None
+        import json
+
+        from content.escrow import escrow_leaf_path, open_escrowed_key
+        home, why = self._escrow_home_status()
+        if home is None:
+            raise LookupError(f"the escrow home cannot be read ({why})")
+        home_cid, home_bk = home
+        home_key = self.escrow_home_key(home_bk)
+        root = self.mnembook.channel_custodian_metadata(home_cid)
+        if not root:
+            raise LookupError("the escrow home has no anchored root")
+        book = self.open_book(home_bk, home_cid, key=home_key)
+        book.load(root)
+        self._check_escrow_home(home, book)
+        path = escrow_leaf_path(book_uuid)
+        if not book.has_path(path):
+            return None
+        return open_escrowed_key(json.loads(book.read_public(path)), home_book_uuid=home_bk, home_key=home_key,
+                                 book_uuid=book_uuid)
+
+    def settle_escrow(self, book_uuid: str, key: bytes) -> bytes:
+        """The one key of `book_uuid`: the escrow's when it holds one, else `key`, filed there first. The filing is pinned to
+        the root that showed no entry, so of several processes each with a key of its own the first one filed wins, and all
+        of them get that one back. (`mint_book_key` replaces an entry: the last one wins.) RAISES when it cannot be settled.
+        With escrow off by name there is nothing to settle with, and `key` it is."""
+        if not self.escrow:
+            return key
+        from content.escrow import ESCROWED_KEY_YTYPE, escrow_key_yobj, escrow_leaf_path
+        lost = None
+        for _attempt in range(6):
+            home, why = self._escrow_home_status()
+            if home is None:
+                raise LookupError(f"the escrow home cannot be read ({why})")
+            base = self.mnembook.channel_custodian_metadata(home[0]) or ""      # before the look: an entry filed since moves it
+            held = self.escrowed_key(book_uuid)
+            if held is not None:
+                return held
+            entry = escrow_key_yobj(book_uuid, key, home_book_uuid=home[1], home_key=self.escrow_home_key(home[1]))
+            try:
+                self.apply_escrow(home, base, {escrow_leaf_path(book_uuid): (entry, ESCROWED_KEY_YTYPE, book_uuid)})
+            except Exception as exc:  # noqa: BLE001 — a lost race, or it landed and then failed: the next look says which
+                lost = exc
+        held = self.escrowed_key(book_uuid)
+        if held is None:
+            raise LookupError(f"the key of {book_uuid} could not be put in escrow ({type(lost).__name__}: {lost})") from lost
+        return held
+
+    def mint_book_key_once(self, book_uuid: str) -> bytes:
+        """`mint_book_key` for a book another process may be minting for at this moment (`settle_escrow`): the key is in
+        escrow before it is in this keyring, so a key that lost is never held, saved or used by anybody."""
+        from content.crypto import generate_key
+        self.require_escrow("mint_book_key_once")
+        if not self.escrow:
+            return self.mint_book_key(book_uuid)
+        self.settle_escrow(book_uuid, generate_key())
+        key = self.take_escrowed_key(book_uuid)
+        if key is None:                                           # filed, and dropped again by another writer since
+            raise LookupError(f"the key of {book_uuid} left the escrow as it was being made")
+        return key
+
+    def take_escrowed_key(self, book_uuid: str) -> "Optional[bytes]":
+        """`escrowed_key`, put in this keyring and saved as a mint is: for a book whose key an earlier run made and this
+        keyring never got. A key already in the keyring is never replaced: RAISES when the two differ."""
+        key = self.escrowed_key(book_uuid)
+        if key is None:
+            return None
+        if book_uuid in self.keyring.book_uuids():
+            if self.keyring.key_for(book_uuid) != key:
+                raise ValueError(f"the keyring and the escrow hold different keys for {book_uuid}")
+            return key
+        self.keyring.set(book_uuid, key)
+        if self.keyring_paths:
+            self.save_keyring(*self.keyring_paths)
+        return key
+
     def _escrow_home_status(self) -> "tuple":
         """`(home | None, reason)`. reason ∈ {"", "no-principal-book" (founding's normal wait),
-        "custodian-not-seated", "home-key-missing"} — the last two are misconfigurations a flush must LOG."""
+        "custodian-not-seated", "home-key-missing"} — the last two are misconfigurations a flush must LOG. A pinned
+        successor that is not usable is never replaced by the principal book: that would escrow new keys under the
+        retired home key (`_check_escrow_home` refuses it whatever is asked)."""
         cfg = self.escrow
         if not cfg:
             return None, "off"
@@ -990,12 +1080,66 @@ class Stack:
         cid = self.mnembook.principal_channel_of(cfg.custodian)
         if not cid:
             return None, "no-principal-book"
+        pinned = self.pinned_escrow_home()
+        if pinned is not None:
+            cid = self.mnembook.channel_for_book(pinned)
+            if cfg.custodian not in self.mnembook.channel_actants(int(cid)):
+                return None, "custodian-not-seated"
+            return (int(cid), pinned), ""
         if cfg.custodian not in self.mnembook.channel_actants(cid):
             return None, "custodian-not-seated"
         home = _canonical(self.mnembook.genesis_hash(), int(cid))
         if not self.keyring.has(home):
             return None, "home-key-missing"
         return (int(cid), home), ""
+
+    def pinned_escrow_home(self) -> "Optional[str]":
+        """The escrow home this keyring pins FOR THIS CHAIN, or None (PQ4). Reads the chain only when it has a pin."""
+        from content.book_id import book_uuid as _canonical
+        from content.home_successor import pinned_home
+
+        def here(home: str) -> bool:
+            cid = self.mnembook.channel_for_book(home)
+            return bool(cid) and _canonical(self.mnembook.genesis_hash(), int(cid)) == home
+        return pinned_home(self.keyring, here)
+
+    def escrow_home_key(self, home_book: str) -> bytes:
+        """The home key: the pinned successor's, held under its pin, else the principal book's content key."""
+        from content.home_successor import pin_name
+        if self.pinned_escrow_home() == home_book:
+            return self.keyring.key_for(pin_name(home_book))
+        return self.key_for(home_book)
+
+    def _check_escrow_home(self, home: tuple, book: Any, *, recovery_public: "Optional[bytes]" = None) -> bool:
+        """Refuse to escrow into the wrong home (PQ4). True when `home` is the pinned successor. The loaded `book`:
+
+        * a pinned successor must be written by the custodian only, hold the home key's one v2 grant, and carry the
+          custodian's signed record (`content.home_successor.check_successor_home`);
+        * a keyring that pins a successor escrows nowhere else, whatever home the caller names;
+        * a principal channel that carries the moved marker is RETIRED as a home. This keyring has no pin, so it
+          predates the move: escrowing here would put a new key under the old home key. Refused, never a fallback."""
+        from content.home_successor import SuccessorError, check_successor_home, moved_marker_kuri
+        home_cid, home_bk = home
+        pinned = self.pinned_escrow_home()
+        if pinned is not None and pinned != home_bk:
+            raise SuccessorError(f"this keyring's escrow home is {pinned}; nothing is escrowed under the key of "
+                                 f"{home_bk}")
+        if pinned is None:
+            if self.mnembook.has_arikuri(moved_marker_kuri(self.mnembook.genesis_hash(), home_bk), home_cid):
+                raise SuccessorError(f"the escrow left {home_bk} for a successor, and this keyring does not hold its "
+                                     f"key (no escrow-home pin): load the current keyring. Nothing is escrowed "
+                                     f"under the retired home key")
+            return False
+        from content.book_id import book_uuid as _canonical
+        cust = self.escrow.custodian if self.escrow else self.mnembook.channel_configurator(home_cid)
+        genesis = self.mnembook.genesis_hash()
+        old_cid = self.mnembook.principal_channel_of(cust)
+        if not old_cid:
+            raise SuccessorError(f"{cust} has no principal book on this chain")
+        check_successor_home(book, genesis=genesis, custodian=cust,
+                             predecessor=(int(old_cid), _canonical(genesis, int(old_cid))), successor=home,
+                             actants=self.mnembook.channel_actants(home_cid), recovery_public=recovery_public)
+        return True
 
     def flush_escrow(self, *, committed_at: str = "") -> dict:
         """CONVERGE the on-chain escrow to this keyring, in ONE anchor of the home book. Files an escrow
@@ -1027,8 +1171,8 @@ class Stack:
                               len(self.escrow_pending))
                 else:
                     _LOG.error("keyring escrow CANNOT FILE (%s): %d minted key(s) have NO chain copy until this "
-                               "is fixed — the custodian must be an actant of its own principal book and the "
-                               "keyring must hold that book's key (run ops/keyring-escrow.py check)", why,
+                               "is fixed — the custodian must be an actant of the escrow home and the "
+                               "keyring must hold its key (run ops/keyring-escrow.py check)", why,
                                len(self.escrow_pending))
                 return out
             out["home"] = home
@@ -1049,7 +1193,8 @@ class Stack:
 
     def _escrow_candidates(self, home_book: str) -> list:
         """Keyring books on THIS chain (uuid5(genesis:channel) for every channel), excluding the home. A key
-        for a book on another chain is not this home's to escrow."""
+        for a book on another chain is not this home's to escrow. With a pinned successor (PQ4) the retired home
+        key is a candidate like any other, so the PQ words alone still reach everything it opens."""
         from content.book_id import book_uuid as _canonical
         genesis = self.mnembook.genesis_hash()
         total = int(self.mnembook.total_channels() or 0)
@@ -1112,15 +1257,19 @@ class Stack:
             if recovery_public is None or len(hybrid) != PUB_V2_LEN or hybrid[:32] != bytes(recovery_public):
                 raise ValueError("plan_escrow: recovery_hybrid_public must be the 1600-byte hybrid key whose X25519 "
                                  "half is recovery_public")
-        home_key = self.key_for(home_bk)
+        home_key = self.escrow_home_key(home_bk)
         book = self.open_book(home_bk, home_cid, key=home_key)
         base = self.mnembook.channel_custodian_metadata(home_cid) or ""
         if base:
             book.load(base)
         present = set(book.leaf_map())
+        # PQ4: the successor's one grant was made when it was; a plan never adds another recipient to it. The config
+        # is checked against that grant only when it holds the PQ seed's key: a service of an older custodian holds
+        # just the account words' key, and the custodian's signed record names the recipient for it.
+        succeeded = self._check_escrow_home(home, book, recovery_public=recovery_public if hybrid else None)
 
         want: dict = {}
-        if recovery_public is not None:
+        if recovery_public is not None and not succeeded:
             grant_path = home_grant_path(home_bk)
             existing = json.loads(book.read_public(grant_path)) if grant_path in present else None
             # SCHEME-AWARE presence (build plan N2): for a post-quantum recipient a grant is "present" only when it
@@ -1171,10 +1320,12 @@ class Stack:
             return []
         signer = signer if signer is not None else self.escrow.signer
         home_cid, home_bk = home
-        home_key = self.key_for(home_bk)
+        home_key = self.escrow_home_key(home_bk)
         book = self.open_book(home_bk, home_cid, key=home_key)
         if base:
             book.load(base)
+        if self._check_escrow_home(home, book) and any(yt == KEYGRANTS_YTYPE for _y, yt, _l in want.values()):
+            raise ValueError("the escrow home's successor has one recipient; no grant is ever added to it")
         types = {yt for _y, yt, _l in want.values()}
         for yt, doc in ((ESCROWED_KEY_YTYPE, ESCROWED_KEY_TYPE_DOC), (ESCROWED_SECRET_YTYPE, ESCROWED_SECRET_TYPE_DOC),
                         (KEYGRANTS_YTYPE, KEYGRANTS_TYPE_DOC)):
@@ -1186,6 +1337,9 @@ class Stack:
         # (the CAS halts) and nothing is reported filed — the caller retries from a fresh plan.
         book.anchor(signer=signer, committed_at=committed_at or datetime.now(timezone.utc).isoformat(),
                     from_root=base, summary=f"keyring escrow: {len(want)} entr{'y' if len(want) == 1 else 'ies'}")
+        # The marker does not move the root, so a switch made while this was being filed is only seen by asking again:
+        # raises, and the caller keeps the keys pending until it holds the current keyring.
+        self._check_escrow_home(home, book)
 
         landed = self.mnembook.channel_custodian_metadata(home_cid) or ""
         check = self.open_book(home_bk, home_cid, key=home_key)

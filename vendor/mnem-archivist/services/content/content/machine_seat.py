@@ -6,8 +6,8 @@ of a namespace governs everything below it, and a machine with no person at the 
 
 1. An address that a `machine` record lists is seated as actant on a NAMESPACE channel only when that record READS
    as an interactive workstation (`directory_machine.is_interactive`: active, kind `workstation`, the two path copies
-   agreeing on its owner). The kind is written by the custodian at admit (the workstation tick), never by an
-   invite's creator or the joiner.
+   agreeing on its owner). The kind is written by the custodian, at admit (the workstation tick) or later
+   (`directory_mark_workstation`), never by an invite's creator or the joiner.
 2. A record filed before machine 1.3.0 has no `kind` and reads as `workstation` (§7.7 item 2). From PR B on, a join
    writes every new machine with its kind: `unclassified` until the custodian ticks it, so an UNTICKED MACHINE IS
    NEVER READ AS INTERACTIVE, here or by the confirmation's creator check (`is_interactive_address`).

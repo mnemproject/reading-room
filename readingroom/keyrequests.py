@@ -179,7 +179,8 @@ class KeyRequestService:
                     except Exception as exc:  # noqa: BLE001 — the answer stands; the pick-up is retried
                         got = {"errors": {book: f"{type(exc).__name__}: {exc}"}}
                 if book in self.books._held(archive):
-                    return {**row, "state": "has_key", "delivered": True}
+                    v1 = book in ((got or {}).get("v1_for_born_native") or [])
+                    return {**row, "state": "has_key", "delivered": True, **({"v1_for_born_native": True} if v1 else {})}
                 err = (got or {}).get("errors", {}).get(book)
                 return {**row, "state": "delivered", "collected": False,
                         "why": "your custodian delivered the key; the room has not unwrapped it yet"

@@ -124,6 +124,14 @@ def grant_summary(grants: Any, own_public_hex: Optional[str]) -> dict:
     return out
 
 
+def own_grant_is_v1(grants: Any, own_public_hex: str) -> bool:
+    """Whether ONE leaf holds v1 bytes for this identity, whatever its label says. False for a leaf that has no
+    readable grant to it. Never raises on a malformed leaf."""
+    entries = grants.get("grants") if isinstance(grants, dict) else None
+    raw = _hex_bytes(entries.get(own_public_hex)) if isinstance(entries, dict) else None
+    return raw is not None and kind_of_bytes(raw) == "v1"
+
+
 def hybrid_entry_status(principal: Any, own_public_hex: Optional[str]) -> Optional[str]:
     """What a custodian would find when it looks up this identity's published hybrid key, by the rule
     `keydelivery.deliverable_hybrid_key` applies: a candidate is an `enc_keys[]` entry of scheme `x25519+ml-kem-1024`,

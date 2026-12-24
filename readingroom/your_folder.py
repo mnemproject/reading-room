@@ -58,7 +58,8 @@ def view(archive: str, by_namespace: Optional[dict], error: Optional[str] = None
     if by_namespace.get("source") != "chain":
         return none("the chain was not read, so no seat is proved")
     groups = [g for g in by_namespace.get("groups") or [] if isinstance(g, dict) and _under(g.get("path"), p)]
-    mine = [g for g in groups if g.get("seat") == "actant" and g.get("seat_known")]
+    # `found`: known only from the chain's list of my seats. Nobody named it to this person, so it is not "your folder"
+    mine = [g for g in groups if g.get("seat") == "actant" and g.get("seat_known") and not g.get("found")]
     if not mine:
         # an actant of the parent (or of anything above it) is seated over the whole folder: nothing is being made for them
         for a in by_namespace.get("groups") or []:

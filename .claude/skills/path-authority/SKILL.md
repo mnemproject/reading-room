@@ -89,6 +89,7 @@ from now on, and readers keep reading both, as QR cards do (`readingroom/qrcard.
 | area | layout | who makes it |
 |---|---|---|
 | `/conversations/YYYY/MM/DD/HHMM-<slug>.yobj` | date | `ops/converse.py path` (sub-sessions nest under the parent's date) |
+| `docs/plans/YYYY/MM/DD/<slug>/` inside a code book's code | date to the day; a few files per plan (`plan-vN.md`, `build.json`) | approved plans and build records of code book work (reading-room skill, "Work on a code book"). Approved 2026-12-22: widest = one day's plans (a few). Plans about anything else stay in the principal book |
 | `/cards/YYYY-MM/DD/<name>.yobj` | date | archive cards (`readingroom/card.py`) |
 | `/qrcards/<2>/<2>/<2>/` | ID | QR cards (`readingroom/qrcard.py`); older cards keep `/qrcards/<id>/` |
 | `<chosen folder>/YYYY/MM/DD/` | date | uploads into a folder (the room's date shard under the folder) |

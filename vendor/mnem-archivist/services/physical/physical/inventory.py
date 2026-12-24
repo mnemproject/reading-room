@@ -23,6 +23,7 @@ ACL (enforced at the serving layer, S1). It also exposes `read_principal(channel
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
@@ -63,7 +64,9 @@ SERVICE_CONFIG_FOLDER = "service_config"  # config-bearing service records (conf
 CHANNEL_CONFIG_FOLDER = "channel_config"  # per-mnembook operating policy (published to functional_metadata)
 EXTERNALLY_MANAGED_FOLDER = "externally_managed"  # marks: a discovered resource somebody ELSE runs
 AUDIT_RUN_FOLDER = "audit_runs"       # one record per audit EXECUTION — open → closed, then immutable
-NON_INFRA_TOP = frozenset({CONVERSATIONS_FOLDER, AGENTS_FOLDER, REQUESTS_FOLDER,
+NON_INFRA_TOP = frozenset({"temporary_seats",          # the custodian's notes about its own seats, never an asset
+                           "design_marks",             # how far each approved namespace design has come
+                           CONVERSATIONS_FOLDER, AGENTS_FOLDER, REQUESTS_FOLDER,
                            DIRECTORY_FOLDER, POLICY_FOLDER, SUBSCRIPTIONS_FOLDER, "cloudrun",
                            # `deployments/` — the (project, codebook)-placed service records. It belongs
                            # here for the reason the block below sets out, and for one MORE that is
@@ -1356,7 +1359,14 @@ class PrincipalBook(Databook):
         list from a single folder (`list_book_registrations(project_uuid=…)`), an O(project) read instead of
         an O(all-books) scan. Both keys must be present (a registration names both its book and its owning
         project); fail loud otherwise rather than misfile. Returns (kuri, path)."""
-        from .app_registry import BOOK_REGISTRATION_FOLDER, BOOK_REGISTRATION_YTYPE, namespace_books_group
+        from .app_registry import BOOK_REGISTRATION_YTYPE
+        return self._file_record(reg_yobj, self._book_registration_path(reg_yobj), BOOK_REGISTRATION_YTYPE,
+                                 signer=signer, committed_at=committed_at, anchor=anchor)
+
+    @staticmethod
+    def _book_registration_path(reg_yobj: dict) -> str:
+        """Where `file_book_registration` files this record."""
+        from .app_registry import BOOK_REGISTRATION_FOLDER, namespace_books_group
         project_uuid = reg_yobj.get("project_uuid")
         book_uuid = reg_yobj.get("book_uuid")
         # A book IN a namespace with NO project (D7, NS2b) is grouped under its namespace instead
@@ -1369,10 +1379,7 @@ class PrincipalBook(Databook):
                 "a book_registration must name its book_uuid and either its project_uuid or (with no project) "
                 f"its namespace_channel to be grouped (got project_uuid={project_uuid!r}, "
                 f"namespace_channel={reg_yobj.get('namespace_channel')!r}, book_uuid={book_uuid!r})")
-        path = _TAXONOMY.grouped_path(BOOK_REGISTRATION_FOLDER,
-                                      group_key=group, leaf_key=book_uuid)
-        return self._file_record(reg_yobj, path, BOOK_REGISTRATION_YTYPE,
-                                 signer=signer, committed_at=committed_at, anchor=anchor)
+        return _TAXONOMY.grouped_path(BOOK_REGISTRATION_FOLDER, group_key=group, leaf_key=book_uuid)
 
     def list_book_registrations(self, project_uuid: Optional[str] = None) -> list:
         """Book ownership records — the `books_by_app` ledger source. Deduped by `book_uuid` (a reg's
@@ -1567,6 +1574,125 @@ class PrincipalBook(Databook):
 
         rows = self._list_sharded_records(NAMESPACE_REGISTRATION_FOLDER, where=keep)
         return sorted(rows, key=lambda r: (str(r.get("path", "")), r.get("channel_id") or 0))
+
+    # ---- one ledger record, one anchor (docs/design/design-namespaces-toolbox.md) -----------------------
+
+    def _once(self, stage: Callable[[], None], *, signer: Any, committed_at: str) -> str:
+        """Run `stage` (which files with `anchor=False`) from the root the chain anchored and anchor ONCE, pinned to
+        that root: a writer that landed in between makes the chain refuse it instead of being dropped. On any
+        failure the staged change is dropped here too, so a retry never builds on it. Returns the anchor."""
+        base = self.base_on_anchored()["anchored"] or ""
+        try:
+            stage()
+            return self.anchor(signer=signer, committed_at=committed_at, from_root=base)
+        except BaseException:
+            try:
+                self.roll_back_to_anchored()
+            except Exception:  # noqa: BLE001 — the first failure is the one to report
+                pass
+            raise
+
+    def file_book_registration_once(self, reg_yobj: dict, *, replaces: Optional[dict] = None, signer: Any,
+                                    committed_at: str) -> str:
+        """File a `book_registration`, with a needed type upgrade and the retirement of the copy it `replaces`, in ONE
+        anchor. A book that belongs to no project is filed in its namespace's folder, so moving it changes its path:
+        without `replaces` the old copy would stay ACTIVE beside the new one."""
+        from .app_registry import BOOK_REGISTRATION_LOCAL_TYPE
+
+        def stage() -> None:
+            self._ensure_record_type(BOOK_REGISTRATION_LOCAL_TYPE, signer=signer, committed_at=committed_at,
+                                     anchor=False)
+            _kuri, path = self.file_book_registration(reg_yobj, signer=signer, committed_at=committed_at,
+                                                      anchor=False)
+            old = self._book_registration_path(replaces) if replaces else None
+            if old and old != path and self._tree.has_path(old):
+                self._retire_leaf(old)
+        return self._once(stage, signer=signer, committed_at=committed_at)
+
+    def file_namespace_registration_once(self, reg_yobj: dict, *, signer: Any, committed_at: str) -> str:
+        """File a `namespace_registration` and a needed type upgrade in ONE anchor."""
+        from .app_registry import NAMESPACE_REGISTRATION_LOCAL_TYPE
+
+        def stage() -> None:
+            self._ensure_record_type(NAMESPACE_REGISTRATION_LOCAL_TYPE, signer=signer, committed_at=committed_at,
+                                     anchor=False)
+            self.file_namespace_registration(reg_yobj, signer=signer, committed_at=committed_at, anchor=False)
+        return self._once(stage, signer=signer, committed_at=committed_at)
+
+    # ---- the custodian's own temporary seats on sealed namespaces (`physical.temporary_seat`) -------------
+
+    def file_temporary_seats(self, recs: list, *, signer: Any, committed_at: str) -> None:
+        """File `temporary_seat` records in ONE commit, on the ledger as the chain holds it now. This session may have
+        been opened long ago (and, on a self-hosted archive, beside another session on this same book), and
+        whether a seat is noted is decided from the ledger as it stands. So: load the live
+        root, build on it, PIN the anchor to it, and start over when another writer moved it meanwhile."""
+        from .temporary_seat import TEMPORARY_SEAT_FOLDER, TEMPORARY_SEAT_LOCAL_TYPE, TEMPORARY_SEAT_YTYPE
+        if self._pending:
+            raise RuntimeError("the ledger holds unanchored changes: a temporary seat is not noted on top of them")
+        read, last = self.archiver.mnembook.channel_custodian_metadata, None
+        for _attempt in range(6):
+            base = read(self.channel_id) or ""
+            if base and base != self.root_kuri:
+                self.load(base)
+            self._ensured = True
+            self._ensure_record_type(TEMPORARY_SEAT_LOCAL_TYPE, signer=signer, committed_at=committed_at,
+                                     anchor=False)
+            for rec in recs:
+                self._file_sharded_record(dict(rec), TEMPORARY_SEAT_FOLDER, TEMPORARY_SEAT_YTYPE, signer=signer,
+                                          committed_at=committed_at, anchor=False)
+            try:
+                self.anchor(signer=signer, committed_at=committed_at, from_root=base, summary="temporary seat note")
+                return
+            except Exception as exc:  # noqa: BLE001 — told apart by what the chain holds now
+                live = read(self.channel_id) or ""
+                if live == self.root_kuri:
+                    self._pending = []
+                    return                                       # it landed, then the call raised
+                self.roll_back_to_anchored()
+                if live == base:
+                    raise                                        # nobody else wrote: a real refusal
+                last = exc
+        raise RuntimeError("the ledger kept changing: the temporary seat could not be noted") from last
+
+    def list_temporary_seats(self, channel_id: int, *, open_only: bool = True) -> list:
+        """The `temporary_seat` records of one namespace channel, read from the ledger as the chain holds it now; by
+        default only those no run has closed."""
+        from .temporary_seat import TEMPORARY_SEAT_FOLDER
+        if not self._pending:
+            self.refresh()
+        return self._list_sharded_records(
+            TEMPORARY_SEAT_FOLDER, where=lambda r: r.get("channel_id") == int(channel_id)
+            and (not open_only or r.get("status") == "open"))
+
+    # ---- how far a namespace design has come (`physical.design_mark`) ---------------------------------------
+
+    def file_design_mark(self, rec: dict, *, signer: Any, committed_at: str) -> bool:
+        """Move one design's mark forward, in ONE anchor. False: the ledger says this already, and nothing is written.
+        Raises `MarkRefused` for a move that goes back, or for a second job on a request whose first is not over: checked
+        on the ledger the write is built on, and a writer that lands on the same mark in between makes the anchor refuse."""
+        from .design_mark import DESIGN_MARK_FOLDER, DESIGN_MARK_LOCAL_TYPE, DESIGN_MARK_YTYPE, MarkRefused, follow
+        self.base_on_anchored()
+        if follow(rec, self._design_mark(rec["uuid"])) is None:
+            return False
+
+        def stage() -> None:
+            new = follow(rec, self._design_mark(rec["uuid"]))
+            if new is None:                            # another call filed it between the two reads
+                raise MarkRefused("the ledger's mark of this design changed while it was written; read it again")
+            self._ensure_record_type(DESIGN_MARK_LOCAL_TYPE, signer=signer, committed_at=committed_at, anchor=False)
+            self._file_sharded_record(new, DESIGN_MARK_FOLDER, DESIGN_MARK_YTYPE, signer=signer,
+                                      committed_at=committed_at, anchor=False)
+        self._once(stage, signer=signer, committed_at=committed_at)
+        return True
+
+    def _design_mark(self, uuid: str) -> Optional[dict]:
+        from .design_mark import DESIGN_MARK_FOLDER
+        return self._read_sharded_record(DESIGN_MARK_FOLDER, uuid)[0]
+
+    def get_design_mark(self, request_book: str, request_uuid: str, request_at: str) -> Optional[dict]:
+        """The mark of one request's design, from the ledger as this book has it loaded (`base_on_anchored` first)."""
+        from .design_mark import design_mark_uuid
+        return self._design_mark(design_mark_uuid(request_book, request_uuid, request_at))
 
     # ---- domain mappings (the host→resource records) --------
 
@@ -3049,12 +3175,35 @@ class PrincipalBook(Databook):
         from .app_role import OPERATOR_SEAT_LOCAL_TYPE
         return self._define_record_type(OPERATOR_SEAT_LOCAL_TYPE, signer=signer, committed_at=committed_at)
 
-    def file_operator_seat(self, seat_yobj: dict, *, signer: Any, committed_at: str) -> tuple[str, str]:
+    def file_operator_seat_pinned(self, seat_yobj: dict, *, signer: Any, committed_at: str) -> tuple[str, str]:
+        """`file_operator_seat`, decided from the ANCHORED ch1 and pinned to it: when another writer landed in between, it is
+        decided again from what they left, so neither write undoes the other. What did not land leaves nothing behind."""
+        for attempt in range(6):
+            self.base_on_anchored()
+            base, ours = self._tree.root_kuri, None
+            try:
+                filed = self.file_operator_seat(seat_yobj, signer=signer, committed_at=committed_at, anchor=False)
+                ours = self._tree.root_kuri
+                self.anchor(signer=signer, committed_at=committed_at, from_root=base or "",
+                            summary=f"seat {seat_yobj.get('operator_address')}")
+                return filed
+            except BaseException as exc:  # an interrupt too: what was filed must not stay behind
+                now = self._drop_unlanded(base)
+                if not isinstance(exc, Exception):
+                    raise
+                if ours is not None and now == ours:
+                    return filed                                # it landed, and then something after it raised
+                if now is None or now == base or attempt == 5:
+                    raise
+        raise AssertionError("unreachable")
+
+    def file_operator_seat(self, seat_yobj: dict, *, signer: Any, committed_at: str,
+                           anchor: bool = True) -> tuple[str, str]:
         """Seat an operator in the ACTIVE registry at `members/active/<aa>/<bb>/<uuid>.yobj` — re-seating the
         same address supersedes. ENFORCES NEVER-REINSTATE: if the address's uuid is already under
         `members/rotated/`, this RAISES `ValueError` (no override flag) — a dispensed address can never come
-        back. Returns `(kuri, path)`."""
-        from .app_role import MEMBERS_FOLDER, OPERATOR_SEAT_YTYPE
+        back. Returns `(kuri, path)`. `anchor=False` only stages it (`file_operator_seat_pinned`)."""
+        from .app_role import MEMBERS_FOLDER, OPERATOR_SEAT_YTYPE, own_request_book
         self._ensure_current()
         uuid = seat_yobj["uuid"]
         rotated_path = _uuid_shard(f"{MEMBERS_FOLDER}/rotated", uuid)
@@ -3094,8 +3243,31 @@ class PrincipalBook(Databook):
                 seat_yobj = {**seat_yobj, "binds_to": prior_rec["binds_to"],
                              **({"machine_of": prior_rec["machine_of"]}
                                 if isinstance(prior_rec.get("machine_of"), str) else {})}
+        # The operator's OWN request book is KEPT, and never replaced: this record is what puts the book on the list, and
+        # a book off the list is neither read nor protected, while its key and its asks still exist. Half a book on
+        # record may be completed by a pair that agrees with it. Checked only when the pair CHANGES, so another
+        # operator's bad record never stops a plain re-seat.
+        pair = ("request_book", "request_channel")
+        now = {k: seat_yobj[k] for k in pair if k in seat_yobj}
+        had = {}
+        if self._tree.has_path(active_path):
+            prior_rec = json.loads(self._tree.retrieve(active_path, key=self.key))
+            had = {k: prior_rec[k] for k in pair if k in prior_rec}
+            if now and any(now.get(k) != v for k, v in had.items()):
+                raise ValueError(f"{seat_yobj.get('operator_address')!r} already has the request book "
+                                 f"{had.get('request_book')!r}; a seat never replaces it with another")
+            seat_yobj = {**seat_yobj, **had}
+            if had and seat_yobj.get("principal_channel") != prior_rec.get("principal_channel"):
+                own_request_book(seat_yobj)          # a principal channel moved onto the request book stops the list too
+        if now and now != had:
+            own_request_book(seat_yobj)              # the type cannot say "both or neither": said here, for every caller
+            other = self._request_book_also_on(seat_yobj)
+            if other:
+                raise ValueError(f"the request book {seat_yobj['request_book']!r} is already {other!r}'s; each "
+                                 f"operator has their own")
+        self._learn_operator_seat_type(signer=signer)
         return self._file_record(seat_yobj, active_path,
-                                 OPERATOR_SEAT_YTYPE, signer=signer, committed_at=committed_at)
+                                 OPERATOR_SEAT_YTYPE, signer=signer, committed_at=committed_at, anchor=anchor)
 
     def list_operator_seats(self, *, subtree: str = "active", tier: Optional[str] = None) -> list[dict]:
         """The operator_seat records in a subtree (`active` — the live members, the default — or `rotated`),
@@ -3103,6 +3275,186 @@ class PrincipalBook(Databook):
         from .app_role import MEMBERS_FOLDER
         return self._list_records(f"{MEMBERS_FOLDER}/{subtree}",
                                   where=lambda r: tier is None or r.get("tier") == tier)
+
+    def _learn_operator_seat_type(self, *, signer: Any) -> None:
+        """Bring this book's `operator_seat` type up to date, staged into the caller's one anchor: a record that carries
+        a newer field must never be refused by an older copy of the type."""
+        from .app_role import OPERATOR_SEAT_LOCAL_TYPE
+        self.define_type(OPERATOR_SEAT_LOCAL_TYPE, signer=signer, if_absent=True)
+
+    def _all_operator_seats(self) -> list[tuple[str, dict]]:
+        return [(state, rec) for state in ("active", "rotated") for rec in self.list_operator_seats(subtree=state)]
+
+    def _request_book_also_on(self, seat: dict) -> Optional[str]:
+        """Another operator whose record names this seat's request book, by uuid or by channel, or None."""
+        for _state, rec in self._all_operator_seats():
+            if rec.get("operator_address") != seat.get("operator_address") and any(
+                    seat.get(k) is not None and rec.get(k) == seat[k] for k in ("request_book", "request_channel")):
+                return rec.get("operator_address")
+        return None
+
+    def operator_request_books(self) -> list[dict]:
+        """`[{uuid, channel, operator_address, state}]`: every operator's OWN request book, beside the shared one. The
+        ONE list of them: what reads, answers or refuses to hand out a request book asks here.
+
+        ONLY THE CUSTODIAN'S CH1 HOLDS IT. Any other book holds no seats and answers `[]`, which would read as "nobody
+        has one": reach it through a caller that has established the book is ch1, never through whatever inventory is
+        at hand. `state` is the seat's: a `rotated` operator's book stays listed (its key and its asks still exist) but
+        a new ask in it may come from a stolen key. RAISES on a record that names half a book, or one book for two
+        operators: a list that may be incomplete is not a list to protect by (`repair_operator_request_book`)."""
+        from .app_role import own_request_book
+        self._ensure_current()
+        out: list[dict] = []
+        for state, rec in self._all_operator_seats():
+            who = rec.get("operator_address")
+            try:
+                own = own_request_book(rec)
+            except ValueError as exc:
+                raise ValueError(f"the seat of {who!r} names a request book that cannot be read: {exc}") from None
+            if own is None:
+                continue
+            uuid, channel = own
+            clash = next((b for b in out if uuid == b["uuid"] or channel == b["channel"]), None)
+            if clash and (clash["uuid"], clash["channel"], clash["operator_address"]) == (uuid, channel, who):
+                continue                                     # one operator, both folders: the active record stands
+            if clash:
+                raise ValueError(f"the request book {uuid!r} (channel {channel}) of {who!r} is also recorded for "
+                                 f"{clash['operator_address']!r}")
+            out.append({"uuid": uuid, "channel": channel, "operator_address": who, "state": state})
+        return sorted(out, key=lambda b: b["channel"])
+
+    def request_book_records(self, chain: Any = None) -> list[dict]:
+        """`[{operator_address, state, request_book, request_channel, problem}]`: every seat that names a request book,
+        READABLE OR NOT, where `operator_request_books` raises on the first bad one. `chain` (`request_books.ChainView`)
+        checks each against the chain as well."""
+        from .app_role import own_request_book
+        self._ensure_current()
+        out = []
+        for state, rec in self._all_operator_seats():
+            uuid, channel = rec.get("request_book"), rec.get("request_channel")
+            if uuid is None and channel is None:
+                continue
+            problem, other = None, self._request_book_also_on(rec)
+            try:
+                own_request_book(rec)
+            except ValueError as exc:
+                problem = str(exc)
+            problem = problem or (f"also recorded for {other}" if other else None) or (
+                chain.pair_problem(uuid, channel, rec.get("operator_address")) if chain is not None else None)
+            if chain is not None and not problem and state == "active" and rec.get("operator_address") not in chain.seated(channel):
+                problem = f"{rec.get('operator_address')} is not seated on channel {channel}"
+            out.append({"operator_address": rec.get("operator_address"), "state": state, "request_book": uuid,
+                        "request_channel": channel, "problem": problem})
+        return out
+
+    def repair_operator_request_book(self, operator_address: str, *, request_book: Optional[str],
+                                     request_channel: Optional[int], signer: Any, committed_at: str,
+                                     chain: Any = None, dry_run: bool = False,
+                                     forget_channel: Optional[int] = None, read_at: Optional[str] = None) -> Any:
+        """The way back from a record that makes `operator_request_books` raise: give `operator_address`'s seat, active
+        or rotated, the right pair, or `None, None` to take it off. Either way each value the record named must stay on
+        it or on another operator's, so no repair can drop a book from the list. A record with nothing wrong is refused.
+
+        With `chain` (`request_books.ChainView`) a record the chain contradicts is also wrong, the new pair must be a
+        request book there, and a value may be dropped when the chain shows it hides no book. `forget_channel` names the
+        ONE channel a person says is not this operator's book, and counts only beside a new pair. `dry_run` returns
+        `{path, problem, before, after, drops, read_at}` and files nothing; `drops` is every channel the record stops
+        naming. `read_at` is the root that was decided from: given back with the write, a ch1 that has moved since refuses.
+
+        Decided from the ANCHORED ch1 and pinned to it: another writer's change in between is a refusal, never undone,
+        and a write that did not land leaves nothing behind for the next one to carry."""
+        from .app_role import MEMBERS_FOLDER, OPERATOR_SEAT_YTYPE, operator_seat_uuid, own_request_book
+        self.base_on_anchored()
+        base = self._tree.root_kuri
+        if read_at is not None and base != read_at:
+            raise ValueError("the principal book changed since the plan was read")
+        uuid = operator_seat_uuid(operator_address)
+        here = [(p, json.loads(self._tree.retrieve(p, key=self.key)))
+                for p in (_uuid_shard(f"{MEMBERS_FOLDER}/{state}", uuid) for state in ("active", "rotated"))
+                if self._tree.has_path(p)]
+        if not here:
+            raise ValueError(f"{operator_address!r} has no seat on record")
+
+        def wrong_with(rec: dict) -> Optional[str]:
+            try:
+                own_request_book(rec)
+            except ValueError as exc:
+                return str(exc)
+            other = self._request_book_also_on(rec)
+            if other:
+                return f"also recorded for {other}"
+            pair = (rec.get("request_book"), rec.get("request_channel"))
+            return chain.pair_problem(*pair, operator_address) if chain is not None and pair != (None, None) else None
+        path, cur, problem = next(((p, rec, why) for p, rec in here if (why := wrong_with(rec))), (None, None, None))
+        if cur is None:
+            raise ValueError(f"the request book on {operator_address!r}'s seat reads correctly; nothing to repair")
+        fixed = {k: v for k, v in cur.items() if k not in ("request_book", "request_channel")}
+        if not (request_book is None and request_channel is None):
+            fixed.update(request_book=request_book, request_channel=request_channel)
+            own_request_book(fixed)
+            other = self._request_book_also_on(fixed)
+            if other:
+                raise ValueError(f"the request book {request_book!r} is {other!r}'s; each operator has their own")
+            wrong = chain.pair_problem(request_book, request_channel, operator_address) if chain is not None else None
+            if wrong:
+                raise ValueError(f"that is not an operator's own request book: {wrong}")
+        # NOTHING NAMED IS LOST: each value this record drops is still on another operator's. A list that raises is safe;
+        # one that reads clean without a book that exists is not. (Its own principal channel was never a request book.)
+        # Whether a value is a plain typo only the chain can say: such a record stays for a caller that asks it.
+        others = [rec for _state, rec in self._all_operator_seats() if rec.get("operator_address") != operator_address]
+        drops: list = []
+        for k in ("request_book", "request_channel"):
+            v = cur.get(k)
+            if v is None or str(v).strip().lower() == str(fixed.get(k)).lower():
+                continue
+            named = chain.names(k, v) if chain is not None else None
+            if named is not None and named not in (request_channel, *(d["channel"] for d in drops)):
+                drops.append({"channel": named, "is": chain.explained(named), "seated": chain.seated(named),
+                              "operator_is_seated": operator_address in chain.seated(named)})
+            if k == "request_channel" and v == cur.get("principal_channel"):
+                continue
+            meant = named is not None and request_channel is not None and named == forget_channel
+            if not (any(rec.get(k) == v for rec in others) or meant
+                    or (chain is not None and (named is None or not chain.ours(named)))):
+                raise ValueError(f"no other seat names {k} {v!r}: dropping it would leave a book unlisted. What is wrong "
+                                 f"with the record: {problem}. If something else is wrongly recorded there, mend that first")
+        if dry_run:
+            return {"path": path, "problem": problem, **{name: {k: rec.get(k) for k in ("request_book", "request_channel")}
+                                     for name, rec in (("before", cur), ("after", fixed))}, "drops": drops,
+                    "read_at": base}
+        filed = ours = None
+        try:
+            self._learn_operator_seat_type(signer=signer)
+            filed = self._file_record({**fixed, "updated_at": committed_at}, path, OPERATOR_SEAT_YTYPE, signer=signer,
+                                      committed_at=committed_at, anchor=False)
+            ours = self._tree.root_kuri
+            self.anchor(signer=signer, committed_at=committed_at, from_root=base or "",
+                        summary=f"repair the request book on {operator_address}'s seat")
+        except BaseException as exc:  # an interrupt too: what was filed must not stay behind
+            now = self._drop_unlanded(base)
+            if not isinstance(exc, Exception):
+                raise                                           # told to stop: stop, whatever landed
+            if now is not None and now == ours:
+                return filed                                    # it landed, and then something after it raised
+            if now is not None and now != base:
+                raise ValueError("the principal book changed while this was being written") from exc
+            raise
+        return filed
+
+    def _drop_unlanded(self, base: Optional[str]) -> Optional[str]:
+        """After a failed write: back to the root the chain holds, returned; when the chain cannot be asked, back to
+        `base`, the root this session started from, and None. The filed tree is already in the local projection, and the
+        next writer over it would carry it onto the chain, and drop whatever another writer had landed."""
+        try:
+            return self.roll_back_to_anchored()["anchored"]
+        except Exception:  # noqa: BLE001 — the write's own failure is what is reported
+            self._pending = []
+            try:
+                self.load(base or "")
+            except Exception:  # noqa: BLE001 — the store is gone as well: nothing here can put it back
+                logging.getLogger(__name__).error("ch%s: a write that did not land is still in the local projection; "
+                                                  "load the anchored root before writing again", self.channel_id)
+            return None
 
     def rotate_operator_seat(self, operator_address: str, *, rotated_to: str, reason: Optional[str] = None,
                              signer: Any, committed_at: str) -> tuple[str, str]:
@@ -3129,6 +3481,10 @@ class PrincipalBook(Databook):
                                       rotated_at=committed_at, rotated_to=rotated_to, reason=reason,
                                       console_user_id=_kept_console_user_id(cur),
                                       uuid=uuid)
+        # The operator's own request book outlives the address: off this record it would be off the list. Moved AS IT IS,
+        # not checked again: an address that cannot be retired is worse than a pair that needs a repair.
+        rotated.update({k: cur[k] for k in ("request_book", "request_channel") if k in cur})
+        self._learn_operator_seat_type(signer=signer)
         rotated_path = _uuid_shard(f"{MEMBERS_FOLDER}/rotated", uuid)
         return self._move_leaf(rotated, rotated_path, active_path, OPERATOR_SEAT_YTYPE,
                                signer=signer, committed_at=committed_at)

@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -248,6 +249,31 @@ def _env_window_locked(window: dict):
 NAMESPACE_READ_TIMEOUT = 5.0
 
 
+def _later(a: Any, b: Any) -> bool:
+    """Whether time `a` is after time `b`. False when either is not a time."""
+    try:
+        x, y = (datetime.fromisoformat(str(t).replace("Z", "+00:00")) for t in (a, b))
+    except ValueError:
+        return False
+    return (x if x.tzinfo else x.replace(tzinfo=timezone.utc)) > (y if y.tzinfo else y.replace(tzinfo=timezone.utc))
+
+
+def _moved_whole(design: Any) -> list:
+    """`[(old path, new path)]` of the folders a design's reply says moved with their contents, deepest first: one that left
+    another is not where the other went."""
+    rows = _entries(design.get("namespaces")) if isinstance(design, dict) else ()
+    return sorted(((n["old_path"], n["path"]) for n in rows if isinstance(n, dict) and _namespace_path(n.get("old_path"))
+                   and _namespace_path(n.get("path"))), key=lambda x: -x[0].count("/"))
+
+
+def _follow(path: Any, went: list) -> Any:
+    """Where a path is after one reply's moves: under the new path of the nearest folder that moved, else as it was."""
+    for old, new in went if isinstance(path, str) else ():
+        if path == old or path.startswith(old + "/"):
+            return new + path[len(old):]
+    return path
+
+
 def _namespace_path(value) -> bool:
     """Is `value` a well-formed namespace path (`/team`, `/acme/press`)? The archivist's own rule
     (`physical.app_registry.validate_namespace_path`), so a path the room shows is one a request can name."""
@@ -332,6 +358,7 @@ class BookService:
         self._index_client = index_client or self._httpx_index
         import threading
         self._clients: dict = {}
+        self._landed: dict = {}             # (archive, book) -> this room's last landed push, for `head`
         self._worktrees: dict = {}
         self._worktree_fps: dict = {}       # wkey -> the door fingerprint the worktree was built through
         self._log_locks: dict = {}
@@ -487,7 +514,7 @@ class BookService:
         use it. This is about what is put in front of a reader."""
         coords = self.join._read(archive, "books.json") or {}
         held = self._held(archive)
-        rb = (self.request_book(archive) or {}).get("book")
+        rb = (self.join._read(archive, "requests.json") or {}).get("book")    # an adopted one is labelled: hidden below
         learned_labels = self._learned_book_labels(archive)
         fresh = self._unseen_grants(archive)
         rows = []
@@ -512,7 +539,7 @@ class BookService:
     # ------------------------------------------------------------- granted, and not yet opened
 
     def _granted(self, archive: str) -> dict:
-        """`granted.json` in the acting identity's folder: `{book: {collected_at, seen}}`. A corrupt file is
+        """`granted.json` in the acting identity's folder: `{book: {collected_at, seen, v1?}}`. A corrupt file is
         an empty record — the badge is news, and losing it costs a badge, never a book."""
         try:
             g = self.join._read(archive, "granted.json") or {}
@@ -523,15 +550,24 @@ class BookService:
     def _unseen_grants(self, archive: str) -> set:
         return {b for b, rec in self._granted(archive).items() if isinstance(rec, dict) and not rec.get("seen")}
 
-    def record_granted(self, archive: str, books: list) -> None:
+    def v1_grants(self, archive: str) -> list:
+        """The books whose key reached this born-native identity in a v1 (not post-quantum) grant, as `collect_keys`
+        recorded when it took each one, and still held. Opening the book does not clear it: the v1 grant is still on
+        the chain."""
+        held = self._held(archive)
+        return sorted(b for b, rec in self._granted(archive).items()
+                      if b in held and isinstance(rec, dict) and rec.get("v1") is True)
+
+    def record_granted(self, archive: str, books: list, v1: "list | tuple" = ()) -> None:
         """Remember that these books' keys were just collected for the acting identity. A collection only
         ever happens for a key NOT already held, so it is always news — a book whose key was lost and is
-        granted again is new again, rather than keeping an old `seen`."""
+        granted again is new again, rather than keeping an old `seen`. `v1` names those of them that
+        `collect_keys` found sealed v1 to a born-native identity (`v1_grants`)."""
         from content.keyring import atomic_write_text
         with self._log_lock(archive):
             g = self._granted(archive)
             for b in books:
-                g[b] = {"collected_at": _now(), "seen": False}
+                g[b] = {"collected_at": _now(), "seen": False, **({"v1": True} if b in v1 else {})}
             atomic_write_text(os.path.join(self.join.workspace(archive), "granted.json"),
                               json.dumps(g, indent=2), mode=0o600)
 
@@ -601,6 +637,7 @@ class BookService:
         pb = self.principal_book(archive)
         if not pb:
             return None
+        ws = self.join.workspace(archive)
         try:
             kl, _ = self.worktree(archive, pb["book"])
             raw = kl.read_shallow("/whoami.yobj")
@@ -609,12 +646,19 @@ class BookService:
             return None
         if not isinstance(whoami, dict) or whoami.get("ytype") != "/ytypes/whoami/":
             return None
+        self._remember_request_book(ws, self._named_request_book(whoami))
         root = None
         try:
             root = kl.root_kuri
         except Exception:  # noqa: BLE001
             root = None
         return whoami, root
+
+    def custodian_address(self, archive: str) -> Optional[str]:
+        """The custodian's address as their whoami, read live, says it; None when it was not read or names none."""
+        live = self.live_whoami(archive)
+        c = (((live[0] if live else None) or {}).get("custodian") or {}).get("address")
+        return c if isinstance(c, str) and c else None
 
     def _vault_identity(self, archive: str) -> tuple:
         """`(vault_root, identity_dir_name)` for this archive's bound identity, or `(root, None)`.
@@ -699,7 +743,7 @@ class BookService:
         rows = {b["uuid"]: dict(b) for b in self.books(archive)}
         projects: list = []
         detail: dict = {}
-        whoami_stamp = None
+        whoami_stamp = whoami_at = None
         if ident:
             # LIVE FIRST. The vault is refreshed from the live leaf when they differ, so the CLI and the
             # room agree afterwards; the vault copy is only the answer when the book cannot be read.
@@ -722,6 +766,7 @@ class BookService:
                     whoami_stamp = stamp
                 else:
                     whoami_stamp = {"principal_root": live_root, "fetched_at": _now(), "source": "live"}
+                whoami_at = (whoami or {}).get("updated_at")
                 for entry in (whoami or {}).get("projects") or []:
                     # whoami 2.2.0: the namespace the project lives in, when the custodian recorded one
                     ns = entry.get("namespace")
@@ -796,7 +841,11 @@ class BookService:
         # the namespace the whoami records for its project — a project's repo and volume sit directly in it,
         # whether the project is a manifest there or (N2) the namespace itself
         book_ns = self._learned_book_namespaces(archive)
+        replies = self._replies_in_order(archive)
         for slot in projects:
+            for row in replies if slot.get("namespace") else ():    # a whoami from before a folder moved says its old path
+                if not _later(whoami_at, row.get("at")):
+                    slot["namespace"] = _follow(slot["namespace"], _moved_whole(row.get("design")))
             for b in slot["books"]:
                 ns = book_ns.get(b["uuid"]) or slot.get("namespace")
                 if ns:
@@ -852,6 +901,7 @@ class BookService:
                 _p["project_uuid"] = _puuid(_p.get("project_id") or "") if _p.get("project_id") else None
             except Exception:  # noqa: BLE001 — decoration; never cost the holdings
                 _p["project_uuid"] = None
+        known, unnamed = self._folder_names(archive, projects, whoami_at)
         return {"projects": projects, "offered": offered, "whoami_stamp": whoami_stamp,
                 "in_namespace": [{"namespace": k, "books": sorted(v, key=lambda r: str(r.get("label") or ""))}
                                  for k, v in sorted(in_namespace.items())],
@@ -859,8 +909,12 @@ class BookService:
                               for k, v in sorted(ungrouped.items())],
                 # every namespace a record has named to this room: its path, and its channel when a custodian's
                 # reply said which (`via` says which record) — the names the namespace tree reads chain parents by
-                "namespaces": self._known_namespaces(archive, projects),
+                "namespaces": known,
+                # folders this room could name before they moved along with another, and cannot now
+                "unnamed": unnamed,
                 "book_detail": detail,
+                # keys that came sealed v1 to a born-native identity, whichever caller collected them
+                "v1_for_born_native": self.v1_grants(archive),
                 "note": ("a book's project is only known when the operator learned it — the whoami names "
                          "projects and roles, not which book belongs to which, so the rest are grouped by "
                          "the purpose the custodian recorded")}
@@ -1020,6 +1074,7 @@ class BookService:
         one (`create_book` / `new_project` with `params.namespace`), matched to the reply by `request_uuid`. A
         reply is the custodian's word and wins over the ask."""
         out: dict = {}
+        told: dict = {}                         # when each was said
         asked = {e["uuid"]: e.get("namespace") for e in self._filed_log(archive)
                  if isinstance(e.get("uuid"), str) and _namespace_path(e.get("namespace"))}
         for row in self._mailbox_summaries(archive):
@@ -1033,10 +1088,41 @@ class BookService:
             made = [row["created_book"]] if isinstance(row.get("created_book"), str) else []
             made += [b for b in _entries(row.get("shared_books")) if isinstance(b, str)]
             for b in made:
-                out.setdefault(b, ns)
+                if b not in out:
+                    out[b], told[b] = ns, str(row.get("at") or "")
+        # a design moves books that exist: its reply names each by channel, and the newest one says where it is. A folder that
+        # moved with its contents took its books along: what was told of them before names its old path
+        moved: dict = {}
+        for row in self._replies_in_order(archive):
+            design, at = row.get("design"), str(row.get("at") or "")
+            if not isinstance(design, dict):
+                continue
+            went = _moved_whole(design)
+            for b in [b for b in out if went and not _later(told[b], at)]:     # told after the move: it means a new folder there
+                out[b] = _follow(out[b], went)
+            moved = {ch: _follow(ns, went) for ch, ns in moved.items()}
+            moved.update(design.get("moved_books") if isinstance(design.get("moved_books"), dict) else {})
+        if moved:
+            for uuid, info in (self.join._read(archive, "books.json") or {}).items():
+                ns = moved.get(str((info or {}).get("channel"))) if isinstance(info, dict) else None
+                if _namespace_path(ns):
+                    out[uuid] = ns
         return out
 
-    def _known_namespaces(self, archive: str, projects: Optional[list] = None) -> list:
+    def _replies_in_order(self, archive: str) -> list:
+        """The custodian's replies, oldest first: a later one is the truth about a folder an earlier one made. Of a design's
+        replies only the newest per request is here: an UNDO answers the same request, and takes back what the first said."""
+        rows = sorted((r for r in self._mailbox_summaries(archive)
+                       if r.get("kind") == "response" and r.get("status") != "rejected"), key=lambda r: str(r.get("at") or ""))
+        newest = {r["request_uuid"]: id(r) for r in rows if isinstance(r.get("design"), dict)
+                  and isinstance(r.get("request_uuid"), str)}
+        return [r for r in rows if not isinstance(r.get("design"), dict)
+                or newest.get(r.get("request_uuid"), id(r)) == id(r)]
+
+    def _design_replies(self, archive: str) -> list:
+        return [r["design"] for r in self._replies_in_order(archive) if isinstance(r.get("design"), dict)]
+
+    def _known_namespaces(self, archive: str, projects: Optional[list] = None, whoami_at: Any = None) -> list:
         """Every namespace a record has NAMED to this room, as `[{path, channel, via}]`: a custodian's reply
         (`namespace:` with `namespace_channel:` — a `create_namespace`, a `new_project` or `create_book` placed in
         one) and the whoami's project namespaces. `channel` is None unless a reply said which. Never a guess: the
@@ -1045,24 +1131,91 @@ class BookService:
         An ASK is not here: a `create_namespace` still pending (or rejected) names a namespace that may never exist,
         and the tree and the pickers must not show it as one. An ask's namespace only names the book its reply
         made (`_learned_book_namespaces`)."""
+        return self._folder_names(archive, projects, whoami_at)[0]
+
+    def _folder_names(self, archive: str, projects: Optional[list] = None, whoami_at: Any = None) -> tuple:
+        """`(the known namespaces, the UNNAMED ones)`. Unnamed: a folder this room could name, that went along with one that
+        moved, in a reply that did not say what it is now: `{path, top, was}`. Its `path` is the room's own word for it
+        (`/team/lab/(was deep)`), never a name: the custodian has to say that."""
         found: dict = {}
+        lost: dict = {}                         # {where it would be if it kept its name: {was, channel, top}}
+        gone: dict = {}                         # {path a folder was retired or moved from: when}, until it is made again
+        left: dict = {}                         # {path a folder left with its contents: when}: what was under it went too
+
+        def number(channel):
+            return channel if isinstance(channel, int) and not isinstance(channel, bool) and channel > 0 else None
+
+        def forget(channel, path=None):
+            """No folder of this channel is known by its name any more, nor (a retirement) one at `path` with no channel."""
+            ch = number(channel)
+            for p in [p for p, s in found.items() if (ch and s["channel"] == ch) or (p == path and not (ch and s["channel"]))]:
+                del found[p]
+            for p in [p for p, s in lost.items() if (ch and s["channel"] == ch) or path in (p, s["was"], s["top"])]:
+                del lost[p]
 
         def add(path, channel, via):
             if not _namespace_path(path):
                 return
-            ch = channel if isinstance(channel, int) and not isinstance(channel, bool) and channel > 0 else None
+            ch = number(channel)
+            gone.pop(path, None)
+            left.pop(path, None)
+            for p in [p for p, s in lost.items() if p == path or (ch and s["channel"] == ch)]:
+                del lost[p]
+            if ch is not None and path in found and found[path]["channel"] not in (None, ch):
+                del found[path]                 # the name was given again: the newest reply says which channel has it
+            if ch is not None:
+                for p in [p for p, s in found.items() if s["channel"] == ch and p != path]:
+                    del found[p]                # moved: one channel has one name, and an older whoami may say the old one
+                    gone[p] = at
             slot = found.setdefault(path, {"path": path, "channel": None, "via": via})
             if ch is not None and slot["channel"] is None:
                 slot.update(channel=ch, via=via)
 
-        for row in self._mailbox_summaries(archive):
-            # a rejected reply names a namespace that was never made
-            ns = row.get("namespace") if row.get("kind") == "response" and row.get("status") != "rejected" else None
+        at = None
+        for row in self._replies_in_order(archive):     # a rejected one names a namespace that was never made
+            ns, at = row.get("namespace"), row.get("at")
             if isinstance(ns, dict):
                 add(ns.get("path"), ns.get("channel"), "a reply from your custodian")
+            if isinstance(row.get("design"), dict):     # one design, many folders; retirements come last in it
+                went = _moved_whole(row["design"])
+                order = [old for old, _new in went]
+                for made in sorted((m for m in _entries(row["design"].get("namespaces")) if isinstance(m, dict)),
+                                   key=lambda m: order.index(m["old_path"]) if m.get("old_path") in order else len(order)):
+                    old, new = made.get("old_path"), made.get("path")
+                    if old in order:                    # its new channel, and the old folder with everything in it is gone
+                        for p in [p for p in lost if p.startswith(old + "/")]:
+                            s = lost.pop(p)
+                            lost[_follow(p, [(old, new)])] = {**s, "top": new}
+                        forget(made.get("old_channel"), old)
+                        for p in [p for p in found if p.startswith(old + "/")]:
+                            lost[_follow(p, [(old, new)])] = {"was": p, "channel": found.pop(p)["channel"], "top": new, "at": at}
+                        left[old] = at
+                    add(new, made.get("channel"), "a reply from your custodian")
+                    for f in _entries(made.get("folders")) if old in order else ():      # what went along, by its new name
+                        if isinstance(f, dict):
+                            add(f.get("path"), f.get("channel"), "a reply from your custodian")
+                for r in _entries(row["design"].get("retired")):
+                    if isinstance(r, dict):
+                        forget(r.get("channel"), r.get("path"))
+                        if isinstance(r.get("path"), str) and r["path"] not in found:
+                            gone[r["path"]] = at
         for p in projects or []:
-            add(p.get("namespace"), None, "your whoami")
-        return sorted(found.values(), key=lambda n: n["path"])
+            ns = p.get("namespace")
+            went = [gone[ns]] if ns in gone else []
+            if ns in lost:                      # an older whoami, read as if the folder kept its name: not a word on its name
+                went.append(lost[ns]["at"])
+            if isinstance(ns, str) and ns not in found:
+                went += [when for old, when in left.items() if ns == old or ns.startswith(old + "/")]
+            if all(_later(whoami_at, when) for when in went):       # not from a whoami written before the folder went
+                add(ns, None, "your whoami")
+        unnamed = []
+        for p, s in sorted(lost.items()):
+            up = p
+            while up not in found and up != s["top"]:
+                up = up.rpartition("/")[0]
+            unnamed.append({"top": s["top"], "was": s["was"], "carried": p,
+                            "path": up + "".join(f"/(was {seg})" for seg in p[len(up):].split("/") if seg)})
+        return sorted(found.values(), key=lambda n: n["path"]), unnamed
 
     def namespace_reader(self, archive: str):
         """`(reader, None)` — something with `supports_namespaces()` and `namespace_ancestors(channel)` that reads
@@ -1181,12 +1334,35 @@ class BookService:
         except Exception:  # noqa: BLE001 — no signer means an unsigned listing, which the index judges
             return None
 
+    #: How long a push of this room is answered as the latest commit while the index has not shown it. The index follows
+    #: the chain in minutes; past this, what the index says stands, whatever became of the push.
+    PUSH_SEEN_S = 1800.0
+
+    def note_push(self, archive: str, book: str, commit_kuri: Optional[str], root: Optional[str],
+                  seq: Optional[int] = None, from_root: Optional[str] = None) -> None:
+        """A push of this room LANDED: `head` answers it until the index has it (#257). `from_root`: the root it was
+        made over. In memory only: after a restart, `head` is the index's word alone."""
+        if not (commit_kuri and root):
+            return
+        last = self._landed.get((archive, book))
+        before = {from_root} if from_root else set()
+        if last and time.monotonic() - last["at"] < self.PUSH_SEEN_S:
+            before |= last["before"] | {last["root_kuri"]}
+        self._landed[(archive, book)] = {"commit_kuri": commit_kuri, "root_kuri": root, "seq": seq,
+                                         "before": before - {root}, "at": time.monotonic()}
+
     def head(self, archive: str, book: str) -> dict:
-        """Live anchor info from the deployment's index — root kuri always; the richer /head
-        row (anchored block etc.) when the index maintains it. A 421 carries the deployment's
-        OWN who-serves-it hint; transport failures degrade to an error field, never a 500."""
+        """What the deployment's index says is anchored: `root_kuri`, and `head`, the latest commit's row, when the
+        index keeps one. A 421 carries the deployment's OWN who-serves-it hint; transport failures degrade to an
+        error field, never a 500.
+
+        THE INDEX FOLLOWS THE CHAIN, so for some minutes after a push both can still be the commit before (#257).
+        A push of this room is known here (`note_push`): until the index has it, `head` is that commit, with
+        `head_behind`. `root_kuri` stays the index's own: it is what the index's listings are read at. A row that is
+        not the root's own is an older commit, and is left out, with `head_behind`."""
         import httpx
         out: dict = {"book": book}
+        row = None
         try:
             client = self._index_client(archive)
             r = client.get(f"/books/{book}/root_kuri")
@@ -1210,40 +1386,154 @@ class BookService:
                 out["error"] = f"index answered {r.status_code}"
             h = client.get(f"/books/{book}/head")
             if h.status_code == 200:
-                out["head"] = h.json()
+                with contextlib.suppress(ValueError):       # a row that is not JSON never costs the root
+                    row = h.json()
         except (httpx.HTTPError, OSError) as e:
             out["error"] = f"index unreachable: {type(e).__name__}"
+        self._latest_commit(out, row if isinstance(row, dict) else None, self._landed.get((archive, book)))
         return out
+
+    def _latest_commit(self, out: dict, row: Optional[dict], pushed: Optional[dict]) -> None:
+        """Put the latest commit known into `out`: the index's row for its root, or this room's push. The push is
+        answered only when it is PROVABLY the later one: the index's root is the push's own, or one known to come before
+        it, or its row counts fewer commits. A root that may be someone else's later commit is never called behind ours."""
+        root = out.get("root_kuri")
+        own = row is not None and not (root and row.get("root_kuri") and row["root_kuri"] != root)   # the root's own row
+        if pushed and time.monotonic() - pushed["at"] < self.PUSH_SEEN_S:
+            seq, mine = (row or {}).get("seq"), pushed["seq"]
+            fewer = own and isinstance(seq, int) and isinstance(mine, int) and seq < mine
+            there = root == pushed["root_kuri"]
+            if fewer or (there and not own) or (not there and (not root or root in pushed["before"])):
+                out["head"] = {k: pushed[k] for k in ("commit_kuri", "seq", "root_kuri")}
+                out.pop("empty", None)
+                if row is not None or not there:
+                    out["head_behind"] = True
+                    out["note"] = "head is the commit this room pushed; the index has not caught up with it yet"
+                return
+        if own:
+            out["head"] = row
+        elif row is not None:
+            out["head_behind"] = True
+            out["note"] = "the index has not caught up with this book's latest commit; its history shows it"
 
     # -------------------------------------------------------------- requests
 
     def request_book(self, archive: str) -> Optional[dict]:
-        """The archive's request book: what the operator configured, else the one the custodian LABELLED.
+        """The request book this identity FILES into, or None when it is not known (`_request_lane` says why)."""
+        return self._request_lane(archive)[0]
 
-        The fallback is what makes the lane work at all now that the book is not displayed. Configuring
-        it by hand meant typing a uuid, and the only place that uuid was visible was the books table it
-        has just been removed from — so an operator who had never opened the settings panel could not
-        file an ask and could not find out why. The custodian already named the book when they sealed the
-        keyring entry; that is the same signal `principal()` uses, and it needs no panel."""
+    def request_lane(self, archive: str) -> tuple:
+        """`(the request book | None, why there is none | None)`, from one look."""
+        return self._request_lane(archive)
+
+    def _request_lane(self, archive: str, *, filing: bool = False) -> tuple:
+        """`(the request book to file into | None, why there is none | None)`.
+
+        THE CUSTODIAN'S WHOAMI NAMES IT, whatever the book is labelled. The book it names is used when its key is here;
+        when it is not, NOTHING is filed: the other request book is read by other people, so using it instead would
+        quietly show them the ask. It wins over a book configured before the custodian named this one; a choice made in
+        Settings knowing that (`over`) stands.
+
+        `filing` always reads the whoami (it dials the archive anyway). Otherwise, for display and polling, it is read
+        only when this room knows several request books, or was last told of one it does not know.
+
+        WHEN IT CANNOT BE READ, the name last read stands in for display. For a filing that name can only REFUSE, never
+        choose: it may be older than the seat. With one request book and no other name, filing goes on as it always did;
+        with several, only the person's own choice in Settings settles it.
+
+        With NO name to go by: the configured book, else the ONE the custodian labelled whose key is here. The label is
+        what makes the lane work with no settings panel ever opened. Several are never guessed between."""
         cfg = self.join._read(archive, "requests.json")
-        if cfg and cfg.get("book"):
-            return cfg
+        cfg = cfg if isinstance(cfg, dict) and cfg.get("book") else None
         coords = self.join._read(archive, "books.json") or {}
-        # EXACTLY ONE match, and one this operator can actually write to. The label is the custodian's
-        # free text, so two books can plausibly match ("request book (governance asks)", "Request book
-        # scans, 1890") — and picking whichever sorted first would file every ask into a book the
-        # custodian's loop never reads, while `file_request` still answered "fast_forward". The configured
-        # path already refuses a book with no key (`set_request_book`); adopting one silently would be a
-        # weaker rule reached by accident.
         held = self._held(archive)          # an unreadable ring adopts nothing
-        matches = [(uuid, info) for uuid, info in sorted(coords.items())
-                   if _is_request_book(info) and uuid in held
-                   and str(info.get("channel") or "").lstrip("-").isdigit()]
-        if len(matches) != 1:
-            return None      # none, or an ambiguity a human has to resolve by configuring it explicitly
-        uuid, info = matches[0]
-        return {"book": uuid, "channel": int(info["channel"]), "adopted": True,
-                "label": info.get("label")}
+
+        def usable(uuid: str) -> Optional[dict]:
+            info = coords.get(uuid) or {}
+            if uuid not in held or not str(info.get("channel") or "").lstrip("-").isdigit():
+                return None
+            return {"book": uuid, "channel": int(info["channel"]), "adopted": True, "label": info.get("label")}
+
+        labelled = {uuid for uuid, info in coords.items() if _is_request_book(info)}
+        several = len(labelled | ({cfg["book"]} if cfg else set())) > 1
+        known = {cfg["book"], cfg.get("over")} if cfg else labelled
+        last = self._last_named_request_book(archive)
+        named = None
+        if filing or several or (last and last not in known):
+            state, named = self._whoami_request_book(archive)
+            if state == "unreadable":
+                chosen = cfg and (cfg.get("over") or cfg.get("unread"))
+                if filing and ((several and not chosen) or (last and last not in known)):
+                    return None, ("your custodian's record, which says which request book is yours, could not be read "
+                                  "just now. Nothing was filed: try again, or choose the request book under Settings")
+                named = None if filing else last
+        if named and not (cfg and named in (cfg["book"], cfg.get("over"))):
+            lane = usable(named)
+            return (lane, None) if lane else (None, (
+                f"your custodian's record names a request book ({named}) whose key this room does not hold yet: collect "
+                f"your keys, then ask again. Nothing was filed, because any other request book can be read by other "
+                f"people. To use another one anyway, choose it under Settings"))
+        if cfg:
+            return cfg, None
+        lanes = [lane for lane in map(usable, sorted(labelled)) if lane]
+        if len(lanes) > 1:
+            return None, ("this room holds several request books and your custodian's record does not say which one is "
+                          "yours: choose it under Settings")
+        return (lanes[0] if lanes else None), None
+
+    def _whoami_request_book(self, archive: str) -> tuple:
+        """`("read", the request book the custodian's whoami names now, or None when it names none)`, or
+        `("unreadable", None)`. No whoami in the principal book is an answer; a read that failed is not one."""
+        pb = self.principal_book(archive)
+        if not pb:
+            return "read", None                  # there is nowhere the custodian could have said it
+        ws = self.join.workspace(archive)        # before the read: the active identity may change during it
+        try:
+            whoami = json.loads(self.worktree(archive, pb["book"])[0].read_shallow("/whoami.yobj"))
+        except Exception as exc:  # noqa: BLE001 — sorted here
+            from content.navigate import NotInTree
+            if not isinstance(exc, NotInTree):
+                return "unreadable", None
+            whoami = None
+        named = self._named_request_book(whoami)
+        self._remember_request_book(ws, named)
+        return "read", named
+
+    _NAMED_FILE = "request-book-named.json"
+
+    def _remember_request_book(self, ws: str, named: Optional[str]) -> None:
+        """Keep the name a LIVE read of the whoami gave, in the identity folder it was read for. EVERY live read calls
+        this: one that did not would leave an older name to answer for the next failed read."""
+        from content.keyring import atomic_write_text
+        path = os.path.join(ws, self._NAMED_FILE)
+        try:
+            with open(path, encoding="utf-8") as f:
+                if json.load(f) == {"book": named}:
+                    return
+        except (OSError, ValueError):
+            pass
+        try:
+            atomic_write_text(path, json.dumps({"book": named}), mode=0o600)
+        except OSError:
+            pass                                 # the live answer stands; only the memory of it is missing
+
+    def _last_named_request_book(self, archive: str) -> Optional[str]:
+        """The request book the whoami named when it was last read, else what the vault's copy of it names. Local."""
+        seen = self.join._read(archive, self._NAMED_FILE)
+        if isinstance(seen, dict) and "book" in seen:
+            return seen["book"] if isinstance(seen["book"], str) else None
+        try:
+            from content import operator_vault as ov
+            root, ident = self._vault_identity(archive)
+            return self._named_request_book(ov.read_whoami(root, archive, ident)[0]) if ident else None
+        except Exception:  # noqa: BLE001 — no vault copy says nothing, and the caller handles nothing
+            return None
+
+    @staticmethod
+    def _named_request_book(whoami: Any) -> Optional[str]:
+        custodian = whoami.get("custodian") if isinstance(whoami, dict) else None
+        named = custodian.get("request_book") if isinstance(custodian, dict) else None
+        return named if isinstance(named, str) and named else None
 
     def set_request_book(self, archive: str, book: str, channel: int) -> dict:
         from content.keyring import KeyRing, atomic_write_text
@@ -1252,6 +1542,12 @@ class BookService:
             raise JoinError(f"{archive}: you hold no key for {book} — a request book needs "
                             "your seat's key (register or collect keys first)")
         cfg = {"book": book, "channel": int(channel)}
+        state, named = self._whoami_request_book(archive)
+        if state == "unreadable":
+            cfg["unread"] = True       # chosen while the record could not be read: the choice stands until it can be
+            named = self._last_named_request_book(archive)
+        if named and named != book:
+            cfg["over"] = named        # chosen knowing the custodian named that one; a book named later wins again
         atomic_write_text(os.path.join(self.join.workspace(archive), "requests.json"),
                           json.dumps(cfg, indent=2), mode=0o600)
         return cfg
@@ -1431,7 +1727,8 @@ class BookService:
         import physical.requests as _pr
         # an archivist older than NS1a has no create_namespace: the vocabulary is still served, without it
         ns_params = getattr(_pr, "CREATE_NAMESPACE_PARAMS", None)
-        kinds = [k for k in getattr(_pr, "REQUEST_KINDS", ()) if ns_params is not None or k != "create_namespace"]
+        kinds = [k for k in getattr(_pr, "REQUEST_KINDS", ()) if (ns_params is not None or k != "create_namespace")
+                 and k != "design_namespaces"]      # drawn, previewed and sent on its own page, never typed as JSON
         return {"roles": list(WHOAMI_ROLES), "codebook_sources": list(CODEBOOK_SOURCES),
                 "service_kinds": list(SERVICE_KINDS),
                 # the kinds the archivist's validator knows — the form offers `create_namespace` only when the
@@ -1455,8 +1752,12 @@ class BookService:
     def file_request(self, archive: str, kind: str, target: str,
                      params: Optional[str] = None, in_reply_to: Optional[str] = None,
                      label: Optional[str] = None, description: Optional[str] = None,
-                     amount: Optional[object] = None, identity: Optional[str] = None) -> dict:
+                     amount: Optional[object] = None, identity: Optional[str] = None,
+                     before: Optional[Callable[[dict], None]] = None) -> dict:
         """File a governance ask, continuing the thread when its twin is already settled.
+
+        `before(entry)` is called with the request's uuid, path and book right BEFORE it is sealed, so a caller that
+        must never file twice can write them down first. What it raises stops the filing.
 
         The filing itself is `_file_request_once` (the CLI lane, verbatim). What this adds is the
         recovery the refusal recommends: when the identical ask already exists in a SETTLED state,
@@ -1476,7 +1777,7 @@ class BookService:
                 self._top_up_guard(archive, target, identity=identity, amount=amount)
                 return self._file_request_checked(archive, kind, target, params, in_reply_to, label, description,
                                                   amount)
-        return self._file_request_checked(archive, kind, target, params, in_reply_to, label, description, amount)
+        return self._file_request_checked(archive, kind, target, params, in_reply_to, label, description, amount, before)
 
     def _top_up_lock(self, archive: str) -> threading.Lock:
         with _TOP_UP_LOCKS_GUARD:
@@ -1484,10 +1785,12 @@ class BookService:
 
     def _file_request_checked(self, archive: str, kind: str, target: str, params: Optional[str],
                               in_reply_to: Optional[str], label: Optional[str], description: Optional[str],
-                              amount: Optional[object]) -> dict:
+                              amount: Optional[object], before: Optional[Callable[[dict], None]] = None) -> dict:
         params, from_uuid = self._create_book_project_by_id(archive, kind, params)
         plancks = _request_amount(kind, amount)
-        more = {"amount": plancks} if plancks is not None else {}     # only grant_balance / top_up carry one
+        more: dict = {"amount": plancks} if plancks is not None else {}     # only grant_balance / top_up carry one
+        if before is not None:
+            more["before"] = before
         try:
             entry = self._file_request_once(archive, kind, target, params, in_reply_to,
                                             label=label, description=description, **more)
@@ -1544,7 +1847,8 @@ class BookService:
                            in_reply_to: Optional[str] = None,
                            label: Optional[str] = None,
                            description: Optional[str] = None,
-                           amount: Optional[int] = None) -> dict:
+                           amount: Optional[int] = None,
+                           before: Optional[Callable[[dict], None]] = None) -> dict:
         """One filing attempt into the archive's request book, through the archive's ANCHORING LANE.
 
         The leaf is built by the CLI's own functions (`build_request_leaf` → `request_shard_path`), so
@@ -1559,9 +1863,10 @@ class BookService:
         from content.keyring import atomic_write_text
         from content.tree import canonical_json
         from physical.requests import REQUEST_YTYPE
-        rb = self.request_book(archive)
+        rb, why = self._request_lane(archive, filing=True)
         if not rb:
-            raise JoinError(f"{archive}: no request book configured yet — set it under "
+            raise JoinError(f"{archive}: {why}" if why else
+                            f"{archive}: no request book configured yet — set it under "
                             "Settings (the custodian's whoami carries the coordinates)")
         # A `discover` ask has NO free target: `physical.requests.discover_target` pins it to the scope
         # ("projects", "domains", or the project_uuid for scope="books") because the target is in the
@@ -1622,7 +1927,7 @@ class BookService:
         if not in_reply_to:
             twin = self._logged_twin(archive, kind, target, _params_digest(params), path)
             if twin:
-                status = _call(frk._decided_prior, kl, twin["path"]) or "pending"
+                status = self._twin_status(archive, frk, twin, kl, rb["book"]) or "pending"
                 # phrased for `_twin_in_refusal`, so the SETTLED case still continues the thread through
                 # the one recovery path that already exists rather than growing a second one
                 raise JoinError(
@@ -1632,19 +1937,27 @@ class BookService:
         # ONE committer anchors the window with this user's own key a few seconds later. The ack
         # therefore means "durable, and an anchor is scheduled" — never "anchored"; the bottom bar is
         # where that distinction is shown, and `anchor` below is what it reads per request.
-        ack = _call(lane.window.record_add, path,
-                    canonical_json(request).encode(), ytype=REQUEST_YTYPE,
-                    load=frk._request_type_resolver())
         entry = {"uuid": request["uuid"], "kind": kind, "target": target, "path": path,
                  "filed_at": now, "push": "windowed", "anchor": "pending",
                  "params_digest": _params_digest(params),
-                 "window": ack["window"], "closes_at": ack["closes_at"]}
+                 "book": rb["book"], "channel": int(rb["channel"])}     # its status is read back from THIS book
         if in_reply_to:   # the thread this filing continues, kept in the log as well as the reply
             entry["in_reply_to"] = in_reply_to
         # a create_book's reply names its book but not the project it was asked into, nor its purpose
         entry.update(_params_facts(params))
-        ws = self.join.workspace(archive)
-        log_path = os.path.join(ws, "requests-filed.json")
+        if before is not None:
+            before(dict(entry))
+        ack = _call(lane.window.record_add, path,
+                    canonical_json(request).encode(), ytype=REQUEST_YTYPE,
+                    load=frk._request_type_resolver())
+        entry.update(window=ack["window"], closes_at=ack["closes_at"])
+        self.log_filed(archive, entry)
+        return entry
+
+    def log_filed(self, archive: str, entry: dict) -> None:
+        """Write one filing into this identity's log (one row per uuid)."""
+        from content.keyring import atomic_write_text
+        log_path = os.path.join(self.join.workspace(archive), "requests-filed.json")
         with self._log_lock(archive):
             log = []
             if os.path.exists(log_path):
@@ -1652,10 +1965,67 @@ class BookService:
                     log = json.load(f)
             log = [e for e in log if e.get("uuid") != entry["uuid"]] + [entry]
             atomic_write_text(log_path, json.dumps(log, indent=2), mode=0o600)
-        return entry
 
-    def mark_window_anchored(self, archive: str, window: int, result: dict) -> int:
-        """Close the room's own record of the filings a landed window carried.
+    def filed_log_refusal(self, archive: str) -> Optional[str]:
+        """Why nothing that must be filed only once may be filed now: the log exists and cannot be read. Or None."""
+        path = os.path.join(self.join.workspace(archive), "requests-filed.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                ok = isinstance(json.load(f), list)
+        except FileNotFoundError:
+            ok = True
+        except (OSError, ValueError):
+            ok = False
+        return None if ok else f"this room's record of what it filed cannot be read ({path}), so nothing was filed"
+
+    def filed_leaf(self, archive: str, entry: dict) -> Optional[bool]:
+        """Is the request `entry` names (book, path) in its request book? None when that cannot be told now: the book
+        cannot be read, or a window of it is still waiting to be anchored."""
+        from content.navigate import NotInTree
+        ident = self._ident(archive)
+        try:
+            if any(o["archive"] == archive and o["identity"] == ident and o["book"] == entry["book"]
+                   for o in self.anchoring.owed_lanes()):
+                return None
+            kl = self.worktree(archive, entry["book"])[0]
+            root = kl._origin_root()            # the LIVE root, never the one this clone started from
+            if not root:
+                return False                    # read, and nothing was ever anchored in it (an unread root raises)
+            try:
+                kl.read_shallow(entry["path"], root=root)
+            except NotInTree:
+                return False                    # the book was read and holds no such request
+            return True
+        except Exception:  # noqa: BLE001 — not read is "cannot tell", never "not filed"
+            return None
+
+    def _twin_status(self, archive: str, frk, twin: dict, kl, current: str) -> Optional[str]:
+        """The decision on an earlier ask, read from the book it was filed in (the current one, when it says none)
+        and then, for an entry that names no book, from the other request books held. REFUSED when the only book that
+        could answer cannot be read: it may be settled, so "already open" would not be known to be true."""
+        others = [twin["book"]] if twin.get("book") else [current, *self._request_lanes_held(archive)]
+        unread = []
+        for book in dict.fromkeys(others):
+            try:
+                there = kl if book == current else self.worktree(archive, book)[0]
+                status = _call(frk._decided_prior, there, twin["path"])
+            except JoinError:
+                if book == current:
+                    raise
+                unread.append(book)
+                continue
+            if status:
+                return status
+        if unread and twin.get("book"):
+            raise JoinError(f"you asked this before ({twin.get('uuid')}), in a request book this room cannot read now "
+                            f"({twin['book']}), so whether it was answered is not known. Nothing was filed. Try again "
+                            f"later, or ask it in reply to that one (in_reply_to)")
+        return None
+
+    def mark_window_anchored(self, archive: str, window: int, result: dict, book: Optional[str] = None) -> int:
+        """Close the room's own record of the filings a landed window carried, in `book`: a window's number is the
+        clock's, so two request books filed into at the same moment share it. An entry that names no book is matched on
+        the number alone.
 
         The log entry is written with `anchor: "pending"` at filing time and was never revised, so the
         only thing that stopped “My requests” saying *filed · anchoring* was the leaf becoming readable
@@ -1673,7 +2043,8 @@ class BookService:
                 log = json.load(f)
             marked = 0
             for e in log:
-                if e.get("window") == int(window) and e.get("anchor") == "pending":
+                if e.get("window") == int(window) and e.get("anchor") == "pending" \
+                        and (book is None or e.get("book") in (None, book)):
                     e["anchor"] = "landed"
                     e["anchored_root"] = result.get("root")
                     e["commit_kuri"] = result.get("commit_kuri")
@@ -1834,11 +2205,68 @@ class BookService:
                 and e.get("params_digest") == digest and e.get("path") != exclude_path]
         return max(hits, key=lambda e: str(e.get("filed_at") or "")) if hits else None
 
+    def _request_lanes_held(self, archive: str) -> dict:
+        """`{book: channel}` of every request book this identity can read: the configured one and the labelled ones."""
+        cfg = self.join._read(archive, "requests.json") or {}
+        out = {cfg["book"]: cfg.get("channel")} if cfg.get("book") else {}
+        for c in self.request_book_candidates(archive):
+            if c["has_key"] and str(c["channel"] or "").lstrip("-").isdigit():
+                out.setdefault(c["uuid"], c["channel"])
+        return out
+
+    def _read_asks(self, archive: str, book: str, channel: int, asks: list) -> None:
+        """Fill `asks` with what their leaves in this one request book say now. One that is not there, or a book that
+        cannot be read, leaves its asks as they are: the caller says "unknown", and the other books are still read."""
+        import shutil
+        dep_dir = self._fresh_dep_dir(archive, "reqread-")
+        try:
+            from content.kilai import KilaiLocal
+            origin, local, key, signer = _call(self._stacks_for, archive, book, channel, dep_dir)
+            kl = _call(KilaiLocal.clone, origin_book_uuid=book, origin_channel_id=channel,
+                       origin_stack=origin, local_stack=local, key=key,
+                       project_path=os.path.join(dep_dir, "clone-project.json"),
+                       signer=signer, shallow=True)
+            for e in asks:
+                try:
+                    leaf = json.loads(kl.read_shallow(e["path"]))
+                    status, response, result = leaf.get("status"), leaf.get("response"), leaf.get("result")
+                except Exception:  # noqa: BLE001 — unreadable ≠ pending
+                    continue
+                e["status"], e["response"] = status, response
+                # THE `result` WINDOW — the schema calls it "the requester's window", and this is
+                # the requester. `fulfil_link_domain` writes `{host, root_domain, resource_id,
+                # dns_record_id}` there, so it is the ONLY place the operator learns the name
+                # their service answers on: the delivered deployment record carries no host, and
+                # without this the room shows a bare `done` and the run.app endpoint forever.
+                if isinstance(result, dict):
+                    e["result"] = result
+                e["status_source"] = "live"
+        except Exception as exc:  # noqa: BLE001 — one book's fault is that book's, whatever it is
+            if not isinstance(exc, JoinError):
+                import logging
+                logging.getLogger("readingroom.books").warning("request book %s could not be read: %s", book,
+                                                               type(exc).__name__)
+        finally:
+            shutil.rmtree(dep_dir, ignore_errors=True)
+
+    def request_status(self, archive: str, uuid: str) -> Optional[str]:
+        """What the leaf of ONE ask this identity filed says now, read live from its request book. None when it could not be
+        read: unknown, never "pending"."""
+        ask = next((dict(e) for e in self._filed_log(archive) if e.get("uuid") == uuid), None)
+        if ask is None or not ask.get("path"):
+            return None
+        ask.pop("status_source", None)
+        lanes = {ask["book"]: ask.get("channel")} if ask.get("book") else self._request_lanes_held(archive)
+        for book, channel in lanes.items():
+            if channel is not None and ask.get("status_source") != "live":
+                self._read_asks(archive, book, int(channel), [ask])
+        status = ask.get("status") if ask.get("status_source") == "live" else None
+        return status if isinstance(status, str) and status else None
+
     def my_requests(self, archive: str) -> list[dict]:
         """The filed log, each refreshed with the live status read back from the request
-        book. A status is either read LIVE off the book or marked unknown — never invented
+        book it was filed in, as one list. A status is either read LIVE off the book or marked unknown — never invented
         (absent means UNKNOWN, the leaf_count lesson)."""
-        import shutil
         ws = self.join.workspace(archive)
         log_path = os.path.join(ws, "requests-filed.json")
         if not os.path.exists(log_path):
@@ -1846,45 +2274,18 @@ class BookService:
         with self._log_lock(archive):
             with open(log_path, encoding="utf-8") as f:
                 log = json.load(f)
-        rb = self.request_book(archive)
-        if rb:
-            dep_dir = self._fresh_dep_dir(archive, "reqread-")
-            try:
-                from content.kilai import KilaiLocal
-                origin, local, key, signer = _call(self._stacks_for, archive, rb["book"],
-                                                   rb["channel"], dep_dir)
-                kl = _call(KilaiLocal.clone, origin_book_uuid=rb["book"],
-                           origin_channel_id=rb["channel"],
-                           origin_stack=origin, local_stack=local, key=key,
-                           project_path=os.path.join(dep_dir, "clone-project.json"),
-                           signer=signer, shallow=True)
-                for e in log:
-                    try:
-                        leaf = json.loads(kl.read_shallow(e["path"]))
-                        e["status"] = leaf.get("status")
-                        e["response"] = leaf.get("response")
-                        # THE `result` WINDOW — the schema calls it "the requester's window", and this is
-                        # the requester. `fulfil_link_domain` writes `{host, root_domain, resource_id,
-                        # dns_record_id}` there, so it is the ONLY place the operator learns the name
-                        # their service answers on: the delivered deployment record carries no host, and
-                        # without this the room shows a bare `done` and the run.app endpoint forever.
-                        if isinstance(leaf.get("result"), dict):
-                            e["result"] = leaf["result"]
-                        e["status_source"] = "live"
-                    except Exception:  # noqa: BLE001 — unreadable ≠ pending
-                        # …but an ask still in its window is not UNREADABLE, it is un-anchored, and the
-                        # room is the one that recorded it. Saying "unknown" about a filing the operator
-                        # made four seconds ago reads as a fault; the honest word is that it has not
-                        # anchored yet, which the foot bar is already counting down.
-                        # only an ask whose window has NOT landed is "anchoring"; one whose window
-                        # landed and is momentarily unreadable is unknown, which is the honest word
-                        e["status_source"] = ("pending-anchor" if e.get("anchor") == "pending"
-                                              else "unknown")
-            except JoinError:
-                for e in log:
-                    e.setdefault("status_source", "unknown")
-            finally:
-                shutil.rmtree(dep_dir, ignore_errors=True)
+        # Each ask is read from the book it was FILED in. An entry older than the `book` field does not say, so it is
+        # looked for in every request book held: its path carries its own uuid, so only its own book has it.
+        lanes = self._request_lanes_held(archive)
+        for book, channel in {**lanes, **{e["book"]: e.get("channel") for e in log if e.get("book")}}.items():
+            asks = [e for e in log if e.get("status_source") != "live" and e.get("book") in (None, book)]
+            if asks and channel is not None:
+                self._read_asks(archive, book, int(channel), asks)
+        for e in log:
+            # only an ask whose window has NOT landed is "anchoring"; one whose window landed and is momentarily
+            # unreadable is unknown, which is the honest word
+            if lanes or e.get("book"):
+                e.setdefault("status_source", "pending-anchor" if e.get("anchor") == "pending" else "unknown")
         for e in log:
             e["settled"] = (e.get("status_source") == "live"
                             and e.get("status") in _SETTLED_REQUEST_STATUSES)

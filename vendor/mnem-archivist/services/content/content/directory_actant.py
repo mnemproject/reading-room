@@ -73,6 +73,7 @@ from . import compensation as _comp
 from . import concierge_chores as _chores
 from . import contract as _contract
 from . import custodian_memory as _custodian
+from . import press_candidates as _press
 from . import project_folder as _projects
 from . import residents_jobs as _jobs
 from . import residents_settings as _rsettings
@@ -419,7 +420,7 @@ RESIDENT_INDEX_LOCAL_TYPE: dict = {
 LOCAL_TYPES: tuple = (ACTANT_LOCAL_TYPE, ACTANT_INDEX_LOCAL_TYPE, ACTANT_MEMORY_LOCAL_TYPE,
                       MEMORY_NOTE_LOCAL_TYPE) + _custodian.LOCAL_TYPES \
     + (_projects.PROJECTS_INDEX_LOCAL_TYPE,) \
-    + _chores.LOCAL_TYPES \
+    + _chores.LOCAL_TYPES + _press.LOCAL_TYPES \
     + (RESIDENT_LOCAL_TYPE, RESIDENT_INDEX_LOCAL_TYPE) + _rsettings.LOCAL_TYPES \
     + _jobs.LOCAL_TYPES \
     + _comp.LOCAL_TYPES + _contract.LOCAL_TYPES \
@@ -1328,6 +1329,11 @@ class DirectoryBook:
         if rec.get("ytype") != _chores.CHORES_YTYPE:
             raise ValueError("file_chores takes a concierge_chores record (concierge_chores.build_chores)")
         return self._file(rec, _chores.CHORES_PATH)
+
+    # -- the press the concierge found (content.press_candidates) --
+    @property
+    def press(self) -> "_press.PressCandidates":
+        return _press.PressCandidates(self._read, self._file, self._children)
 
     # -- the residents settings (content.residents_settings) --
     def residents_settings_state(self) -> tuple:

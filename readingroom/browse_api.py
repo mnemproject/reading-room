@@ -93,7 +93,9 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
     def collect_keys(archive: str, identity: str = ""):
         """Unwrap every content key the custodian sealed to this operator (the `/keyring/**` grants leaves
         in their principal book) into the room's keyring — the half of a grant the CLI's collect-keys did.
-        `?identity=` collects for that identity rather than the active one (the join wizard names its own)."""
+        `?identity=` collects for that identity rather than the active one (the join wizard names its own).
+        `v1_for_born_native` in the answer lists the books collected from a v1 (not post-quantum) grant although the
+        identity was born post-quantum native; the keys are kept, and the pages say so."""
         try:
             if identity.strip():
                 with svc.books.join.acting(archive, identity.strip()):

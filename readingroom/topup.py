@@ -187,9 +187,10 @@ class TopUpService:
             return {**out, "state": "unread", "note": why}
         if plancks >= below:
             return {**out, "state": "ok"}
-        if not self.books.request_book(archive):
+        lane, why = self.books.request_lane(archive)
+        if not lane:
             return {**out, "state": "no_request_book",
-                    "note": "no request book is set for this archive, so no top-up can be asked for"}
+                    "note": why or "no request book is set for this archive, so no top-up can be asked for"}
         try:
             opened = self.open_top_up(archive, address)
         except JoinError as e:

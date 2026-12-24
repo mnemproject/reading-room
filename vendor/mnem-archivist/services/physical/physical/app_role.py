@@ -228,13 +228,32 @@ def operator_seat_uuid(operator_address: str) -> str:
     return str(uuid5(_OPERATOR_SEAT_UUID_NAMESPACE, f"operator-seat:{operator_address}"))
 
 
+def own_request_book(seat: dict) -> Optional[tuple]:
+    """`(uuid, channel)` of the operator's OWN request book on an operator_seat, or None when it names none. The one
+    reading of the pair, for what writes it and what lists it. `ValueError` when it names half a book, or the operator's
+    own principal book."""
+    uuid, channel = seat.get("request_book"), seat.get("request_channel")
+    if uuid is None and channel is None:
+        return None
+    if uuid is None or channel is None:
+        raise ValueError("operator_seat request_book and request_channel must be given together")
+    if not isinstance(uuid, str) or not uuid.strip():
+        raise ValueError("operator_seat request_book must be a book uuid")
+    if type(channel) is not int or channel <= 0:
+        raise ValueError("operator_seat request_channel must be a channel id")
+    if channel == seat.get("principal_channel"):
+        raise ValueError("operator_seat request_channel is the operator's principal channel: two books, two channels")
+    return uuid, channel
+
+
 def build_operator_seat(operator_address: str, tier: str, principal_channel: int, *, seated_at: str,
                         updated_at: Optional[str] = None, rotated_at: Optional[str] = None,
                         rotated_to: Optional[str] = None, reason: Optional[str] = None,
                         console_user_id: Optional[str] = None, enc_key: Optional[str] = None,
                         name: Optional[str] = None, label: Optional[str] = None,
                         description: Optional[str] = None, uuid: Optional[str] = None,
-                        binds_to: Optional[str] = None, machine_of: Optional[str] = None) -> dict:
+                        binds_to: Optional[str] = None, machine_of: Optional[str] = None,
+                        request_book: Optional[str] = None, request_channel: Optional[int] = None) -> dict:
     """Build an `/ytypes/operator_seat/` yObj (book-local) — one operator's membership record. Pure; walls are
     `ValueError`. NO `status` field — state lives in the FOLDER (`members/active/…` vs `members/rotated/…`;
     the inventory quartet moves the leaf on rotation). `rotated_at`/`rotated_to`/`reason` appear ONLY on a
@@ -267,6 +286,8 @@ def build_operator_seat(operator_address: str, tier: str, principal_channel: int
     for field, value in (("binds_to", binds_to), ("machine_of", machine_of)):
         if value is not None and not (isinstance(value, str) and re.fullmatch(_HANDLE_PATTERN, value)):
             raise ValueError(f"operator_seat {field} must be a directory handle")
+    own_request_book({"request_book": request_book, "request_channel": request_channel,
+                      "principal_channel": int(principal_channel)})
     if machine_of is not None and machine_of != binds_to:
         raise ValueError("operator_seat machine_of names the person the seat binds to: it equals binds_to")
 
@@ -301,6 +322,8 @@ def build_operator_seat(operator_address: str, tier: str, principal_channel: int
         obj["binds_to"] = binds_to
     if machine_of is not None:
         obj["machine_of"] = machine_of
+    if request_book is not None:
+        obj["request_book"], obj["request_channel"] = request_book, request_channel
     return obj
 
 
@@ -374,7 +397,9 @@ OPERATOR_SEAT_LOCAL_TYPE: dict = {
     # 1.3.0 adds the optional `binds_to` and `machine_of` — the directory person a seat binds this address to
     # (an `attach_handle` or `machine_of` invite, or the custodian's match), so a retry can tell a deferred
     # directory step that was binding an EXISTING person from one that creates a new one. Additive: MINOR.
-    "$version": "1.3.0",
+    # 1.4.0 adds the optional `request_book` and `request_channel`: the operator's OWN request book, when they have one
+    # beside the shared one (docs/design/request-books-post-quantum.md). Additive: MINOR.
+    "$version": "1.4.0",
     "$role": "type-definition",
     "name": "operator_seat",
     "label": "Operator Seat",
@@ -388,7 +413,8 @@ OPERATOR_SEAT_LOCAL_TYPE: dict = {
         "to a console account so a web decision can be recorded as a chain principal — the stable id "
         "only, never an email. enc_key (1.2.0, optional) is the X25519 public key of the operator's verified "
         "principal at seating — the only key a restore seals to. binds_to / machine_of (1.3.0, optional) name the "
-        "directory person the seat binds this address to. Permanent policy infrastructure, book-local "
+        "directory person the seat binds this address to. request_book / request_channel (1.4.0, optional) are the "
+        "operator's own request book. Permanent policy infrastructure, book-local "
         "(no global schema)."
     ),
     "kind": "concrete",
@@ -466,6 +492,20 @@ OPERATOR_SEAT_LOCAL_TYPE: dict = {
                     "Present when the binding is ONE MORE MACHINE of that person (a `machine_of` invite, whose "
                     "confirmation the seat checks again); equal to `binds_to`."),
             },
+            "request_book": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "The uuid of the operator's OWN request book, made by the custodian beside the shared one. These "
+                    "records are the list of such books: the approver reads and answers every one, and no tool ever "
+                    "hands one out. Kept when the address is rotated (the book and its key still exist) and never "
+                    "replaced by another. Absent: the operator files in the shared request book."),
+            },
+            "request_channel": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The channel of `request_book`; the two are given together.",
+            },
         },
         "required": ["operator_address", "tier", "principal_channel", "seated_at"],
     },
@@ -476,4 +516,4 @@ __all__ = ["APP_ROLE_YTYPE", "APP_ROLES_FOLDER", "APP_ROLE_LOCAL_TYPE",
            "app_role_uuid", "build_app_role", "ROLE_IMPLIES", "expand_roles", "roles_for",
            "OPERATOR_SEAT_YTYPE", "MEMBERS_FOLDER", "SEAT_TIERS", "OPERATOR_SEAT_LOCAL_TYPE",
            "operator_address_for_console_user",
-           "operator_seat_uuid", "build_operator_seat", "principal_book_refusal"]
+           "operator_seat_uuid", "own_request_book", "build_operator_seat", "principal_book_refusal"]

@@ -20,6 +20,11 @@
   <dl class="fields" id="mm-me-fields"></dl>
 </section>
 
+<section class="card" aria-labelledby="mm-mail-h">
+  <div class="eyebrow" id="mm-mail-h">this machine's mailbox</div>
+  <div id="machine-mail"></div>
+</section>
+
 <section class="card" id="mm-invite">
   <div class="eyebrow">invite one more machine of mine</div>
   <p class="note">For one of your OWN machines only, on namespaces where this machine is directly an actant. Your
@@ -65,4 +70,6 @@
 {% block scripts %}
 <script>window.MM = {archive: {{ archive | tojson }}, token: {{ machines_token | tojson }}};</script>
 <script src="{{ static('machines.js') }}"></script>
+<script src="{{ static('machine_mail.js') }}"></script>
+<script>window.rrMachineMail.mount(document.getElementById('machine-mail'), {full: true}).load(window.MM.archive);</script>
 {% endblock %}

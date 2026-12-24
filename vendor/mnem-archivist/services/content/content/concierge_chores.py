@@ -1,9 +1,7 @@
 """The concierge's chores as a record — one `concierge_chores` yObj per tenant, in the directory databook.
 
-The hourly run reads it first (through the concierge service's `GET /tenant`). The custodian changes it by
-approving a
-governance request, which the custodian's tooling fulfils through the concierge service's `POST /chores`. It
-says WHETHER each chore runs,
+The hourly run reads it first (through the concierge service's `GET /tenant`). The custodian changes it
+from the console, through the concierge service's `POST /chores`. It says WHETHER each chore runs,
 with which narrowing settings, and the tenant's timing. It never says HOW: that is the concierge
 skill's.
 
@@ -31,16 +29,21 @@ CHORES_PATH = "/.memory/custodian/chores.yobj"
 ABSENT = "absent"                                   # the `if_digest` that means "no record yet"
 
 #: The chores a record may switch, in run order. The mail dispatcher is NOT here: it is the concierge itself.
-CHORE_IDS: tuple = ("morning", "imports", "survey_refresh", "video_subtitles")
+CHORE_IDS: tuple = ("morning", "imports", "survey_refresh", "video_subtitles", "press_alerts")
+
+#: Off until a record turns them on: they need settings only the custodian can give. Every other chore is on unless a
+#: record turns it off.
+DEFAULT_OFF = frozenset({"press_alerts"})
 
 #: The settings each chore accepts. Anything else is refused: settings only narrow.
-ALLOWED_SETTINGS: dict = {"video_subtitles": ("languages",)}
+ALLOWED_SETTINGS: dict = {"video_subtitles": ("languages",), "press_alerts": ("subjects",)}
 
 REQUIRED_LANGUAGES = ("spoken", "en")               # the custodian's standard (SKILL.md, "Video subtitles")
 # matched with fullmatch, never `$` (which also matches before a trailing newline — the gate's finding 4)
 _LANG = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 _ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
 MAX_LANGUAGES = 20
+MAX_SUBJECTS, MAX_SUBJECT_WORDS, SUBJECT_TEXT_MAX = 20, 20, 100
 _UUID_NS = UUID("0c5a6a51-7d3e-4f0b-9a7e-2f8c1d6b3e90")
 _TEXT_MAX = 500
 
@@ -50,7 +53,7 @@ def _s(desc: str) -> dict:
 
 
 CHORES_LOCAL_TYPE: dict = {
-    "$schema": "https://yettagam.net/ytype/1.0.1/schema.json", "$version": "1.0.0", "$role": "type-definition",
+    "$schema": "https://yettagam.net/ytype/1.0.1/schema.json", "$version": "1.1.0", "$role": "type-definition",
     "name": "concierge_chores", "label": "Concierge chores",
     "description": "Which of the concierge's chores run, with which narrowing settings, and the tenant's timing. "
                    "One per tenant; read by every run; changed only by a governance request the custodian "
@@ -132,6 +135,38 @@ def _check_settings(cid: str, settings: Any) -> dict:
             raise ValueError(f"{cid}: languages must keep {list(REQUIRED_LANGUAGES)} (missing {missing}) — "
                              "every kept recording has its spoken language and English")
         out["languages"] = list(langs)
+    if "subjects" in settings:
+        out["subjects"] = _check_subjects(cid, settings["subjects"])
+    return out
+
+
+def _check_subjects(cid: str, subjects: Any) -> list:
+    """What the press alerts are about: `[{name, spellings?, signs?, common?}]`. A `common` name is one other people
+    share, so it needs `signs` (words that tell it by). Each text is as it will be matched: nothing is trimmed here."""
+    def words(row: dict, key: str) -> list:
+        got = row[key]
+        if not isinstance(got, list) or not 1 <= len(got) <= MAX_SUBJECT_WORDS or not all(map(word, got)) \
+                or len(set(got)) != len(got):
+            raise ValueError(f"{cid}: a subject's {key} is a list of 1 to {MAX_SUBJECT_WORDS} different words or names")
+        return list(got)
+
+    def word(x: Any) -> bool:
+        return isinstance(x, str) and 2 <= len(x) <= SUBJECT_TEXT_MAX and x == x.strip() and x.isprintable()
+    if not isinstance(subjects, list) or not 1 <= len(subjects) <= MAX_SUBJECTS:
+        raise ValueError(f"{cid}: subjects is a list of 1 to {MAX_SUBJECTS} {{name, spellings?, signs?, common?}}")
+    out = []
+    for row in subjects:
+        if not isinstance(row, dict) or set(row) - {"name", "spellings", "signs", "common"} or not word(row.get("name")):
+            raise ValueError(f"{cid}: a subject is {{name, spellings?, signs?, common?}}, its name 2 to "
+                             f"{SUBJECT_TEXT_MAX} characters")
+        if not isinstance(row.get("common", False), bool):
+            raise ValueError(f"{cid}: common is true or false")
+        if row.get("common") and "signs" not in row:
+            raise ValueError(f"{cid}: {row['name']!r} is a common name, so it needs signs to tell it by")
+        out.append({"name": row["name"], **{k: words(row, k) for k in ("spellings", "signs") if k in row},
+                    **({"common": row["common"]} if "common" in row else {})})
+    if len({r["name"].casefold() for r in out}) != len(out):
+        raise ValueError(f"{cid}: a subject appears twice")
     return out
 
 
@@ -180,9 +215,13 @@ def build_chores(*, template: str, timezone: str, morning_hour: int, chores: lis
         settings = _check_settings(cid, row.get("settings"))
         if settings:
             out["settings"] = settings
+        if cid == "press_alerts" and row["enabled"] and not settings.get("subjects"):
+            raise ValueError("press_alerts: it needs its subjects (what the alerts are about) before it can be on")
         rows.append(out)
     rows.sort(key=lambda r: CHORE_IDS.index(r["id"]))
-    rec = {"ytype": CHORES_YTYPE, "ytype_label": "Concierge chores", "ytype_version": "1.0.0", "name": "chores",
+    rec = {"ytype": CHORES_YTYPE, "ytype_label": "Concierge chores",
+           # 1.1.0 only when it uses what 1.1.0 added: a record filed before keeps its digest, so it stays valid
+           "ytype_version": "1.1.0" if any(r["id"] in DEFAULT_OFF for r in rows) else "1.0.0", "name": "chores",
            "label": "the concierge's chores", "description": "which chores run, with which settings, and when",
            "uuid": str(uuid5(_UUID_NS, "chores")), "graph": [],
            "template": template, "schedule": {"timezone": tz, "morning_hour": hour}, "chores": rows,
@@ -247,13 +286,13 @@ def digest(rec: Optional[dict]) -> str:
 
 
 def effective(rec: Optional[dict], *, default_timezone: str, default_morning_hour: int) -> dict:
-    """What a run obeys. With no record: every chore enabled, the env's timing (today's behaviour)."""
+    """What a run obeys. With no record: every chore enabled but `DEFAULT_OFF`, and the env's timing."""
     if rec is None:
         return {"source": "defaults", "digest": ABSENT,
                 "schedule": {"timezone": default_timezone, "morning_hour": default_morning_hour},
-                "chores": {cid: {"enabled": True, "settings": {}} for cid in CHORE_IDS}}
+                "chores": {cid: {"enabled": cid not in DEFAULT_OFF, "settings": {}} for cid in CHORE_IDS}}
     rows = {r["id"]: r for r in rec["chores"]}
     return {"source": "record", "digest": digest(rec), "schedule": dict(rec["schedule"]),
-            "chores": {cid: {"enabled": rows[cid]["enabled"] if cid in rows else True,
+            "chores": {cid: {"enabled": rows[cid]["enabled"] if cid in rows else cid not in DEFAULT_OFF,
                              "settings": dict(rows[cid].get("settings") or {}) if cid in rows else {}}
                        for cid in CHORE_IDS}}

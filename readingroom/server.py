@@ -138,6 +138,7 @@ PROCESSOR_WRITES = re.compile(
     r"^/api/archives/[^/]+/(?:"
     r"books/[^/]+/(?:upload|unstage|graph/batch|edit|inbox-processor|approve)"
     r"|inbox-processor/(?:run|tasks/mark|tasks/route)"
+    r"|machine-mail/(?:send|reply|done)"
     r")/?$")
 _APPROVE = re.compile(r"^/api/archives/[^/]+/books/[^/]+/approve/?$")
 _READS = ("GET", "HEAD", "OPTIONS")
@@ -610,6 +611,13 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     app.state.address_kinds = IntakeAddressKinds(book_svc.join)
     app.state.seats = SeatService(ns_svc, book_svc.join, door=book_svc.chain_door,
                                   address_kinds=app.state.address_kinds)
+    # THE NAMESPACE DESIGNER (readingroom/namespace_design.py): drafts here, one request on the person's yes. Mounted first:
+    # /n/{archive}/{path} would swallow /n/<archive>/design
+    from .namespace_design import NamespaceDesignService
+    from .namespace_design_api import mount_namespace_design
+    app.state.designs = NamespaceDesignService(ns_svc, book_svc, reader=book_svc.namespace_reader,
+                                               address_kinds=app.state.address_kinds, custodian=book_svc.custodian_address)
+    mount_namespace_design(app, app.state.designs, lambda: app.state.design_replies)
     mount_namespaces(app, ns_svc, seats=app.state.seats)
     # PEOPLE BY DEPARTMENT (readingroom/departments.py): each department's people and machines from the chain's seats
     # and the directory databook (when this identity holds its key). Read only.
@@ -788,6 +796,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     mailbox_svc = MailboxService(book_svc, browse_svc, on_namespace_reply=ns_svc.forget)
     ns_svc.attach_services(mailbox_svc.delivered_services)    # design §6 PR 3: services under their code book
     mount_mailbox(app, mailbox_svc, collect=browse_svc.collect_keys)
+    from .namespace_design_reply import DesignReplies
+    app.state.design_replies = DesignReplies(app.state.designs, mailbox_svc)
     # ME AND MY MACHINES (actants design §7, §13, Q12; row D): the self-invite, its cancel, the confirmation card,
     # and obeying the custodian's cleanup command. Both read the chain through the archive's own door.
     from .actants import ActantService
@@ -800,11 +810,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     # the chain-side whoami (never the intake) before any row is shown
     from .machine_requests import IntakeMachineRequests
 
-    def _custodian_address(archive: str):
-        live = book_svc.live_whoami(archive)
-        c = (((live[0] if live else None) or {}).get("custodian") or {}).get("address")
-        return c if isinstance(c, str) and c else None
-    app.state.machine_requests = IntakeMachineRequests(join_svc, _custodian_address)
+    app.state.machine_requests = IntakeMachineRequests(join_svc, book_svc.custodian_address)
     app.state.actants = ActantService(join_svc, book_svc, chain=_chain, snapshot=ns_svc.snapshot, mailbox=mailbox_svc,
                                       machine_requests=app.state.machine_requests)
     app.state.cleanup = CleanupService(book_svc, browse_svc, staging_svc, mailbox_svc, chain=_chain)
@@ -815,17 +821,45 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .inbox_automation_api import mount_inbox_automation
     from . import room_env
     app.state.room_env = room_env.from_process(cfg.resolved_data_dir, cfg.port, room_loopback_url(cfg.host, cfg.port))
+    # MACHINE MAIL (readingroom/machine_mail.py): this machine's own mailbox; what arrives is a task of the processor
+    from .machine_mail import MachineMail
+    from .machine_mail_api import mount_machine_mail
+    from .mail_book import MailBook
+    from .session import JoinError
+    app.state.mail_book = MailBook(join_svc, book_svc, mailbox_svc)
+
+    def _seated_on(archive: str, book: str) -> list:
+        reader, why = book_svc.namespace_reader(archive)
+        if reader is None:
+            raise JoinError(why)                 # the relay door serves no seats: the book's name cards still stand
+        try:
+            ch = int(book_svc.coords(archive, book)["channel"])
+            return [str(a) for a in reader.channel_actants(ch)]
+        finally:
+            close = getattr(reader, "close", None)
+            if callable(close):
+                close()
+    app.state.machine_mail = MachineMail(join_svc, mailbox_svc, staging_svc, browse_svc, history_svc, graph_svc,
+                                         nickname=app.state.actants.nickname, address_kinds=app.state.address_kinds,
+                                         seated=_seated_on, mail_book=app.state.mail_book.ready)
     app.state.inbox_automation = InboxAutomation(mailbox_svc, cfg.resolved_data_dir,
                                                  room_loopback_url(cfg.host, cfg.port),
                                                  collect=browse_svc.collect_keys, staging=staging_svc,
-                                                 env=app.state.room_env)
+                                                 env=app.state.room_env, machine_mail=app.state.machine_mail)
     mount_inbox_automation(app, app.state.inbox_automation)
+    mount_machine_mail(app, app.state.machine_mail, app.state.inbox_automation, app.state.mail_book)
     # FR9: what an AI has filed under research/, with its date shard (read-only page over the existing GET routes)
     from .research_filed_api import mount_research_filed
     mount_research_filed(app)
     # FR1: the copy-only research starter (a prompt for the person to paste; launches nothing, writes nothing)
     from .starters_api import mount_starters
     mount_starters(app, lambda: getattr(app.state, "room_env", None), lambda: join_svc.deployments())
+    # THE AGENT WIZARD (readingroom/wizards.py): conversations whose prompts the person accepts; the room calls no model
+    from .wizards import WizardService, real_archive_name
+    from .wizards_api import mount_wizards
+    app.state.wizards = WizardService(os.path.join(cfg.resolved_data_dir, "wizards"), join_svc.active_identity,
+                                      real_name=lambda archive: real_archive_name(join_svc, archive))
+    mount_wizards(app, app.state.wizards)
     # THE ROOM PAGE (lists plan, L2): the principal book as lists; derived lists reuse home's reads
     from .room import RoomService
     from .room_api import mount_room

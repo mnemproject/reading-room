@@ -16,15 +16,17 @@ attests the bytes it points at.
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import mimetypes
 import os
 import re
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterable, Optional
 
 from . import archivist
+from .blob_ledger import BlobLedger
 from .books import BookService
 from .session import JoinError, _call
 
@@ -42,6 +44,9 @@ LARGE_THUMBNAIL_MAX = 64 * 1024 * 1024
 
 #: Chunks of one file sealed and written at once (`KilaiLocal.put_stream`'s `in_flight`), as mnemdrive does.
 SEAL_IN_FLIGHT = 4
+
+#: The most files (`put_blobs`) or records (`stage_records`) one group holds: the stage lock is held for all of it.
+GROUP_MAX = 100
 
 
 #: The review sheet shows at most this many characters of a staged text file (with a note when cut), and
@@ -418,7 +423,13 @@ class StagingService:
         return kl, signer
 
     def _save(self, archive: str, book: str, kl) -> None:
-        self._kilai_ops().save_pending_log(self._dep_dir(archive, book), kl.pending_log)
+        """Replaced whole, never written in place: a room that dies part way keeps the log it had. The archivist's
+        own writer makes the bytes (its file, its format), in a folder of its own beside the real one."""
+        dep_dir = self._dep_dir(archive, book)
+        scratch = os.path.join(dep_dir, ".pending-log.new")
+        os.makedirs(scratch, exist_ok=True)
+        self._kilai_ops().save_pending_log(scratch, kl.pending_log)
+        os.replace(os.path.join(scratch, "pending-log.json"), os.path.join(dep_dir, "pending-log.json"))
 
     # ------------------------------------------------------------------ verbs
 
@@ -609,17 +620,32 @@ class StagingService:
                 "normalized_name": os.path.basename(dest)[:-5], "original_name": name}
 
     def _case_clash(self, archive: str, book: str, kl, dest: str, *, strict: bool,
-                    ignore: Optional[str] = None) -> Optional[str]:
+                    ignore: Optional[str] = None, also: Iterable[str] = (),
+                    listings: Optional[dict] = None) -> Optional[str]:
         """The existing path, if any, that differs from `dest` ONLY in case at some segment — anchored
         (from the index) or staged (from the pending log). On a case-insensitive disk the two would fold into
         one on download, and as names they would be two things that read as one. `strict`: an index that
         can't answer refuses (a keep-case upload introduces mixed case, so it must be checked); otherwise
         the check is skipped and the result says so. `ignore`: a path (and everything under it) that is on
-        its way out — a move's source — so a case-only rename is not refused for clashing with itself."""
+        its way out — a move's source — so a case-only rename is not refused for clashing with itself.
+        `also`: paths about to be staged with this one (the rest of a group). `listings`: a caller's dict that keeps
+        each folder's anchored names for the calls of ONE group, so a folder is asked for once, not once a record."""
         from .browse import BrowseService
         segs = dest.strip("/").split("/")
-        staged = {a.path for a in kl.pending_log.actions}
+        staged = {a.path for a in kl.pending_log.actions} | set(also)
         browse = BrowseService(self.books)
+        listings = {} if listings is None else listings
+
+        def anchored(folder: str) -> Optional[set]:
+            """The names the index lists in `folder`, or None when it did not answer."""
+            if folder not in listings:
+                try:
+                    listing = browse.list_folder(archive, book, folder, limit=1000)
+                    listings[folder] = {e.get("path", "").rstrip("/") for e in listing.get("entries") or []}
+                except JoinError:
+                    listings[folder] = None
+            return listings[folder]
+
         for i in range(len(segs)):
             parent = "/" + "/".join(segs[:i])
             mine = parent.rstrip("/") + "/" + segs[i]
@@ -628,13 +654,12 @@ class StagingService:
                 parts = p.strip("/").split("/")
                 if len(parts) > i and parts[:i] == segs[:i]:
                     names.add("/" + "/".join(parts[:i + 1]))
-            try:
-                listing = browse.list_folder(archive, book, parent if parent != "/" else "/", limit=1000)
-                names |= {e.get("path", "").rstrip("/") for e in listing.get("entries") or []}
-            except JoinError:
-                if strict:
-                    raise JoinError("can't check this name against the folder (the index did not answer); a "
-                                    "keep-case upload is refused rather than risk a name that differs only in case")
+            here = anchored(parent)
+            if here is not None:
+                names |= here
+            elif strict:
+                raise JoinError("can't check this name against the folder (the index did not answer); a "
+                                "keep-case upload is refused rather than risk a name that differs only in case")
             for other in names:
                 o = other.rstrip("/")
                 if ignore and (o == ignore or o.startswith(ignore.rstrip("/") + "/")):
@@ -758,15 +783,8 @@ class StagingService:
     # A record may only name blobs this room put for this book — anything else is a refusal, never an
     # anchor vouching for bytes nobody sealed here.
 
-    def _blobs_path(self, archive: str, book: str) -> str:
-        return os.path.join(self._dep_dir(archive, book), "blobs-put.json")
-
-    def _blobs(self, archive: str, book: str) -> dict:
-        try:
-            with open(self._blobs_path(archive, book), encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
+    def _blobs(self, archive: str, book: str) -> BlobLedger:
+        return BlobLedger(self._dep_dir(archive, book))
 
     def put_blob(self, archive: str, book: str, data: bytes) -> dict:
         """Seal `data` into the book's store by content address; nothing is staged. Returns
@@ -780,24 +798,110 @@ class StagingService:
             else:
                 kuri = _call(kl.put_blob, data)
                 derivatives = [kuri]
-            blobs = self._blobs(archive, book)
-            blobs[kuri] = {"size": len(data), "derivative_kuris": derivatives}
-            os.makedirs(os.path.dirname(self._blobs_path(archive, book)), exist_ok=True)
-            tmp = self._blobs_path(archive, book) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(blobs, f)
-            os.replace(tmp, self._blobs_path(archive, book))
+            self._blobs(archive, book).add(kuri, len(data), derivatives)
         return {"kuri": kuri, "ypath": ypath_for(book, kuri), "size": len(data), "derivative_kuris": derivatives}
+
+    # The same two steps for a GROUP. One at a time, an importer's record costs ~10 round trips (each folder on its
+    # path listed again, the root read again, two writes, the record read back), seconds each: days for 100,000
+    # records. A group shares ONE bulk write, one root and one listing per folder. Every check is the single one's.
+
+    def put_blobs(self, archive: str, book: str, datas: list) -> list:
+        """`put_blob` for up to GROUP_MAX files, sealed into ONE bulk write: all of them durable, or none answered
+        for. Same answers, in order. A file over CHUNK_THRESHOLD, or a group over it in total, is refused: such a
+        file goes through `put_blob`, a chunk at a time."""
+        from content.files import ypath_for
+        if not datas or len(datas) > GROUP_MAX:
+            raise JoinError(f"a group is 1 to {GROUP_MAX} files, not {len(datas)}")
+        if sum(len(d) for d in datas) > CHUNK_THRESHOLD:
+            raise JoinError(f"a group of files is at most {CHUNK_THRESHOLD} bytes in all; send fewer at once, and a "
+                            "larger file on its own (POST …/blob)")
+
+        def seal(kl) -> list:
+            with kl.staged_writes() as b:
+                return [b.archiver.archive(d, b.channel_id, key=kl.key) for d in datas]
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            kuris = _call(seal, kl)                # returned only once every one is durable at origin
+            ledger = self._blobs(archive, book)
+            for kuri, d in zip(kuris, datas):
+                ledger.add(kuri, len(d), [kuri])
+        return [{"kuri": k, "ypath": ypath_for(book, k), "size": len(d), "derivative_kuris": [k]}
+                for k, d in zip(kuris, datas)]
+
+    def stage_records(self, archive: str, book: str, items: list) -> list:
+        """Stage a group of `.yobj` records, ALL OF THEM OR NONE: `[{path, data, derivatives?}]` →
+        `[{path, kuri}]`. What `upload` does for one record (the place, a locked card, a name that differs only in
+        case, the write checks, kilai's gate, the blobs it holds), with every record checked before any is sealed.
+        A path must already be written the way an upload would write it; it is refused, never changed."""
+        from dataclasses import replace
+        from mnem_core.book_write import seal_add_action
+        from mnem_core.kilai import DEFAULT_LEAF_YTYPE
+        if not items or len(items) > GROUP_MAX:
+            raise JoinError(f"a group is 1 to {GROUP_MAX} records, not {len(items)}")
+        if sum(len(i["data"]) for i in items) > CHUNK_THRESHOLD:
+            raise JoinError(f"a group of records is at most {CHUNK_THRESHOLD} bytes in all; send fewer at once")
+        now = _now()
+        with self.stage_lock(archive, book), self.pinned_root(archive, book) as root:
+            kl, _ = self._kl(archive, book)
+            resolver = kl._local_type_resolver(root=root or None)
+            listings: dict = {}
+            ready: dict = {}
+            for it in items:
+                dest, data = it["path"], it["data"]
+                if not dest.endswith(".yobj") or record_dest(*dest.rsplit("/", 1)) != dest:
+                    raise JoinError(f"{dest!r} is not a record's path as this room writes them; nothing was staged")
+                if dest in ready:
+                    raise JoinError(f"{dest} is in this group twice; nothing was staged")
+                self._refuse_qrcards_case(dest)
+                self._refuse_locked_card(archive, book, dest)
+                clash = self._case_clash(archive, book, kl, dest, strict=False, also=ready, listings=listings)
+                if clash:
+                    raise JoinError(f"{dest} differs only in case from {clash}; nothing was staged")
+                try:
+                    record = json.loads(data)
+                except ValueError:
+                    record = None                  # not JSON: kilai's gate says so
+                self._check_typed_list(archive, book, dest, record)
+                kuris, held = self._expand_derivatives(archive, book, it.get("derivatives") or [])
+                ready[dest] = (*_call(kl._validated_record_facts, dest, data, DEFAULT_LEAF_YTYPE, resolver=resolver),
+                               tuple(kuris), held)
+
+            sealed: dict = {}
+
+            def seal() -> list:
+                with kl.staged_writes() as b:
+                    out = []
+                    for dest, (data, ytype, facts, kuris, held) in ready.items():
+                        kuri, act = seal_add_action(b.archiver, b.channel_id, dest, data, key=kl.key, ytype=ytype,
+                                                  recorded_at=now, facts=facts)
+                        out.append(replace(act, derivative_kuris=kuris, size=int(act.size) + held))
+                        sealed[kuri] = b.archiver.store.get(kuri)
+                return out
+            actions = _call(seal)                  # all durable at origin; only now does the log name them
+            before = list(kl.pending_log.actions)
+            try:
+                kl.pending_log.actions = [a for a in before if a.path not in ready] + actions
+                self._save(archive, book, kl)
+            except BaseException:
+                kl.pending_log.actions = before    # all or none: the log as it was, not one a restart would lose
+                raise
+            # the sheet reads every staged record; `upload` leaves each in the read cache by reading it back. The
+            # records only: a file's bytes are never kept here (`cache_writes=False`, books.py)
+            remember = getattr(getattr(kl._proxy_store(), "backend", None), "remember", None)
+            if callable(remember):
+                remember(sealed.items())
+        return [{"path": a.path, "kuri": a.content_kuri} for a in actions]
 
     def _expand_derivatives(self, archive: str, book: str, kuris: list) -> tuple[list, int]:
         blobs = self._blobs(archive, book)
         out, total = [], 0
         for k in kuris:
-            if k not in blobs:
+            put = blobs.get(k)
+            if put is None:
                 raise JoinError(f"{k} was not put into this book through this room — put the file first "
                                 f"(POST …/blob), then name the kuri it returned")
-            out.extend(blobs[k]["derivative_kuris"])
-            total += int(blobs[k]["size"])
+            out.extend(put["derivative_kuris"])
+            total += put["size"]
         return list(dict.fromkeys(out)), total
 
     def stage_type(self, archive: str, book: str, name: str, doc: dict) -> dict:
@@ -1928,6 +2032,10 @@ class StagingService:
                     out["commit"] = self.commit_view(archive, book, out["commit_kuri"])
                 except Exception as e:  # noqa: BLE001
                     out["receipt_error"] = f"{type(e).__name__}: {e}"
+            view = out.get("commit") or {}
+            with contextlib.suppress(Exception):      # a note for `head`, never worth a landed push
+                self.books.note_push(archive, book, out["commit_kuri"], out["origin_root"], view.get("seq"),
+                                     view.get("from_root_kuri"))
         return out
 
     def current_record(self, archive: str, book: str, path: str, kuri: Optional[str] = None) -> dict:
@@ -1976,6 +2084,7 @@ class StagingService:
         from content.commit import head_summary
         return {"kuri": kuri, "summary": head_summary(commit, kuri=kuri),
                 "seq": commit.get("seq"), "committed_at": commit.get("committed_at"),
+                "from_root_kuri": commit.get("from_root_kuri"),
                 "signer": commit.get("signer"), "signature": commit.get("signature"),
                 "message": (commit.get("summary") or {}).get("title"),
                 "documents": commit.get("documents") or [],

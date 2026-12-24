@@ -121,6 +121,7 @@
       if (!r.ok) { $('ia-tasks-note').textContent = r.j.error || 'unavailable'; return; }
       var t = r.j, extra = [];
       if (t.blocked) extra.push(t.blocked + ' from blocked senders left in your inbox');
+      if (t.not_main) extra.push('requests and email of ' + t.not_main + ' inbox(es) left to your main machine');
       if (t.quarantined) extra.push(t.quarantined + ' quarantined');
       if (t.unreadable) extra.push(t.unreadable + ' envelope(s) would not open');
       var failed = (t.inboxes || []).filter(function (b) { return b.error; });
@@ -128,7 +129,7 @@
       $('ia-tasks-note').textContent = (t.count ? t.count + ' task(s).' : 'Nothing waiting.') + (extra.length ? ' ' + extra.join(' · ') + '.' : '');
       (t.tasks || []).forEach(function (k) {
         var li = el('li');
-        li.appendChild(el('div', 'mono faint', k.archive + ' · ' + k.identity + (k.routed ? ' · routed here by ' + k.routed.length + ' processor(s)' : '') + ' · ' + (k.kind === 'relay' ? 'routed ' + (k.request_kind || 'request') : 'email') + ' · from ' + (k.from || '?') + (k.kind === 'email' ? ' (not verified)' : '') + ' · ' + when(k.at) + (k.may_push ? '' : ' · staged for you')));
+        li.appendChild(el('div', 'mono faint', k.archive + ' · ' + k.identity + (k.routed ? ' · routed here by ' + k.routed.length + ' processor(s)' : '') + ' · ' + (k.kind === 'relay' ? 'routed ' + (k.request_kind || 'request') : k.kind === 'machine' ? 'message' : 'email') + ' · from ' + (k.kind === 'machine' ? k.from_machine : k.from || '?') + (k.kind === 'email' ? ' (not verified)' : '') + ' · ' + when(k.at) + (k.may_push ? '' : ' · staged for you')));
         li.appendChild(el('div', '', k.subject || '(no subject)'));
         if (k.previous) li.appendChild(el('div', 'mono faint', 'last run: ' + k.previous.outcome + (k.previous.note ? ' — ' + k.previous.note : '')));
         ul.appendChild(li);

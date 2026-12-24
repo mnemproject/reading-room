@@ -8,7 +8,7 @@
   'use strict';
 
   function nsHref(archive, path) {      // like the home's "open the namespace": /n/<archive>/<path segments>
-    return '/n/' + encodeURIComponent(archive) + '/' + String(path).replace(/^\/+|\/+$/g, '').split('/').map(encodeURIComponent).join('/');
+    return '/n/' + encodeURIComponent(archive) + '/' + String(path).replace(/^\/+|\/+$/g, '').split('/').map(encodeURIComponent).join('/') + (/^\/*design\/*$/.test(path) ? '/' : '');
   }
 
   // view -> {kind, text, href?, upload?, folders?: [{path, href}]} or null

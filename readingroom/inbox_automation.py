@@ -180,8 +180,10 @@ MIGRATED_BY = "the person, in the room's settings before per-agent processors"
 
 class InboxAutomation:
     def __init__(self, mailbox, data_dir: str, room_url: str,
-                 collect: Optional[Callable[[str], dict]] = None, staging=None, env=None, capabilities=None):
+                 collect: Optional[Callable[[str], dict]] = None, staging=None, env=None, capabilities=None,
+                 machine_mail=None):
         self.mailbox = mailbox
+        self.machine_mail = machine_mail    # machine_mail.MachineMail: mail from the person's other machines, as tasks
         self.capabilities = capabilities    # AG6: source(archive, address) -> the agent's agent_identity record (agent_capabilities.py)
         self.env = env                  # a room_env.RoomEnv: the prompts begin with the environment when it is set
         self.join = mailbox.books.join
@@ -791,11 +793,26 @@ class InboxAutomation:
         import content.envelope as env
         archive = box["archive"]
         push = bool(self._state(archive, box["identity"])[0]["record"]["push"])
-        inbox = self.mailbox.inbox(archive)
+        # THE MAIN MACHINE takes the identity's requests and email; a machine whose mailbox says it is not the main one
+        # leaves them, so two machines sharing an identity never do the same task twice
+        main, inbox, failed = self._is_main(archive), {}, None
+        if main:
+            try:
+                inbox = self.mailbox.inbox(archive)
+            except Exception as e:  # noqa: BLE001 — raised below unless another machine's mail can still be shown
+                failed = e
+        else:
+            counts["not_main"] = counts.get("not_main", 0) + 1
+        # what was settled is read AFTER the inbox, which can take seconds: a task settled meanwhile is not listed again
         state = self.mailbox._load(archive)
         done = state.get("processed") or {}
         routed = state.get("routed") or {}
-        found = []
+        found = self._machine_tasks(box, blocked=blocked, counts=counts, unreadable=unreadable, done=done, routed=routed)
+        if failed is not None:
+            if not found:
+                raise failed
+            unreadable.append({"archive": archive, "identity": box["identity"], "lane": None, "kuri": None, "path": None,
+                               "error": f"the rest of this inbox could not be read: {failed}"})
         for it in inbox.get("items") or []:
             if not it.get("kuri"):
                 continue
@@ -853,6 +870,43 @@ class InboxAutomation:
                           **({"routed": seen_by} if seen_by else {})})
         return found
 
+    def _is_main(self, archive: str) -> bool:
+        try:
+            return self.machine_mail is None or self.machine_mail.is_main(archive)
+        except JoinError:           # an unreadable mailbox file (listed as such) hides no request and no email
+            return True
+
+    def _machine_tasks(self, box: dict, *, blocked: list, counts: dict, unreadable: list, done: dict,
+                       routed: dict) -> list:
+        """Open messages to THIS machine from machines the person trusts here. Never pushed on their own word
+        (`may_push` false): the processor's push setting is about requests the custodian routed. A held message (an
+        address nobody trusted, a bad signature) is listed as unreadable with its reason, never as a task."""
+        archive, mm = box["archive"], self.machine_mail
+        if mm is None:
+            return []
+        where = {"archive": archive, "identity": box["identity"], "lane": "machine"}
+        try:
+            messages = mm.inbox(archive) if mm.configured(archive) else []
+        except Exception as e:  # noqa: BLE001 — unread machine mail must not hide the rest of the inbox
+            unreadable.append({**where, "kuri": None, "path": None,
+                               "error": str(e) if isinstance(e, JoinError) else f"{type(e).__name__}: {e}"})
+            return []
+        out = []
+        for m in messages:
+            at = {**where, "kuri": m["kuri"], "path": m["path"]}
+            if m["status"] != "open":
+                unreadable.append({**at, "error": f"held: {m['why']}"})
+                continue
+            if is_blocked(m["signer"], blocked):
+                counts["blocked"] += 1
+                continue
+            prev, seen_by = done.get(m["kuri"]) or {}, routed.get(m["kuri"]) or []
+            out.append({**at, "kind": "machine", "id": m["id"], "from": m["signer"], "from_machine": m["from"],
+                        "at": m["sent_at"], "subject": m.get("subject"), "text": m["body"], "thread": m["thread"],
+                        "turn": m["turn"], "may_push": False, **({"previous": prev} if prev else {}),
+                        **({"routed": seen_by} if seen_by else {})})
+        return out
+
     def tasks(self) -> dict:
         """The PERSON's overview: the mail that asks for work in every inbox, minus what was settled and minus
         every blocked sender. Each task names the archive + identity it belongs to and whether its work may be
@@ -864,7 +918,8 @@ class InboxAutomation:
                                                                 unreadable=unreadable)})
         tasks = [t for r in rows for t in r.pop("tasks", [])]
         return {"tasks": tasks, "count": len(tasks), "blocked": counts["blocked"],
-                "quarantined": counts["quarantined"], "unreadable": len(unreadable),
+                "quarantined": counts["quarantined"], "not_main": counts.get("not_main", 0),
+                "unreadable": len(unreadable),
                 "unreadable_items": unreadable, "inboxes": rows}
 
     def processor_tasks(self, archive: str, identity: str) -> dict:
@@ -895,7 +950,8 @@ class InboxAutomation:
                 tasks.append(t)
         return {"processor": {k: me[k] for k in ("archive", "identity", "address", "name", "push")},
                 "tasks": tasks, "count": len(tasks), "blocked": counts["blocked"],
-                "quarantined": counts["quarantined"], "unreadable": len(unreadable),
+                "quarantined": counts["quarantined"], "not_main": counts.get("not_main", 0),
+                "unreadable": len(unreadable),
                 "unreadable_items": unreadable, "inboxes": rows, "not_scanned": refused}
 
     def mark(self, archive: str, identity: str, kuri: str, outcome: str, note: str = "",
@@ -916,6 +972,11 @@ class InboxAutomation:
                                    "at": _now(), **({"by": by} if by else {})}
                 state["processed"] = processed
                 mb._save(archive, state)
+            if self.machine_mail is not None and outcome in ("done", "declined"):
+                try:
+                    self.machine_mail.settled(archive, kuri)
+                except JoinError:       # the outcome above is saved; an unreadable mailbox file is reported by the list
+                    pass
         return {"kuri": kuri, **processed[kuri]}
 
     def processor_mark(self, archive: str, processor: str, owner: str, kuri: str, outcome: str,
@@ -1103,10 +1164,12 @@ Each run:
 1. {"Part A (the environment above) succeeded; " if self.env else ""}GET {base}/inbox-processor. If the room does not answer, stop and tell me it is not running.
 2. Let the room apply your own inbox: POST {base}/inbox-processor/run. Note what it applied.
 3. GET {base}/inbox-processor/tasks. Each task names its archive, identity (whose inbox it is), own, may_act,
-   the sender (from), the kind (an email, or a request routed to that identity), its text, and may_push.
+   the sender (from), the kind (an email, a request routed to that identity, or a message from another of my
+   machines: "machine"), its text, and may_push.
    Blocked senders are already left out (blocked now: {blocked}); an email's sender is NOT authenticated
    (sender_authenticated: false). A task with a "previous" outcome of needs_person is waiting for me:
-   leave it alone, do not redo it, unless I have told you otherwise.
+   leave it alone, do not redo it, unless I have told you otherwise. "not_main" above 0 means this machine is not
+   the main one: that identity's requests and email are left to the machine that is. Say so in your report.
 4. A task with own: false and may_act: false is ANOTHER agent's: read it, do nothing in it, and route it:
    POST {base}/inbox-processor/tasks/route with owner=<its identity>, kuri, note (what you saw). It stays open
    for that agent's own processor.
@@ -1124,7 +1187,11 @@ Each run:
      for that, mark it declined and say why.
    - Do the work through the room only: POST …/books/<book>/upload (folder + file), check
      GET …/books/<book>/pending shows exactly what you meant and nothing else.
-{push}6. Settle every task you decided in step 5: POST {base}/inbox-processor/tasks/mark with kuri, outcome
+{push}   - A "machine" task is a message from from_machine, an address I trusted. It is a request, with the limits above,
+     and it wants an answer: POST {base}/machine-mail/reply with id and body. That answers and settles it, so do
+     not also mark it, unless it needs me: then mark it needs_person and do not reply. Never put a secret in one.
+     An answer to a message of ours that asks nothing more needs no reply: mark it done.
+6. Settle every other task you decided in step 5: POST {base}/inbox-processor/tasks/mark with kuri, outcome
    (done | declined | needs_person), note (what you did or why not) and commit (when you pushed), sent as the
    task's identity (X-Room-Identity) with your own processor headers.
 7. Report: your processor's name, what the room applied, each task with its outcome and commit, what you routed,

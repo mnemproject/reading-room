@@ -42,7 +42,24 @@
   }
 
   function notice(msg) { var n = $('join-notice'); if (n) { n.textContent = msg || ''; n.hidden = !msg; } }
-  function showError(msg) { errEl.textContent = msg || ''; errEl.hidden = !msg; }
+  function showError(msg) { errEl.textContent = msg || ''; errEl.hidden = !msg; linkError(''); }
+  // what is wrong with the LINK is said right under the link box, not at the foot of the page
+  // `field` is the box to correct: the link, or the archive's name on this machine ('alias')
+  function linkError(msg, field) {
+    var el = $('link-error');
+    el.textContent = msg || ''; el.hidden = !msg;
+    ['link', 'alias'].forEach(function (id) {
+      if (msg && id === (field || 'link')) $(id).setAttribute('aria-invalid', 'true');
+      else $(id).removeAttribute('aria-invalid');
+    });
+    if (msg) focusIfStillHere($(field || 'link'));
+  }
+  // A lookup can fail 30 s after it was asked. By then the person may be typing recovery words or a passphrase in the
+  // restore form: focus is NEVER taken from another field, or the rest of the secret would land in a visible box
+  function focusIfStillHere(el) {
+    var at = document.activeElement;
+    if (!at || at === document.body || ['link', 'alias', 'load', 'invite-go'].indexOf(at.id) >= 0) el.focus();
+  }
 
   function parse(r) {
     return r.text().then(function (t) {
@@ -290,10 +307,13 @@
       go.textContent = 'Continue as ' + c.row.label + ' (same address)';
     }
   }
+  // both speak of the archive and identity the page was on
+  function clearNotes() { notice(''); $('collect-note').textContent = ''; }
   function goOn() {
     var c = choice;
     showError('');
     if (!c) return showError('choose who you join ' + dep + ' as');
+    clearNotes();
     again = false;
     if (c.kind === 'room') {
       ident = c.row.identity; fresh = false; pinUrl();
@@ -839,6 +859,7 @@
     var wr = document.querySelector('input[name=backup-way][value=words]');   // the next identity starts on the words
     if (wr && !wr.checked) { wr.checked = true; wr.dispatchEvent(new Event('change')); }
     $('dep').value = '';
+    clearNotes();
     $('who').hidden = true; rescueSub(); $('who-list').textContent = '';
     $('dep-name').textContent = ''; $('dep-host').textContent = ''; $('dep-held').textContent = '';
     $('will-happen').textContent = '';
@@ -890,16 +911,15 @@
     var my = gen;
     return fetch('/api/join/lookup', { method: 'POST', body: fd }).then(parse).then(function (r) {
       if (my !== gen) return;
-      if (!r.ok) { showError('this link did not answer as an archive: ' + (r.j.error || r.j.detail || ('HTTP ' + r.status))); return; }
+      if (!r.ok) { linkError('this link did not answer as an archive: ' + (r.j.error || r.j.detail || ('HTTP ' + r.status))); return; }
       var name = r.j.name;
       if (r.j.clash) {
         $('alias-row').hidden = false;
         name = $('alias').value.trim();
-        if (!name) { showError(r.j.note); $('alias').focus(); return; }
+        if (!name) { linkError(r.j.note, 'alias'); return; }
         if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name.length > 63) {
-          showError('\'' + name + '\' cannot be an archive name: lowercase letters, digits and single hyphens, '
-                    + 'starting with a letter');
-          $('alias').focus();
+          linkError('\'' + name + '\' cannot be an archive name: lowercase letters, digits and single hyphens, '
+                    + 'starting with a letter', 'alias');
           return;
         }
       }
@@ -919,15 +939,28 @@
   // button, which does nothing while an earlier lookup still holds it disabled (that link would be dropped)
   function loadLink(link) {
     resetView();
-    if (!link) { showError('paste the archive\'s link, or pick an archive this room holds'); return; }
+    if (!link) { linkError('Paste the archive\'s link first' + ($('held-list') ? ', or open an archive already on this computer.' : '.')); return; }
     // the URL named another archive (a resumed join): this link is a different choice
     var u = new URL(location.href);
     ['archive', 'identity', 'new', 'expect', 'restore'].forEach(function (k) { u.searchParams.delete(k); });
     history.replaceState(null, '', u.toString());
+    var my = gen;
     window.busy.wrap($('load'), fromLink(link), { label: 'asking the intake…' })
-      .catch(function (e) { showError(String(e)); });
+      .catch(function (e) { if (my === gen) linkError(String(e)); });
   }
   $('load').addEventListener('click', function () { loadLink($('link').value.trim()); });
+  // Enter in the link box (or the name box it may ask for) looks the link up. A lookup under way holds the button
+  // disabled and Enter waits with it, except for an invite that has just arrived, whose own button works too
+  ['link', 'alias'].forEach(function (id) {
+    $(id).addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        if (!$('load').disabled || !$('invite-ready').hidden) loadLink($('link').value.trim());
+      }
+    });
+  });
+  // the invite's button names the host it asks: an edited link is named again
+  $('link').addEventListener('input', function () { nameInviteHost($('link').value.trim()); });
   function pickHeld(name, opts) {
     $('link').value = '';
     $('alias-row').hidden = true;
@@ -1194,6 +1227,7 @@
           if (r.link && dl && !dl.value) dl.value = r.link;      // an unseated restore goes on to the deposit
           if (r.j.package_note) notice(r.j.package_note);       // the identity IS restored; the room could not mark the package used (neutral, and nothing else clears it)
           if (r.j.pq_words_missing && r.j.note) notice(r.j.note);   // N5: account words alone — what stays closed, and why
+          window.rrGrantWords.add($('join-notice'), r.j.keyring && r.j.keyring.v1_for_born_native);
           form.reset();
           forgetPackage();
           syncDoor();                       // reset() does not refire the radio's change: show the door that is checked now
@@ -1224,15 +1258,17 @@
 
   var ck = $('collect-keys');
   if (ck) ck.addEventListener('click', function () {
-    var note = $('collect-note');
+    var note = $('collect-note'), g0 = gen, i0 = ident;
     showError('');
     var p = fetch('/api/archives/' + encodeURIComponent(dep) + '/collect-keys' + who(), { method: 'POST' }).then(parse);
     window.busy.wrap(ck, p, { label: 'collecting…' }).then(function (r) {
+      if (gen !== g0 || ident !== i0) return;       // the page moved to another archive or identity: not its answer
       if (!r.ok) { note.className = 'note mono danger'; note.textContent = r.j.error || r.j.detail || ('HTTP ' + r.status); return; }
       note.className = 'note mono ok';
       note.textContent = (r.j.collected || []).length + ' key(s) collected' + (r.j.note ? ' — ' + r.j.note : '');
+      window.rrGrantWords.show($('join-notice'), r.j.v1_for_born_native);     // outside the step this collect completes and hides
       return refresh();
-    }).catch(function (e) { note.className = 'note mono danger'; note.textContent = String(e); });
+    }).catch(function (e) { if (gen !== g0 || ident !== i0) return; note.className = 'note mono danger'; note.textContent = String(e); });
   });
   wire('deposit-form', '/deposit', 'filing the join request on chain…');
   function press(id, path, label) {
@@ -1259,15 +1295,18 @@
   // and the page says WHICH HOST it would ask; the person presses "Look up this invite". It is never looked up on
   // its own: any web page can open this room's /join with a fragment of its choosing, and an automatic lookup
   // would make the room call a host that page chose. It wins over a `?archive=` in the same address.
+  function nameInviteHost(link) {
+    var host = '';
+    try { host = new URL(link.indexOf('://') < 0 ? 'https://' + link : link).host; } catch (e) { host = ''; }
+    $('invite-host').textContent = host || 'the host in the link';
+  }
   function takeHash() {
     var link = inviteFromHash(location.hash);
     if (!link) return false;
     history.replaceState(null, '', location.pathname + location.search);
     resetView();
     $('link').value = link;
-    var host = '';
-    try { host = new URL(link.indexOf('://') < 0 ? 'https://' + link : link).host; } catch (e) { host = ''; }
-    $('invite-host').textContent = host || 'the host in the link';
+    nameInviteHost(link);
     $('invite-ready').hidden = false;
     $('invite-go').focus();
     return true;
@@ -1278,6 +1317,8 @@
     pickHeld(params.get('archive'), { identity: ident, fresh: fresh });
   } else if (params.get('restore') === '1' && window.rrOpenRestore) {
     window.rrOpenRestore();          // the switcher's “restore…” link, with no archive named: restore comes first
+  } else if (!$('link').value) {
+    $('link').focus({ preventScroll: true });      // a plain visit: ready to paste
   }
   press('register', '/register', 'unwrapping…');
 

@@ -20,6 +20,8 @@
        PrincipalChannelOf binding every inbound lane resolves first), and when the custodian last said
        what it may do. Read from the join state and the vault whoami; never assembled from a stray keyfile. -->
   <p class="mono note" id="you"></p>
+  <!-- MACHINE MAIL (machine_mail.js): asked once per archive while this machine has no mailbox or no inbox processing -->
+  <section id="machine-mail" class="card" aria-label="this machine’s mailbox" hidden></section>
   <!-- THE ROOM (lists plan, L2): the principal book as lists — stored lists, starred books, and the derived ones -->
   <p><a id="room-link" class="btn" href="#">Open your room →</a></p>
   <!-- THE ROOM, SIMPLIFIED (actants design §13): one place per job. The home names the namespaces, the mailbox and
@@ -42,6 +44,8 @@
        when it has one book to write in; "being made" only when an invite named it; nothing otherwise (`your_folder`) -->
   <div id="your-folder" hidden></div>
   <p class="note" id="holdings-note"></p>
+  <!-- keys that came sealed the old way to a post-quantum identity, as the room recorded them -->
+  <p class="note mono warn" id="v1-grants-note" hidden></p>
   <div id="holdings"></div>
   </div>
   <!-- books your custodian shared that this identity does not hold yet -->
@@ -198,5 +202,7 @@
 <script src="{{ static('star.js') }}"></script>
 <script src="{{ static('services.js') }}"></script>
 <script src="{{ static('your_folder.js') }}"></script>
+<script src="{{ static('grant_words.js') }}"></script>
+<script src="{{ static('machine_mail.js') }}"></script>
 <script src="{{ static('home.js') }}"></script>
 {% endblock %}

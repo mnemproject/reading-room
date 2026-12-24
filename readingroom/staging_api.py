@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .session import JoinError
-from .staging import CHUNK_THRESHOLD, PLAIN_FILE_MAX, StagingService, UnlinkedItems, WaitingTargets, record_dest
+from .staging import CHUNK_THRESHOLD, GROUP_MAX, PLAIN_FILE_MAX, StagingService, UnlinkedItems, WaitingTargets, record_dest
 
 #: Uploads larger than this are streamed to disk and sealed from there (never read into memory).
 STREAM_THRESHOLD = CHUNK_THRESHOLD
@@ -138,6 +138,41 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
     def _no_constant(c):
         raise json.JSONDecodeError(f"{c} is not JSON", c, 0)
 
+    @app.post("/api/archives/{archive}/books/{book}/blobs")
+    async def blobs(archive: str, book: str, file: list[UploadFile] = File(...)):
+        """`…/blob` for a GROUP, in one write: up to GROUP_MAX parts named `file` → {blobs: [{kuri, ypath, size,
+        derivative_kuris}]}, in the order sent."""
+        try:
+            if len(file) > GROUP_MAX or sum(f.size or 0 for f in file) > CHUNK_THRESHOLD:
+                raise JoinError(f"a group is at most {GROUP_MAX} files and {CHUNK_THRESHOLD} bytes in all")
+            datas = [await f.read() for f in file]
+            return {"blobs": await run_in_threadpool(svc.put_blobs, archive, book, datas)}
+        except JoinError as e:
+            return _err(e)
+
+    @app.post("/api/archives/{archive}/books/{book}/stage-records")
+    async def stage_records(archive: str, book: str, request: Request):
+        """Stage a GROUP of records, all or none. JSON {items: [{path, text, derivatives?}]}: `text` is the record's
+        own bytes, `derivatives` the kuris `…/blob(s)` gave for what it holds → {staged: [{path, kuri}]}."""
+        try:
+            try:
+                body = json.loads(await request.body())
+                json.dumps(body, ensure_ascii=False).encode()          # (a lone surrogate is text no file can hold)
+            except ValueError:
+                body = None
+            items = body.get("items") if isinstance(body, dict) else None
+            if not isinstance(items, list) or not all(
+                    isinstance(i, dict) and set(i) <= {"path", "text", "derivatives"}
+                    and isinstance(i.get("path"), str) and i["path"].startswith("/") and isinstance(i.get("text"), str)
+                    and isinstance(i.get("derivatives") or [], list)
+                    and all(isinstance(k, str) for k in i.get("derivatives") or []) for i in items):
+                raise JoinError("send {items: [{path, text, derivatives?}]}")
+            _no_processor_record(request, paths=[i["path"] for i in items])
+            return {"staged": await run_in_threadpool(svc.stage_records, archive, book, [
+                {"path": i["path"], "data": i["text"].encode(), "derivatives": i.get("derivatives")} for i in items])}
+        except JoinError as e:
+            return _err(e)
+
     @app.post("/api/archives/{archive}/books/{book}/types")
     def types(archive: str, book: str, name: str = Form(...), doc: str = Form(...)):
         """File a book-local type doc at /.ytypes/<name>.ytype (skipped if that version or newer is there)."""
@@ -242,6 +277,11 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
             return JSONResponse(status_code=403, content={
                 "error": "confirm_unlinked is the person's second confirmation, never an inbox processor's: leave the "
                          "batch staged and mark the task needs_person"})
+        if getattr(request.state, "room_processor", None):
+            try:
+                app.state.machine_mail.check_processor_push(archive, book)
+            except JoinError as e:
+                return JSONResponse(status_code=403, content={"error": str(e)})
         # `confirm_unlinked` (one path per line): the SECOND confirmation for items with no edges (E3's soft gate,
         # staging.approve). Without it a batch holding such items answers 409 with `needs: confirm_unlinked`.
         try:

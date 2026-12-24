@@ -399,6 +399,10 @@ def build_cloudrun_service(service_kind: str, provider_ref: str, *, status: str 
     # Checked on the vocabulary-bearing fields BEFORE assembly rather than on the finished record, because
     # `runtime`/`runtime_class` are DERIVED from `platform` further down and a drifted platform would
     # KeyError out of the derivation before any check could speak.
+    # `platform` is optional there because records filed before the field must stay re-fileable; a NEW record that
+    # names none is the caller's mistake, said here rather than as a KeyError below (#534).
+    if platform is None:
+        raise ValueError(f"platform must be one of {DEPLOY_PLATFORMS}, not None")
     check_cloudrun_record({"service_kind": service_kind, "status": status, "ingress": ingress,
                            "platform": platform, "ae_env": ae_env, "deploy_state": deploy_state})
     if service is not None:

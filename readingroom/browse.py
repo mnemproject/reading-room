@@ -252,9 +252,19 @@ class BrowseService:
         keyring that loses a key is a book lost forever), and record the book's coordinates if unknown.
 
         Keys already held are skipped; a leaf that will not unwrap (sealed to another key, another
-        principal's leaf) is reported by book, never raised — one bad leaf must not stop the others."""
-        from content.keygrants import keyring_book_of, merge_grants, unwrap_content_key
+        principal's leaf) is reported by book, never raised — one bad leaf must not stop the others.
+
+        `v1_for_born_native` names the collected books whose grant was sealed v1 (X25519 alone) although this
+        identity was born post-quantum native: ANY of the book's leaves counts, not only the one that opened, since a
+        v1 copy on the chain exposes the same content key. The key is kept: refusing it here would take the book away
+        and protect nothing, since the v1 bytes are already filed. It is empty for any other identity, and says
+        nothing about keys held before this pass (`pq_status` reads those). It is also remembered with the book
+        (`BookService.record_granted`), because a held key is never collected again and the caller that happened to
+        collect it (a key request's poll, the inbox processor) may have nobody to tell."""
+        from content.keygrants import keyring_book_of, merge_grants, scheme_for, unwrap_content_key
         from content.keyring import KeyRing, atomic_write_text
+
+        from .pq_status import SCHEME_V2, own_grant_is_v1
 
         pb = self.books.principal_book(archive)
         if not pb:
@@ -279,7 +289,7 @@ class BrowseService:
                 listing = self.list_folder(archive, pb["book"], folder, None)
             except JoinError:
                 if folder == "/keyring":
-                    return {"collected": [], "skipped": sorted(held), "errors": {},
+                    return {"collected": [], "skipped": sorted(held), "errors": {}, "v1_for_born_native": [],
                             "note": "no /keyring folder in the principal book yet — nothing delivered"}
                 continue
             for e in listing.get("entries") or []:
@@ -311,6 +321,8 @@ class BrowseService:
         coords_path = os.path.join(ws, "books.json")
         coords = self.books.join._read(archive, "books.json") or {}
         collected: list = []
+        born_native = self.books.join.born_native(archive)
+        v1_grants: list = []
         for book, recs in by_book.items():
             grants = merge_grants(recs, book)
             if grants is None:
@@ -323,6 +335,11 @@ class BrowseService:
                 continue
             got[book] = key
             collected.append(book)
+            # the grant that opened is what its label says; any other leaf is judged by its bytes
+            if born_native and (scheme_for(grants, enc_pub) != SCHEME_V2 or any(
+                    own_grant_is_v1(rec, enc_pub.hex()) for rec in recs
+                    if isinstance(rec, dict) and rec.get("book_uuid") == book)):
+                v1_grants.append(book)
             if book not in coords:
                 # the coordinates every read needs: the channel from the chain's own book→channel map
                 # (`coords()` refuses an unknown one), a label that says what this is until a share or the
@@ -361,10 +378,11 @@ class BrowseService:
             # LAST, and never fatal: the key and the coordinates are what make the book readable and
             # listed, and a badge that fails to save must cost the badge, never the book.
             try:
-                self.books.record_granted(archive, collected)
+                self.books.record_granted(archive, collected, v1=v1_grants)
             except (OSError, ValueError):
                 pass
-        return {"collected": collected, "skipped": sorted(held), "errors": errors, "channels_filled": filled}
+        return {"collected": collected, "skipped": sorted(held), "errors": errors, "channels_filled": filled,
+                "v1_for_born_native": v1_grants}
 
     def read_bytes(self, archive: str, book: str, path: str) -> Tuple[Union[bytes, "ChunkedMedia"], str]:
         """The bytes at a tree path — and, for a RECORD that points at media by address, the media. Under

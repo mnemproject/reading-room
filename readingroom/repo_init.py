@@ -60,6 +60,16 @@ def _after_checks(count: int) -> list:
     ]
 
 
+def _is_relay(mb: Any) -> bool:
+    """True when this chain client is the node-less relay one, which cannot list a channel's seats."""
+    from mnembook.relay_client import RelayMnembook
+    return isinstance(mb, RelayMnembook)
+
+
+SEAT_UNREAD = ("the seat was not read: this archive's chain door is the relay, which serves no seat list. The chain refuses "
+               "the first act if this identity holds no actant seat on the channel")
+
+
 class RepoInitError(JoinError):
     """Refused before anything was signed (nothing moved)."""
 
@@ -163,13 +173,16 @@ class RepoInitService:
         if not key:
             raise RepoInitError(f"{archive}: the book key for {book} is not in the keyring. Nothing was done.")
         mb = origin.mnembook
+        # THE RELAY SERVES NO SEAT LIST (mnem_core `_NoNode`): an own-chain archive whose node is private is reached
+        # only through it. There the seat is UNREAD (None), never "not seated": the sheet says so, and the chain itself
+        # refuses the first act of an identity with no seat. Every other door still reads it, and a failed read refuses.
         try:
-            actants = set(mb.channel_actants(channel))
+            actants = None if _is_relay(mb) else set(mb.channel_actants(channel))
             root = mb.channel_custodian_metadata(channel) or ""
         except Exception as e:  # noqa: BLE001
             raise RepoInitError(f"{archive}: the chain could not be read for channel {channel} "
                                 f"({type(e).__name__}: {e}). Nothing was done.") from e
-        if address not in actants:
+        if actants is not None and address not in actants:
             raise RepoInitError(f"{archive}: {address} holds no actant seat on channel {channel}, so it cannot "
                                 "write to this book. Ask the custodian for write access. Nothing was done.")
         from content import navigate
@@ -208,7 +221,7 @@ class RepoInitService:
                     flat.append(path)
                     sizes[path] = int(size or 0)
         return {"identity": ident, "address": address, "row": row, "channel": channel, "origin": origin, "key": key,
-                "signer": signer, "root": root, "book_tree": tb, "has_meta": has_meta, "has_ref": has_ref,
+                "signer": signer, "seat_checked": actants is not None, "root": root, "book_tree": tb, "has_meta": has_meta, "has_ref": has_ref,
                 "foreign_meta": foreign_meta, "refused": sorted(refused), "worktree_files": worktree_files, "flat": sorted(flat), "sizes": sizes,
                 "unmirrored": sorted(p for p in flat if p not in worktree_paths)}
 
@@ -284,6 +297,8 @@ class RepoInitService:
             warnings.append(f"{WORKTREE}/ already holds {st['worktree_files']} file(s) and {len(st['unmirrored'])} "
                             "file(s) elsewhere in the book have no copy there: the first commit snapshots only "
                             f"what is under {WORKTREE}/ (the others are not imported)")
+        if not st["seat_checked"]:
+            warnings.append(SEAT_UNREAD)
         genesis = (self.books.join.join_response(archive) or {}).get("genesis")
         import_bytes = sum(st["sizes"].get(p, 0) for p in import_paths)
         sheet = {
@@ -299,7 +314,7 @@ class RepoInitService:
                           "here: it would delete the original paths.") if import_paths else None),
             "signed_extrinsics": ("about 1 (import) + ~10 (vcs_init) + a few (vcs_commit)" if import_paths else
                                   "~10 (vcs_init, if still to do) + a few (vcs_commit)"),
-            "warnings": warnings,
+            "warnings": warnings, "seat_checked": st["seat_checked"],
             "import_sample": import_paths[:5], "worktree_files": st["worktree_files"],
             "resumes": st["has_meta"] or st["has_ref"],
             "after_checks": _after_checks(len(import_paths) or st["worktree_files"]),

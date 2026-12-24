@@ -17,8 +17,8 @@
     return e;
   }
 
-  function button(text, onclick) {
-    var b = el('button', '', text);
+  function button(cls, text, onclick) {
+    var b = el('button', cls, text);
     b.type = 'button';
     b.addEventListener('click', function () { b.disabled = true; onclick(b); });
     return b;
@@ -45,7 +45,12 @@
     panel.hidden = false;
     var b = build(v);
     if (b) panel.appendChild(b);
-    if (v.state === 'updating') { panel.appendChild(el('span', '', v.line || 'updating…')); return; }
+    if (v.state === 'updating') {
+      var up = el('span', 'update-line', v.line || 'updating…');
+      up.title = v.line || '';
+      panel.appendChild(up);
+      return;
+    }
     if (v.failed && v.failed.version) {
       var f = el('span', 'update-notes update-failed', v.failed.version + ' failed; switched back');
       f.title = v.failed.why || '';
@@ -61,7 +66,7 @@
       }
     }
     if (v.can_apply) {
-      panel.appendChild(button('Update', function (btn) {
+      panel.appendChild(button('update-apply', 'Update', function (btn) {
         post('/api/updates/apply', { version: v.version })
           .then(function (x) {
             if (!x.ok) { poll(); return; }        // the offer changed: show the current one
@@ -70,9 +75,9 @@
           .catch(function () { btn.disabled = false; });
       }));
     } else if (v.state === 'installer') {
-      panel.appendChild(el('span', 'update-notes', 'see the menu-bar icon'));
+      panel.appendChild(el('span', 'update-notes update-do', 'see the menu-bar icon'));
     } else if (v.state === 'shell') {
-      var s = el('span', 'update-notes', 'run ./setup.sh');
+      var s = el('span', 'update-notes update-do', 'run ./setup.sh');
       s.title = v.line || '';
       panel.appendChild(s);
     } else if (v.state === 'current' || v.state === 'off') {
@@ -81,7 +86,7 @@
       panel.appendChild(c);
     }
     if (v.can_check) {
-      panel.appendChild(button('Check now', function (btn) {
+      panel.appendChild(button('update-check', 'Check now', function (btn) {
         post('/api/updates/check').then(function (x) {
           if (!x.ok) { btn.disabled = false; return; }
           btn.textContent = 'checking…';

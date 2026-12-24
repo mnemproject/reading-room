@@ -18,7 +18,7 @@
     return n;
   }
   function nsHref(path) {
-    return '/n/' + enc(A) + (path === '/' ? '' : path.split('/').map(enc).join('/'));
+    return '/n/' + enc(A) + (path === '/' ? '' : path.split('/').map(enc).join('/')) + (path === '/design' ? '/' : '');   // …/design is the designer
   }
   function fail(msg) { var e = $('ns-error'); e.textContent = msg; e.hidden = false; }
   // the home page's request form, opened on `ask` with this namespace filled in (home.js prefillFromLink)
@@ -28,7 +28,7 @@
   // "(unsorted)" and "(ch78)" are the room's words for what it does not know — never a name a request can carry
   function requestable(path) {
     var segs = path.split('/').filter(Boolean);
-    return segs.length > 0 && !segs.some(function (s) { return s === '(unsorted)' || /^\(ch\d+\)$/.test(s); });
+    return segs.length > 0 && !segs.some(function (s) { return s === '(unsorted)' || /^\((ch\d+|was .+)\)$/.test(s); });
   }
   function drawActions(path) {
     $('ns-actions').hidden = false;
@@ -42,6 +42,7 @@
     }
   }
   function drawSource(d) {
+    $('ns-renamed').textContent = d.renamed || ''; $('ns-renamed').hidden = !d.renamed;
     if (d.source !== 'records') return;
     $('ns-source-why').textContent = d.note || '';
     $('ns-source').hidden = false;
@@ -147,7 +148,8 @@
       });
       $('ns-count').textContent = shown.length + ' of ' + list.length;
       if (!list.length) rows.appendChild(el('tr', {}, [el('td', {colspan: '6', class: 'note',
-        text: parent === '/' ? 'No namespace holds a book of yours in this archive yet.' : 'Nothing under this namespace.'})]));
+        text: parent !== '/' ? 'Nothing under this namespace.' : (data.seated || {}).known === false ? 'None that this page knows of.' :
+          'You are seated on no namespace in this archive yet, and none holds a book of yours.'})]));
     }
     $('ns-filter').addEventListener('input', function (e) { render(e.target.value.trim().toLowerCase()); });
     render('');
@@ -171,6 +173,11 @@
     $('ns-seat').hidden = false;
     $('ns-seat-chip').appendChild(window.rrSeats.seatChip(ns));
     $('ns-seat-actions').appendChild(window.rrSeats.actions(A, ns, ns.people));
+    if (ns.ask_key) {
+      $('ns-seat-actions').appendChild(el('a', {id: 'ns-ask-key', class: 'btn secondary', text: 'Ask for its key',
+                                                href: '/browse/' + enc(A) + '/' + enc(ns.ask_key)}));
+      $('ns-seat-actions').appendChild(el('span', {class: 'dim', text: "Your custodian's software must be new enough to send folder keys. Until it is, the request waits with them."}));
+    }
     // WHAT THE SEAT LETS YOU DO HERE (design §3): the room says only what the chain's seat supports
     var may = ns.may || {}, can = [];
     if (may.read) can.push('read everything below');
@@ -234,6 +241,11 @@
         $('ns-unread').textContent = d.unread.length + ' book(s) could not be placed: the chain was not read for ' +
           'them and no record names their namespace.';
         $('ns-unread').hidden = false;
+      }
+      if (d.seated && d.seated.known === false) {
+        $('ns-seated').textContent = 'This page could not look up all the folders your address is seated on, so some may be ' +
+          'missing' + (d.seated.why && d.seated.why !== d.note ? ': ' + d.seated.why : '') + '.';
+        $('ns-seated').hidden = false;
       }
       drawOverview('/', d);
     }).catch(function (e) { fail(e.message); });

@@ -72,7 +72,7 @@
 
   function department(d, v) {
     var s = el('section', 'dp-dept');
-    var h = el('h3'); var a = el('a', null, d.path); a.href = '/n/' + enc(A) + d.path.split('/').map(enc).join('/');
+    var h = el('h3'); var a = el('a', null, d.path); a.href = '/n/' + enc(A) + d.path.split('/').map(enc).join('/') + '/';      // the slash: a folder may be called what a page of ours is called
     h.appendChild(a); h.appendChild(tag('channel ' + d.channel));
     s.appendChild(h);
     if (!d.seats_read) s.appendChild(el('p', 'note', 'The seats on this channel could not be read here.'));

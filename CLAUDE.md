@@ -11,6 +11,10 @@ the **one writer** for staged work, so never stage into a book from a second pro
 `POST /api/archives/<archive>/books/<book>/upload`, or through `ops/save-folder.py`, which is a client of
 that same API.
 
+One exception: a kilai code book is developed in its own local clone with the archivist's `ops/codebook-dev.py`,
+which pushes once, on the person's yes. It never touches the room's staged work, and the room must have nothing
+pending for that book. The tool reads the key; Claude never does.
+
 ## Skills in this repo
 
 - `.claude/skills/reading-room/` covers running the room, joining an archive, browsing, uploading,
@@ -47,6 +51,14 @@ that same API.
 - **Read back.** A push is done when the review sheet or `GET …/head` shows the new commit. A request is
   done when `GET /api/archives/<archive>/requests` shows its status; the custodian's reply arrives in the
   mailbox.
+
+## Show plans as plans
+
+Any plan that needs the person's approval is shown in the app's plan view. Where there is no plan view, show it as a
+web page formatted as a plan. Never show it only as chat text or a file link. Make it easy to read: what changes, the
+steps in a table, the decisions with the recommended choice, what is not included, how it is checked, and the
+approvals still to come. Target cards and push batches keep their own formats. This holds for everyone who uses the
+room. See the skill, "Show plans as plans"; work on a code book follows its "Work on a code book".
 
 ## Show book items in the panel
 

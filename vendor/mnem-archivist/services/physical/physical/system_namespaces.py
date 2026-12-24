@@ -119,3 +119,34 @@ def is_placement_refusal(exc: BaseException) -> bool:
 __all__ = ["SYSTEM_NAMESPACE", "DIRECTORY_NAMESPACE", "ROOT", "PLACED", "PENDING", "AT_ROOT",
            "UNNAMED", "resolve_namespace", "placed", "pending", "at_root", "pending_marker", "log_pending",
            "is_placement_refusal"]
+
+
+def governs_protected(client: Any, channel: int, protected: Any) -> Optional[int]:
+    """The first of the `protected` channels that `channel` stands above in the chain's namespace tree, else None. An
+    actant of a namespace governs the seats of every channel below it, so a seat on `/system` is a way to the custodian's
+    ledger and request book. A chain without namespaces has no such tree. Any read that fails RAISES: the caller must
+    not take it for "nothing below"."""
+    supports = getattr(client, "supports_namespaces", None)
+    if not callable(supports) or not supports():
+        return None
+    for below in sorted({int(c) for c in protected if c}):
+        if int(channel) in {int(a) for a in client.namespace_ancestors(below)}:
+            return below
+    return None
+
+
+def founding_namespace(client: Any, channel: int, open_ledger: Any) -> Optional[str]:
+    """The path of the founding namespace (`/system`, `/directory`) that `channel` is, or is a namespace below, else
+    None. By NAME, from the custodian's ledger: which books already sit below one is no guide, since a migrated chain
+    keeps people's books at the root, and any account may point its principal at any channel. `open_ledger()` is called
+    only for a channel the chain marks a namespace. A read that fails RAISES, and so does a namespace the ledger does
+    not name: what it is cannot be told."""
+    supports = getattr(client, "supports_namespaces", None)
+    if not callable(supports) or not supports() or not client.is_namespace(int(channel)):
+        return None
+    paths = {n.get("path") for n in open_ledger().list_namespace_registrations(include_retired=True)
+             if _int_channel(n.get("channel_id")) == int(channel) and str(n.get("path") or "").startswith("/")}
+    if not paths:
+        raise LookupError(f"channel {channel} is a namespace the ledger does not name")
+    return next((path for path in sorted(paths) for root in (SYSTEM_NAMESPACE, DIRECTORY_NAMESPACE)
+                 if path == root or path.startswith(root + "/")), None)

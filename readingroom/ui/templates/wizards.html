@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Wizards{% endblock %}
+{% block content %}
+<h1>Work through it with your chat</h1>
+<p class="sub mono"><a href="/n/{{ archive | urlencode }}">← namespaces of {{ archive }}</a></p>
+<p class="sub">Each step is one conversation. Read its prompt, then accept, edit or skip it. Your own Claude session does the
+  work. Accepting only starts a conversation: anything sent or signed still asks you first.</p>
+<p id="wz-error" class="danger" role="alert" hidden></p>
+<div id="wz-list"><p class="note">Reading…</p></div>
+<style>
+  .wz-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-top: 18px; }
+  .wz-steps { list-style: none; padding: 0; margin: 12px 0; max-width: 78ch; }
+  .wz-step { border: 1px solid var(--line-strong); background: var(--bg-surface); padding: 12px 14px; margin-bottom: 8px; }
+  .wz-step[data-state="offered"], .wz-step[data-state="accepted"], .wz-step[data-state="working"] { border-color: var(--ink); }
+  .wz-step h3 { margin: 0; font-size: 14px; }
+  .wz-step p { margin: 6px 0; overflow-wrap: anywhere; }
+  .wz-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .wz-row + .wz-row { margin-top: 8px; }
+  .wz-row h3 { flex: 1; }
+  .wz-text { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-sunken); padding: 10px 12px; margin: 8px 0;
+             font-family: inherit; font-size: 13px; line-height: 1.5; }
+  .wz-step textarea { width: 100%; box-sizing: border-box; min-height: 220px; line-height: 1.5; margin: 8px 0; }
+  .wz-step summary { cursor: pointer; font-size: 12px; color: var(--ink-muted); }
+  .wz-links { margin: 6px 0; padding-left: 18px; overflow-wrap: anywhere; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.WZ = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('wizards.js') }}"></script>
+{% endblock %}

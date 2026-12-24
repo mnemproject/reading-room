@@ -41,6 +41,13 @@ h1 { font-size: 15px; } h2 { font-size: 13px; } h3 { font-size: 13px; }
 .spine .brand-room { color: var(--ink-inverse-muted); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; }
 .spine .spine-sep { flex: 1; }
 .spine .spine-item { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-inverse-muted); white-space: nowrap; }
+/* THE BAR NEVER GROWS PAST THE WINDOW: Update sits at its right end, so whatever overflows pushes Update out of view.
+   Long lines go to the foot bar (the reminder); here the readings are cut short, or leave, before any control does. */
+.spine .brand { flex: none; white-space: nowrap; }
+.spine #identity-switch { min-width: 0; flex-shrink: 0; }
+.spine .id-switch { max-width: 24ch; overflow: hidden; }
+.spine #identity-panel, .spine #chain-panel { min-width: 0; flex-shrink: 1000000; }
+.spine #identity-panel > span, .spine #chain-panel > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .spine .spine-item a { color: var(--accent-soft); }
 .spine .spine-item .seal { color: var(--accent-soft); flex: none; }
 .spine .spine-item .balance { color: var(--ink-inverse); }
@@ -828,6 +835,12 @@ body.page main { padding-bottom: calc(var(--titlebar-h) + 12px); }
 }
 .anchor-bar .anchor-now:hover { border-color: var(--accent-soft); }
 .anchor-bar .anchor-now:disabled { color: var(--ink-inverse-faint); cursor: default; }
+/* the environment reminder (environment_banner.js): cut short to fit, whole in its tooltip */
+.anchor-bar .env-reminder { position: relative; flex: 0 1000000 auto; min-width: 160px; margin-left: 12px; padding-right: 28px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: var(--titlebar-h); }
+.anchor-bar .env-reminder button { position: absolute; right: 0; top: 0; height: 100%; padding: 0 8px; background: none;
+  box-shadow: none; color: var(--ink-inverse); }
+@media (max-width: 860px) { .anchor-bar .env-reminder { display: none; } }
 /* the way to raise an issue on the public repo: quiet, at the far right of every page's bottom bar */
 .anchor-bar .report-issue { margin-left: auto; flex: none; font-size: 11px; color: var(--ink-inverse-muted); text-decoration: none; }
 .anchor-bar .report-issue:hover, .anchor-bar .report-issue:focus-visible { color: var(--accent-soft); text-decoration: underline; }
@@ -1011,6 +1024,27 @@ button[aria-pressed="true"]#map-labels { background: var(--accent-wash); box-sha
 /* THE JOIN SCREEN (join.html): what is chosen is never left to guess — the chosen archive and the chosen identity
    wear the accent, and the sentence saying what Continue will do sits right above the button. */
 .join-section { margin: 18px 0 8px; }
+.join-title { font-size: 22px; }
+.join-title + .sub { font-size: 14px; }
+.restore-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; max-width: 720px;
+  padding: 10px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.restore-line > div { flex: 1 1 260px; }
+.restore-line h2 { display: inline; }
+/* the link box is the page's main control: the largest thing on it */
+.link-card { max-width: 720px; margin: 8px 0 24px; padding: 18px 20px; background: var(--bg-sunken); box-shadow: 0 0 0 1px var(--line-strong); }
+.link-card label[for="link"] { display: block; margin-bottom: 8px; font-size: 14px; font-weight: 600; }
+.join-link-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.join-link-row input { flex: 1 1 320px; min-width: 0; font-size: 15px; padding: 12px; }
+.link-card input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--danger); }
+.join-link-row button { flex: none; justify-content: center; font-size: 14px; padding: 12px 20px; }
+.link-error { margin: 8px 0 0; color: var(--danger); overflow-wrap: anywhere; }
+.link-card .note { margin: 10px 0 0; }
+.link-card details p { margin: 8px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
+/* an invite opened as a link has its own button, which names the host it asks: one lookup button at a time */
+.link-card:has(#invite-ready:not([hidden])) #load { display: none; }
+#restore-form > label { display: block; margin: 0 0 8px; }
+#restore-form input[name="intake_url"], #restore-form #restore-alias { display: block; width: 100%; max-width: 36em; margin-top: 4px; }
+.held-title { margin-bottom: 8px; }
 .held-list, .who-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; }
 .who-list { flex-direction: column; max-width: 720px; }
 button.held { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
@@ -1068,6 +1102,25 @@ button.held[aria-checked="true"], button.held.selected {
   padding: 2px 8px; cursor: pointer;
 }
 .spine .update-panel button:disabled { opacity: .6; cursor: default; }
+.spine .update-panel { min-width: 0; }
+.spine .update-panel > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.spine .update-panel > button { flex: none; }        /* its words may be cut short; its buttons never are */
+/* narrower windows: what only informs leaves, whole and in order. An update that failed, and what to do about a new
+   install (.update-do), are not only information: they stay */
+@media (max-width: 1800px) {
+  .spine #chain-panel > .dim ~ .dim { display: none; }          /* the finalized height */
+  .spine .update-panel:has(.update-apply) .update-notes:not(.update-failed) { display: none; }
+}
+@media (max-width: 1280px) { .spine #identity-panel { display: none; } }
+@media (max-width: 1100px) { .spine { gap: 12px; } .spine #chain-panel { display: none; } }
+@media (max-width: 960px) {
+  .spine .brand-room, .spine .update-panel .update-notes:not(.update-failed):not(.update-do) { display: none; }
+}
+@media (max-width: 640px) {
+  .spine { gap: 8px; padding: 0 8px; }
+  .spine .id-switch { max-width: 15ch; }
+  .spine .update-panel:has(.update-apply) > :not(.update-apply), .spine .update-panel:has(.update-do) > :not(.update-do) { display: none; }
+}
 
 /* ─── terminal output: an asciicast .cast drawn by terminal.js — dark in every theme (D3) ─── */
 .viewer-term { width: 100%; align-self: stretch; min-height: 0; text-align: left; }
@@ -1168,9 +1221,8 @@ button.held[aria-checked="true"], button.held.selected {
 
 button.linkish { background: none; box-shadow: none; padding: 0; color: var(--accent); text-decoration: underline; }
 button.linkish:hover { background: none; color: var(--accent-hover); }
-.dr-side 
 /* AGENT ENVIRONMENTS (environments.js, docs/agent-environments.md) */
-.spine .env-switch { background: none; border: 0; padding: 0; font: inherit; cursor: pointer; color: var(--accent-soft); }
+.spine .env-switch { flex: none; background: none; box-shadow: none; border: 0; padding: 0; font: inherit; cursor: pointer; color: var(--accent-soft); }
 .agent-banner { display: flex; gap: 12px; align-items: center; justify-content: center; padding: 6px 12px;
   background: var(--copper); color: #fff; font-size: 13px; font-weight: 600; }
 .agent-banner a { color: #fff; text-decoration: underline; font-weight: 400; }

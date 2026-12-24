@@ -41,7 +41,9 @@ LANES = {"correspondence": "/correspondence", "relay": "/relay", "discovery": "/
 #: books-scope share's `project_uuid`, which is what teaches the home page a book's project), every
 #: already-cached envelope keeps its older shape for good, and the feature reads as broken on exactly the
 #: envelopes the operator already has. Bump this whenever `_summary`'s output gains or loses a field.
-SUMMARY_VERSION = 8      # 7: a reply's `namespace` ({path, channel, book_uuid}) — NS4; 8: an email's sender read from its sealed body
+SUMMARY_VERSION = 11     # 7: a reply's `namespace` ({path, channel, book_uuid}) — NS4; 8: an email's sender read from its sealed body;
+                         # 9: a namespace design's reply (`design`); 10: what it retired and moved;
+                         # 11: the old place of a folder moved with its contents
 
 
 def _seen_key(lane: str, uuid: str) -> str:
@@ -66,7 +68,9 @@ CONSOLE_KINDS = ("create_book", "join_project", "new_project", "connect_book",
                  # a tap's shelf records into the custodian's inventory (ops/shelf.py file; pointer-only)
                  "file_shelf_records",
                  # a new namespace (NS1a): NON-DELEGABLE, so the custodian approves it by hand in the console
-                 "create_namespace")
+                 "create_namespace",
+                 # a whole tree in one request (readingroom/namespace_design.py): non-delegable, approved by hand
+                 "design_namespaces")
 
 
 def _route(kind: str) -> dict:
@@ -463,6 +467,16 @@ class MailboxService:
                     labels = dict(extra.get("book_labels") or {})
                     labels.setdefault(facts["namespace_book_uuid"], f"namespace book · {ns}")
                     extra["book_labels"] = labels
+            # A NAMESPACE DESIGN'S REPLY is one JSON object: said as a sentence, with the folders it made kept so the tree
+            # can name their channels. Its book keys are opened on the design's own page, one at a time
+            from .namespace_design_reply import reply_facts
+            try:
+                design = reply_facts(preview)
+            except Exception:  # noqa: BLE001 — one odd reply is shown as its text, and never hides the rest
+                design = None
+            if design:
+                title, preview = "Reply to your folder design", design["sentence"]
+                extra = {"design": design}
             status = p.get("status")
             when = meta.get("responded_at")
         elif kind == "relay":
@@ -548,7 +562,7 @@ class MailboxService:
             if k and k not in cache:
                 try:
                     cache[k] = self._summary(self.open_item(archive, e["lane"], k, e["path"]))
-                    if cache[k].get("namespace"):
+                    if cache[k].get("namespace") or cache[k].get("design"):
                         named_namespace = True
                 except JoinError as err:
                     # a re-read that fails must not COST the row. The envelope was readable once and
@@ -636,11 +650,12 @@ class MailboxService:
             except Exception as e:  # noqa: BLE001 — a collection that fails is reported, not fatal to the apply
                 collected = {"error": str(e)}
             if collected.get("collected"):
-                effects.append({"kind": "keys_collected", "books": list(collected["collected"])})
+                effects.append({"kind": "keys_collected", "books": list(collected["collected"]),
+                                "v1_for_born_native": list(collected.get("v1_for_born_native") or [])})
         with lock:
             state = self._load(archive)          # re-read: a mark_read may have landed meanwhile
             state["applied"] = sorted(applied | {s["kuri"] for s in new})
-            if root:
+            if root and not collected.get("error"):      # a collection that failed is tried again at the next apply
                 state["applied_root"] = root
             state["applied_at"] = _now()
             self._save(archive, state)

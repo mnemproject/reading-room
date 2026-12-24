@@ -21,7 +21,7 @@
   }
 
   function nsHref(archive, path) {
-    return '/n/' + enc(archive) + path.split('/').map(enc).join('/');
+    return '/n/' + enc(archive) + path.split('/').map(enc).join('/') + (path === '/design' ? '/' : '');
   }
 
   function when(at) {

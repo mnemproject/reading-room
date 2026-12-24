@@ -32,14 +32,22 @@
       .catch(function (e) { r.disabled = false; meta.textContent = 'could not start: ' + e.message; });
   }
 
+  // under its button, inside the window: placed again once the list has loaded, which makes it wider
+  function place() {
+    if (!pop) return;
+    var rect = btn.getBoundingClientRect();
+    pop.style.left = '0px';                      // at its full width before it is measured
+    pop.style.top = (rect.bottom + 6) + 'px';
+    pop.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - pop.offsetWidth - 8)) + 'px';
+  }
+
   function open() {
     close();
     pop = node('div', 'id-pop'); pop.setAttribute('role', 'menu');
     pop.appendChild(node('div', 'id-pop-head', 'Environments'));
     var box = node('div', null, 'loading…'); pop.appendChild(box);
-    var rect = btn.getBoundingClientRect();
-    pop.style.top = (rect.bottom + 6) + 'px'; pop.style.left = Math.max(8, rect.left) + 'px';
     document.body.appendChild(pop);
+    place();
     document.addEventListener('click', outside, true);
     fetch('/api/environments').then(function (r) { return r.json(); }).then(function (d) {
       box.textContent = '';
@@ -57,7 +65,8 @@
         var a = node('a', 'id-action', 'New agent…'); a.href = (d.you.current ? '' : d.you.url) + '/agents/new';
         box.appendChild(a);
       }
-    }).catch(function (e) { box.textContent = 'could not list environments: ' + e.message; });
+    }).catch(function (e) { box.textContent = 'could not list environments: ' + e.message; })
+      .then(place);
   }
   btn.addEventListener('click', function () { if (pop) close(); else open(); });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') close(); });

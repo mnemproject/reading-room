@@ -214,7 +214,8 @@ class RoomService:
             nsp = rec.get("namespace") if isinstance(rec.get("namespace"), str) else None
             out = {"path": path, "label": rec.get("label") or uri, "uri": uri, "book_uuid": None, "kind": "namespace",
                    "namespace": nsp, "channel": coords[1] if coords else None, "starred_at": rec.get("starred_at"),
-                   "href": f"/n/{_q(archive)}" + "".join("/" + _q(x) for x in nsp.split("/") if x) if nsp else None}
+                   "href": f"/n/{_q(archive)}" + "".join("/" + _q(x) for x in nsp.split("/") if x)
+                   + ("/" if nsp == "/design" else "") if nsp else None}
             if staged:
                 out["staged"] = True
             return out

@@ -24,9 +24,19 @@ subclass hook (PrincipalBook reseeds its asset index there).
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Callable, Optional
 
 from .acting import attributed
+
+
+_LOG = logging.getLogger("mnem.content.databook")
+
+
+def _folders_of(path: str) -> list:
+    """Every folder above `path`, but the root."""
+    parts = path.strip("/").split("/")[:-1]
+    return ["/" + "/".join(parts[:i + 1]) for i in range(len(parts))]
 
 
 def _canon(yobj: dict) -> bytes:
@@ -37,6 +47,19 @@ class UnanchoredRoot(RuntimeError):
     """`Databook.base_on_anchored` cannot base the session on a chain-anchored root (see its docstring)."""
 
 
+class ChangedOnBothSides(RuntimeError):
+    """Another writer changed a record this save changes too, since this session read it. Nothing of this save was
+    written; read the record again and decide afresh. `.paths` names the records."""
+
+    def __init__(self, message: str, *, paths: tuple = ()) -> None:
+        super().__init__(message)
+        self.paths = tuple(paths)
+
+
+#: How often one unpinned `anchor` starts over because another writer moved the book first.
+ANCHOR_TRIES = 6
+
+
 class Databook:
     """A book of typed records: a `content.TreeBook` + the define/file/list discipline +
     the pending changelog + the anchor. Construct over an Archiver (duck-typed
@@ -44,17 +67,39 @@ class Databook:
 
     def __init__(self, archiver: Any, *, channel_id: int, book_uuid: str, key: bytes,
                  repository: Any = None):
-        from content.treebook import TreeBook
         self.archiver = archiver
         self.channel_id = channel_id
         self.book_uuid = book_uuid
         self.key = key
         self.repository = repository            # the lookup-path index (write-through projection)
-        self._tree = TreeBook(archiver, channel_id=channel_id, book_uuid=book_uuid,
-                              repository=repository)
+        self._tree = self._new_tree()
         self._pending: list[dict] = []              # leaf deltas filed since the last anchor (the commit's documents)
         self._anchored_folders: dict[str, str] = {} # folder path -> kuri at the last anchor (the changed-diff base)
         self._ensured = False                       # freshened to the anchored root this session?
+        # The ANCHORED root this session's tree was built on: "" for a book the chain holds nothing of, None while
+        # unknown (nothing read yet, or a resumed projection nobody noted a base for: `_known_base`).
+        self._base: Optional[str] = None
+        # A resumed projection root and the root the chain held then (None: the chain could not be asked).
+        self._unproven: Optional[tuple] = None
+        # Saves sent since `_base` and not known to have landed: commit kuri -> (its root, the commit before it).
+        self._submitted: dict[str, tuple] = {}
+        # This process's last sight of the book's commit thread when `_base` was set: (how many it had seen, head).
+        self._seen: tuple = (0, None)
+        self._inexact = False                       # `_pending` may not name exactly what changed since `_base`
+
+    def _new_tree(self) -> Any:
+        """A tree over this book that notes its base on EVERY write, whichever verb made it: the write reaches the
+        projection at once, and the session that saves it may be another one."""
+        from content.treebook import TreeBook
+        owner = self
+
+        class NotedTree(TreeBook):
+            def _recascade(self):
+                result = super()._recascade()
+                owner._note_base(self)
+                return result
+        return NotedTree(self.archiver, channel_id=self.channel_id, book_uuid=self.book_uuid,
+                         repository=self.repository)
 
     # ---- identity / read passthroughs ---------------------------------------------------------------
 
@@ -261,10 +306,18 @@ class Databook:
                summary: Any = None) -> Optional[str]:
         """ANCHOR the book's current root on-chain — the batch commit (file N, anchor once) whose
         `documents`/`leaf_kuris` are built from the pending changelog this class maintains. No-op
-        (None) when nothing is filed or the root is already anchored. `from_root` PINS the CAS base;
-        the default reads the live root at CAS time —
-        which can never halt, so an interleaved writer is silently clobbered; pin the base when a
-        racer is possible. Pass `""` to pin an UNBORN book.
+        (None) when nothing is filed or the root is already anchored. `from_root` PINS the CAS base
+        (`""` for an UNBORN book): when another writer moved the book, the chain refuses and the caller decides.
+
+        THE DEFAULT saves from the root this session's tree was BUILT ON, never from whatever the chain holds by
+        now (that passes the chain's compare and silently drops what others wrote meanwhile). When the chain has
+        moved on, this session's changes are re-applied on top of the live book and the save starts over
+        (`_replay_onto`). Only a commit history that reaches our base counts as moved on (`_news_since`): a node
+        answering behind itself, or a rewound book, looks like others undoing our last save, so there the save
+        names its own base and the chain's compare decides. A record changed on BOTH sides refuses with
+        `ChangedOnBothSides`, and this session's changes are dropped so that they cannot ride along on a later
+        save. Only paths are compared: a rule that spans records (a next free number) is not re-checked, so such
+        a caller pins and re-derives. A save that LANDED and then raised still raises; the next one knows it landed.
 
         `signer` REACHES THE COMMIT yObj, not just the extrinsic — and it did not used to. This method
         passed the signer only to `commit_root`, so the commit it wrote carried no `signer` and no
@@ -305,18 +358,53 @@ class Databook:
         `{"title": ...}` and passes a dict through. Without one a version's `title` is None, which is why
         the parameter exists here at all: attribution answers "who", and only the summary answers "what".
         """
+        self._ensure_current()   # never anchor an empty/stale fresh-process tree over the real book
+        if self._tree.root_kuri is None:
+            return None                                   # nothing filed yet
+        if from_root is not None:
+            return self._anchor_from(from_root, signer=signer, committed_at=committed_at, summary=summary)
+        base = self._known_base()
+        if base == self._tree.root_kuri and not self._pending:
+            return None                                   # nothing of ours to save, wherever the chain is by now
+        read = self.archiver.mnembook.channel_custodian_metadata
+        for attempt in range(ANCHOR_TRIES):
+            # Looked into although the root is the same: a save of ours may have landed and been undone since, and so
+            # may what another session of this process landed for us.
+            if self._submitted or self._seen[0] != self._sight()[0] or (read(self.channel_id) or "") != base:
+                news = self._news_since(base)
+                if news is not None:
+                    live, landed, carried = news
+                    if landed is not None:
+                        self._landed(landed)
+                    if live != self._base or any(self._tree.has_path(p) and self._tree.resolve(p) == k
+                                                 for p, k in carried):
+                        self._replay_onto(self._base, live, carried)
+                    base = live
+            try:
+                return self._anchor_from(base, signer=signer, committed_at=committed_at, summary=summary)
+            except Exception:
+                try:
+                    news = self._news_since(base)
+                except Exception:  # noqa: BLE001 — cannot tell why it failed: the save's own failure is reported
+                    news = None
+                if news is not None and news[1] is not None:
+                    self._landed(news[1])                 # it landed, and then the call raised
+                    raise
+                if news is None or news[0] == base or attempt == ANCHOR_TRIES - 1:
+                    raise                                 # a refusal of its own, or no tries left
+
+    def _anchor_from(self, from_root: str, *, signer: Any, committed_at: str, summary: Any) -> Optional[str]:
+        """One commit of this tree, on the CAS base `from_root`."""
         from content.commit import build_commit, canonical_json
         from content.commit_policy import policy_stamp
         from content.commit_root import (channel_commit_policy, commit_root, default_store_verify,
                                          stable_commit_head)
 
-        self._ensure_current()   # never anchor an empty/stale fresh-process tree over the real book
         chain = self.archiver.mnembook
         tree = self._tree
-        if tree.root_kuri is None:
-            return None                                   # nothing filed yet
-        from_root = from_root if from_root is not None else (   # pinned base, or (legacy) the live root
-            chain.channel_custodian_metadata(self.channel_id) or "")
+        if self._inexact and self._base is not None and from_root == self._base and from_root != tree.root_kuri:
+            self._pending = self._changelog(from_root, self._changes(from_root, tree.root_kuri))
+            self._inexact = False
         if from_root == tree.root_kuri and not self._pending:
             return None                                   # already anchored at the current root
         # Chain off the STABLE head (skips leftover split intermediates) and stamp the channel policy
@@ -342,6 +430,7 @@ class Databook:
         default_store_verify(tree.store, (*leaf_kuris, commit_kuri, tree.root_kuri))
         # THE single-commit tail (shared with every Stack anchor path): policy-aware, one lock-free
         # extrinsic on a v5+ chain, the locked legacy path only on pre-v5.
+        self._submitted[commit_kuri] = (tree.root_kuri, prev_commit)      # before it is sent: it may land and still raise
         commit_root(chain, self.channel_id, from_root=from_root, to_root=tree.root_kuri,
                     commit_kuri=commit_kuri, commit_size=tree.total_size, signer=signer,
                     leaf_kuris=leaf_kuris, folder_kuris=folder_kuris, book_uuid=self.book_uuid,
@@ -354,7 +443,248 @@ class Databook:
                       observe=(from_root or None) != tree.root_kuri)
         self._anchored_folders = dict(tree.folder_kuris)   # the new changed-diff base
         self._pending = []
+        self._set_base(tree.root_kuri)
+        self._note_base(tree, settled=True)
         return commit_kuri
+
+    # ---- which anchored root this tree was built on ---------------------------------------------------
+
+    def _set_base(self, base: Optional[str]) -> None:
+        self._base, self._unproven, self._submitted, self._seen = base, None, {}, self._sight()
+
+    def _sight(self) -> tuple:
+        """What this process knows of the book's commit thread, without asking the chain: `(count, stable head)`. The
+        count moves when any session or stack here lands or reads a newer commit."""
+        from content.commit_root import freshen_memo
+        memo = freshen_memo(self.repository) or {}
+        return memo.get(("gen", self.book_uuid), 0), memo.get(("obs", self.book_uuid), (None,))[0]
+
+    def _note_base(self, tree: Any, *, settled: bool = False) -> None:
+        """Remember, beside this process's projection, which anchored root the unlanded tree in it was built on and
+        which saves of it were sent: the next session resumes that tree. `settled` after a save landed: the note must
+        not go on calling landed work unlanded, but another session's note about its own tree is left alone."""
+        from content.commit_root import freshen_memo
+        memo = freshen_memo(tree._repository)
+        if memo is None or (settled and memo.get(("base", self.book_uuid), (tree.root_kuri,))[0] != tree.root_kuri):
+            return
+        if self._base is None:
+            memo.pop(("base", self.book_uuid), None)
+        else:
+            memo[("base", self.book_uuid)] = (tree.root_kuri, self._base, dict(self._submitted))
+
+    def _judge_resumed(self, anchored: Optional[str], behind: bool) -> None:
+        """Set the base of the projection just resumed. At or behind the chain: it is an anchored root itself. Ahead
+        of it, or not judged: what this process noted when it wrote it, else unproven (`_known_base`)."""
+        from content.commit_root import freshen_memo
+        resumed = self._tree.root_kuri
+        if behind or resumed == anchored:
+            return self._set_base(resumed)
+        self._inexact = True
+        noted = (freshen_memo(self._tree._repository) or {}).get(("base", self.book_uuid))
+        if noted is not None and noted[0] == resumed:
+            self._set_base(noted[1])
+            self._submitted = dict(noted[2])
+        else:
+            self._set_base(None)
+            self._unproven = (resumed, anchored or "")
+
+    def _known_base(self) -> str:
+        """The anchored root this tree was built on. A resumed projection nobody noted a base for (another process
+        wrote it, or its commit history could not be read) counts as built on the root the chain held when it was
+        resumed only when it merely ADDS to that root. If it lacks or alters something there, that may be this
+        book's unlanded work or another writer's record it never saw: refused, never guessed."""
+        if self._base is not None:
+            return self._base
+        if self._unproven is None:
+            base = self.archiver.mnembook.channel_custodian_metadata(self.channel_id) or ""
+        else:
+            from content.commit_root import freshen_verdict
+            resumed, base = self._unproven
+            # Asked again: the chain or a commit may only have been unreadable when it was resumed.
+            anchored, behind = freshen_verdict(self.archiver.mnembook, self.channel_id, self._tree.store, resumed)
+            if behind or resumed == anchored:
+                self._set_base(resumed)
+                return resumed
+            if base is None:
+                base = anchored or ""
+            if base and base != resumed:
+                from content.treediff import ADDED, diff_trees
+                odd = [c.path for c in diff_trees(self._tree.store, base, resumed, detect_renames=False)
+                       if c.change != ADDED]
+                if odd:
+                    self._drop_and_refuse(
+                        f"book {self.book_uuid} (ch{self.channel_id}): the local copy differs from the book the chain "
+                        f"holds at {', '.join(sorted(odd)[:5])}, and which version it was written from is not known", odd)
+        self._set_base(base)
+        return base
+
+    def _landed(self, root: str) -> None:
+        """A save of ours is on the chain: what it carried is no longer pending."""
+        self._set_base(root)
+        self._note_base(self._tree, settled=True)
+        if root == self._tree.root_kuri:
+            self._pending = []
+            self._anchored_folders = dict(self._tree.folder_kuris)
+        else:
+            self._inexact = True
+
+    def _news_since(self, base: str) -> Optional[tuple]:
+        """What landed since `base`: `(live root, root of our own save among it or None, the (path, kuri) pairs its
+        commits filed)`. None when nothing did, or when that cannot be shown. HEAD FIRST, and the head commit must be
+        the one that made the live root: a node that answers one of the two reads behind the other would show our last
+        save undone."""
+        from content.commit_root import BEHIND_WALK_MAX
+        chain, store = self.archiver.mnembook, self._tree.store
+        for _look in range(3):
+            head = chain.channel_commit_head(self.channel_id)
+            live = chain.channel_custodian_metadata(self.channel_id) or ""
+            # What we look for beyond `base` can only be above these commits: a save of ours above the one it was
+            # built on, another session's above the head this process knew when `_base` was set.
+            ends = {before for _root, before in self._submitted.values()}
+            # That head may be older than `base` (a refresh reads the root alone): then what lies above it happened
+            # before this work was begun, and says nothing about it.
+            shared = self._seen[0] != self._sight()[0]
+            if shared and self._seen[1] and self._root_made_by(self._seen[1]) == base:
+                ends.add(self._seen[1])
+            if not head or not live or (live == base and not ends):
+                return None
+            moved, kuri, seen, carried = False, head, set(), set()
+            while kuri and kuri not in seen and len(seen) < BEHIND_WALK_MAX:
+                ends.discard(kuri)
+                if not ends and (moved or live == base):
+                    break
+                seen.add(kuri)
+                try:
+                    c = json.loads(bytes(store.get(kuri)))
+                except Exception as exc:  # noqa: BLE001 — not shown: the chain's compare decides
+                    _LOG.warning("book %s: commit %s cannot be read (%s), so what changed since %s is not known",
+                                 self.book_uuid, kuri, exc, base)
+                    return None
+                if kuri == head and c.get("root_kuri") != live:
+                    kuri = None                           # the two reads straddle a save: look again
+                    seen = None
+                    break
+                if kuri in self._submitted:
+                    return live, self._submitted[kuri][0], carried
+                if shared:                                # no other session here: nobody could have landed our work
+                    carried |= {(d.get("path"), d.get("kuri")) for d in c.get("documents") or ()
+                                if d.get("change") != "removed"}
+                moved = moved or ((c.get("from_root_kuri") or "") == base and c.get("root_kuri") != base)
+                kuri = c.get("previous_commit_kuri")
+            if seen is None:
+                continue
+            if moved or live == base:
+                return (live, None, carried) if seen else None
+            _LOG.warning("book %s: its commit history from %s does not reach %s (%d read); reload the book before "
+                         "saving again", self.book_uuid, head, base or "its first commit", len(seen))
+            return None
+        return None
+
+    def _root_made_by(self, commit_kuri: str) -> Optional[str]:
+        try:
+            return json.loads(bytes(self._tree.store.get(commit_kuri))).get("root_kuri")
+        except Exception:  # noqa: BLE001 — not known: the caller does without
+            return None
+
+    def _changes(self, base: str, to: str) -> dict:
+        """path -> the Leaf now there, or None for a removed one: every leaf that differs between two roots."""
+        from content.cascade import Leaf
+        from content.navigate import walk_leaf_entries
+        from content.treediff import REMOVED, diff_trees
+        if to == base:
+            return {}
+        if not base:
+            return {p: Leaf(path=p, kuri=k, ytype=t, size=n, **facts)
+                    for p, k, t, n, facts in walk_leaf_entries(self._tree.store, to, facts=True)}
+        return {c.path: None if c.change == REMOVED else
+                Leaf(path=c.path, kuri=c.to_kuri, ytype=c.ytype, size=c.size, ytypes=c.ytypes, graph=c.graph)
+                for c in diff_trees(self._tree.store, base, to, detect_renames=False)}
+
+    def _changelog(self, base: str, changed: dict) -> list:
+        """The changelog for exactly these changes since `base`: a record it holds for one of them stays as it was
+        filed, and a change it does not name (an earlier session's work, resumed from the projection) is added."""
+        from content.navigate import NotInTree, resolve
+        out = [d for d in self._pending if d["path"] in changed]
+        for p in sorted(changed.keys() - {d["path"] for d in out}):
+            try:
+                had = resolve(self._tree.store, base, p) if base else None
+            except NotInTree:
+                had = None
+            leaf = changed[p]
+            out.append({"path": p, "kuri": had if leaf is None else leaf.kuri,
+                        "change": "removed" if leaf is None else "modified" if had else "added"})
+        return out
+
+    def _replay_onto(self, base: str, live: str, carried: Any = ()) -> None:
+        """Re-apply what this tree changed since `base` on top of `live`, the root another writer landed. A change that
+        is among `carried` (what the commits in between filed) has landed already, through another session that
+        resumed it: whatever became of it since is not undone. Refuses with
+        `ChangedOnBothSides` when both changed one record (or one made a folder where the other has a file), and then
+        drops this session's changes. The merged tree is a NEW one, adopted only whole: a store that fails halfway
+        leaves this session's tree, changelog and base as they were."""
+        from content.cascade import facts_json
+
+        where = f"book {self.book_uuid} (ch{self.channel_id})"
+        if self._tree.mounts or self._tree._load_mounts(live):
+            self._drop_and_refuse(f"{where} changed while this was being saved, and it holds grafted folders, which "
+                                  "are not re-applied automatically", ())
+        mine, theirs = self._changes(base, self._tree.root_kuri), self._changes(base, live)
+        same = {p for p in mine.keys() & theirs.keys() if self._same_leaf(p, mine[p], theirs[p])}
+        same |= {p for p, leaf in mine.items() if leaf is not None and (p, leaf.kuri) in carried}
+        both = (mine.keys() & theirs.keys()) - same
+        keep = {p: leaf for p, leaf in mine.items() if p not in same}
+        merged = self._new_tree()
+        if not both:
+            merged._repository = None            # the first pass reaches the store only, never the projection
+            merged.load(live)
+            stay = merged.leaf_map().keys() - {p for p, leaf in keep.items() if leaf is None}
+            folders = {f for p in stay for f in _folders_of(p)}
+            both = {p for p, leaf in keep.items() if leaf is not None
+                    and (p in folders or any(f in stay for f in _folders_of(p)))}
+        if both:
+            self._drop_and_refuse(f"{where}: another writer changed {', '.join(sorted(both)[:5])}"
+                                  f"{' and more' if len(both) > 5 else ''} while this was being saved", both)
+        pending = self._changelog(base, keep)
+        edits = dict(add=[(l.path, l.kuri, l.ytype, l.size, facts_json(l)) for l in keep.values() if l is not None],
+                     remove=[p for p, l in keep.items() if l is None])
+        if keep:
+            merged.apply_leaves(**edits)         # every new folder is in the store before the projection moves
+        merged = self._new_tree()
+        merged.load(live)
+        folders_then = dict(merged.folder_kuris)
+        old = (self._base, self._unproven, self._submitted, self._seen)
+        self._set_base(live)                     # what the writes below note
+        try:
+            if keep:
+                merged.apply_leaves(**edits)
+        except BaseException:
+            self._base, self._unproven, self._submitted, self._seen = old
+            raise
+        self._tree, self._pending, self._anchored_folders = merged, pending, folders_then
+        self._on_reload()
+
+    def _same_leaf(self, path: str, a: Any, b: Any) -> bool:
+        """Whether two sides made the same change: the same address, or, for a type definition, the same words sealed
+        twice (two sessions upgrading one type)."""
+        if a is None or b is None:
+            return a is b
+        if a.kuri == b.kuri:
+            return True
+        if not path.startswith("/.ytypes/"):
+            return False
+        try:
+            return self._tree.retrieve_leaf(a.kuri, key=self.key) == self._tree.retrieve_leaf(b.kuri, key=self.key)
+        except Exception:  # noqa: BLE001 — a leaf that cannot be opened is not known to be the same
+            return False
+
+    def _drop_and_refuse(self, why: str, paths: Any) -> None:
+        try:
+            self.roll_back_to_anchored()
+        except Exception:  # noqa: BLE001 — the refusal is what is reported
+            _LOG.error("book %s: a refused save is still in the local projection; load the anchored root before "
+                       "writing again", self.book_uuid)
+        raise ChangedOnBothSides(f"{why}. Nothing of this save was written: read the book again and retry.",
+                                 paths=tuple(sorted(paths)))
 
     def _next_anchor_seq(self, head_commit_kuri: Optional[str]) -> int:
         """The next commit's sequence: one past the on-chain head commit's `seq`, or 0 for the
@@ -411,7 +741,10 @@ class Databook:
                 if anchored and anchored != self._tree.root_kuri and (not resumed or behind):
                     self.load(anchored)                  # no projection, or a provably stale one
                 elif resumed:
+                    self._judge_resumed(anchored, False)
                     self._on_reload()
+                else:
+                    self._set_base(anchored or "")
         except Exception:
             self._ensured = False   # a failed freshen must be RETRIED next call
             raise
@@ -453,12 +786,13 @@ class Databook:
         anchored = read(self.channel_id) or None
         local = self._tree.root_kuri
         if local == anchored:
+            self._set_base(anchored or "")       # a save of ours that landed and then raised ends here too
+            self._note_base(self._tree, settled=True)
             return {"anchored": anchored, "set_aside": None}
         if anchored is None:                     # the chain holds nothing: the truth is the empty book
-            from content.treebook import TreeBook
-            self._tree = TreeBook(self.archiver, channel_id=self.channel_id, book_uuid=self.book_uuid,
-                                  repository=self.repository)
+            self._tree = self._new_tree()
             self._anchored_folders = {}
+            self._set_base("")
             self._on_reload()
         else:
             self.load(anchored)
@@ -483,6 +817,17 @@ class Databook:
         resumed = self._tree.resume()
         if resumed:
             self._ensured = True
+            from content.commit_root import freshen_lock, freshen_memo, freshen_verdict
+            repo, root = self._tree._repository, self._tree.root_kuri
+            self._set_base(None)
+            self._unproven = (root, None)
+            self._inexact = True                # whether or not the chain answers below
+            try:
+                with freshen_lock(repo, self.book_uuid):
+                    self._judge_resumed(*freshen_verdict(self.archiver.mnembook, self.channel_id, self._tree.store,
+                                                         root, memo=freshen_memo(repo), memo_key=self.book_uuid))
+            except Exception:  # noqa: BLE001 — a resume needs no chain; `_known_base` settles it at the save
+                pass
             self._on_reload()
         return resumed
 
@@ -497,13 +842,17 @@ class Databook:
         if root and root != self._tree.root_kuri:
             self.load(root)
             return True
+        if not self._pending or (root and root == self._tree.root_kuri):
+            self._set_base(root or "")
+            self._note_base(self._tree, settled=True)
         return False
 
     def load(self, root_kuri: str) -> None:
         """Reload from a `root_kuri` directly — the chain-anchored path: a node with no local index
         reconstructs the whole book from the on-chain root alone."""
         self._tree.load(root_kuri)
+        self._set_base(root_kuri)
         self._on_reload()
 
 
-__all__ = ["Databook", "UnanchoredRoot"]
+__all__ = ["ChangedOnBothSides", "Databook", "UnanchoredRoot"]

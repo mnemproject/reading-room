@@ -307,7 +307,8 @@ class Anchoring:
         def landed(arch: str, window: int, res: dict) -> None:
             try:
                 if mark is not None:
-                    mark(arch, window, res)
+                    lane = lane_of.get("lane")
+                    mark(arch, window, res, **({"book": lane.book} if lane is not None else {}))
             finally:
                 if lane_of.get("lane") is not None:
                     self.stamper.landed(lane_of["lane"], window, res)

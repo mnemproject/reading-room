@@ -16,8 +16,6 @@
     <button id="env-switch" class="spine-item env-switch" type="button" aria-haspopup="menu">Environments</button>
     <span id="identity-switch" class="spine-item" hidden></span>
     <span id="identity-panel" class="spine-item" hidden></span>
-    <!-- environment_banner.js: one line, until each environment has its scheduled task; information only -->
-    <span id="env-reminder" class="spine-item env-reminder" role="status" hidden></span>
     <span id="chain-panel" class="spine-item">chain · …</span>
     <!-- updates.js: the build answering (version · line), an offer, a version that failed here, Check now -->
     <span id="update-panel" class="spine-item update-panel" role="status" aria-live="polite" hidden></span>
@@ -35,10 +33,12 @@
   {% if not permalink_view %}
   <!-- The anchoring readout. Every page carries it: the window is the archive's, not one page's, and
        an ask filed on the home page is still anchoring while the reader is three folders deep. -->
-  <div class="anchor-bar" id="anchor-bar" data-state="idle" role="status" aria-live="polite">
+  <div class="anchor-bar" id="anchor-bar" data-state="idle">
     <span class="anchor-dot" id="anchor-dot"></span>
-    <span class="anchor-text" id="anchor-text">nothing waiting to anchor</span>
+    <span class="anchor-text" id="anchor-text" role="status" aria-live="polite">nothing waiting to anchor</span>
     <button class="anchor-now" id="anchor-now" type="button" hidden>anchor now</button>
+    <!-- environment_banner.js: one line, until each environment has its scheduled task; information only -->
+    <span id="env-reminder" class="env-reminder" role="status" hidden></span>
     <a class="report-issue" href="https://github.com/mnemproject/reading-room/issues/new/choose"
        target="_blank" rel="noopener noreferrer" title="Opens GitHub in a new tab. Nothing is sent until you submit it there.">Report an issue</a>
   </div>

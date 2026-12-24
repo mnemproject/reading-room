@@ -164,7 +164,12 @@ NON_DELEGABLE_KINDS = ("revoke_address", "add_validator", "decommission", "decom
                        # person says ONE deposit through it is not theirs. It only narrows, but no STANDING rule may
                        # approve it. mnem-core's REQUEST_KINDS is imported here, so a pin move that left it out of
                        # this tuple would put it in decision_policy's x:enum (delegable): it is in both tuples.
-                       "decline_machine_deposit")
+                       "decline_machine_deposit",
+                       # design_namespaces (contract v1, 2026-12-22): one request that makes, moves, seats and retires
+                       # many namespaces and books. A seat on a namespace governs everything below it, so the custodian
+                       # approves every one, with the whole plan in front of them. In mnem-core's REQUEST_KINDS
+                       # since 0.26.0 (request 1.25.0), so it must stay in this tuple.
+                       "design_namespaces")
 
 # The PARAMS-level wall. `NON_DELEGABLE_KINDS` gates by
 # `kind` alone, which is the right grain for acts that are asymmetric however they are parameterized. But

@@ -15,6 +15,12 @@ told this room:
   project's (or the asked book's) nearest namespace is — the chain says which channel, the record says what
   it is called.
 
+THE FOLDERS I AM SEATED ON come from the chain too (`_seated`): a person seated on a namespace by somebody else holds none
+of its books and was told nothing, so the chain is asked once which channels the acting address is a member of. Such a
+namespace is listed like the others, with the uuid of its own book so its key can be asked for (`readingroom.keyrequests`).
+When that cannot be asked (the relay serves no such read) or was not finished, `seated` says so: never "no folders".
+One a record names only by its path, with no channel, shows beside its `(ch13)` until a reply says which channel it is.
+
 A namespace channel no record names keeps its CHANNEL as its name, `(ch78)` — never all digits, so it is never
 read as a channel in a metarium:// link, and never a guess at a word. `(unsorted)` means exactly one thing:
 **the chain places the book in no namespace** (on a chain without namespaces, that is every book).
@@ -46,7 +52,12 @@ SOURCE_RECORDS = "records"
 # "(unsorted)" and "(ch<N>)" for a namespace channel no record names. Never all digits — a numeric first segment
 # is a CHANNEL in a metarium:// link (the operator, 2026-12-03: links store the channel form and show names).
 _SEG = re.compile(r"^(?!\d+$)[A-Za-z0-9][A-Za-z0-9._-]*$")
-_UNNAMED = re.compile(r"^\(ch([1-9]\d*)\)$")
+#: `(ch78)`, and `(was deep)`: a folder that went along with one that moved, by the name it had before
+_UNNAMED = re.compile(r"^\((?:ch[1-9]\d*|was [a-z0-9][a-z0-9-]*)\)$")
+
+
+#: How many channels of mine the room has not met before are looked at in one build, and for how long: a page's read
+SEATED_MAX, SEATED_SECONDS = 100, 8.0
 
 
 class NamespaceError(ValueError):
@@ -201,23 +212,76 @@ class NamespaceService:
                 out.setdefault(ch, {"channel": ch, "path": r["path"], "seat": r.get("seat")})
         return list(out.values())
 
-    def _read_chain(self, archive: str, channels: list, namespaces_also: tuple = ()) -> tuple:
-        """`(ancestors, failed, note, members, namespaces)`: `{channel: [ancestor namespace channels, nearest first]}`,
+    def _seated(self, reader: Any, address: Optional[str], got: dict, settled: set, namespaces: set, known_ns: set,
+                members: dict, heard: frozenset = frozenset()) -> dict:
+        """The namespaces the chain seats `address` on, each with its own book and its seats read. The ones nothing told
+        this room of are added to `got` (their ancestors), `namespaces` and `members`.
+
+        `settled` are the channels the chain answered for already, and `known_ns` the namespaces above held books; a
+        channel whose earlier read failed is in neither and is asked again. `heard` are the ones a record told this room of. Returns `{known, why, books, only}`: `books` is
+        `{channel: its own book's uuid}`, `only` the channels known from this listing alone. `known` is False when the
+        chain was not asked to the end, and `why` says it. One read lists the channels; the newest are looked at first, and
+        it stops at the first read that fails, at SEATED_MAX channels and after SEATED_SECONDS for all of it."""
+        out: dict = {"known": False, "why": None, "books": {}, "only": set()}
+        if not address:
+            return dict(out, why="no identity acts here")
+        listing, actants, listeners = (getattr(reader, m, None) for m in (
+            "books_for_address", "channel_actants", "channel_listeners"))
+        if not (callable(listing) and callable(actants) and callable(listeners)):
+            return dict(out, why="this room's chain reader cannot list the channels of an address")
+        start, cut, before = self._clock(), None, set(got) | known_ns | heard
+        try:
+            mine = sorted({int(row[0]) for row in listing(address)}, reverse=True)
+            new = [c for c in mine if c not in settled]
+            todo = [c for c in mine if c in settled and (c in namespaces or c in known_ns)] + new[:SEATED_MAX]
+            left = len(new) - len(new[:SEATED_MAX])
+            for i, ch in enumerate(todo):
+                if self._clock() - start > SEATED_SECONDS:
+                    left += len(todo) - i
+                    break
+                if ch not in settled:
+                    if not reader.is_namespace(ch):
+                        continue
+                    above = [int(a) for a in reader.namespace_ancestors(ch)]
+                    got[ch] = above
+                    namespaces.add(ch)
+                    out["only"].update({ch, *above} - before)
+                for c in [ch, *(got.get(ch) or [])]:
+                    if c not in members:
+                        members[c] = {"actants": set(actants(c)), "listeners": set(listeners(c))}
+                uuid = reader.book_uuid_of(ch)
+                if isinstance(uuid, str) and uuid:
+                    out["books"][ch] = uuid
+            if left:
+                cut = f"your address is on {len(mine)} channels, and {left} of them were not looked at"
+        except Exception as exc:  # noqa: BLE001 — not asked to the end: what was found stands, the rest is unknown
+            return dict(out, why=f"the chain did not answer which folders you are seated on: {type(exc).__name__}: {exc}")
+        return dict(out, known=cut is None, why=cut)
+
+    def _read_chain(self, archive: str, channels: list, namespaces_also: tuple = (), told: tuple = (),
+                    address: Optional[str] = None) -> tuple:
+        """`(ancestors, failed, note, members, namespaces, ended, seated)`: `{channel: [ancestor namespace channels, nearest first]}`,
         `{channel: why}` for a channel the chain could not answer for (never in the first map with an empty list),
         a note when the chain was not read at all, and `{channel: {"actants": set, "listeners": set}}` for every
         book channel and every namespace channel above one whose member sets could be read, and the book channels
-        that are namespace channels themselves (a namespace's own book)."""
+        that are namespace channels themselves (a namespace's own book). `ended` holds the `namespaces_also` and `told` a
+        chain that has namespaces says are none: they were retired. One that could not be asked is never in it.
+
+        `told` are the channels a custodian's reply called namespaces. One of them is in the answer only when the chain
+        CONFIRMS it (it says so, or has it under another namespace): a channel nobody could ask about, or a chain with no
+        namespaces, answers like one at the top level, and the record's own path is the better word then."""
+        def unread(why: str) -> tuple:
+            return {}, {}, why, {}, set(), set(), {"known": False, "why": why, "books": {}, "only": set()}
         if self._chain is None:
-            return {}, {}, "this room has no chain reader for namespaces", {}, set()
+            return unread("this room has no chain reader for namespaces")
         reader, why = self._chain(archive)
         if reader is None:
-            return {}, {}, why or "the chain cannot be read here", {}, set()
+            return unread(why or "the chain cannot be read here")
         try:
             try:
-                reader.supports_namespaces()    # asked once: a pre-108 chain answers [] for every book below
+                supported = reader.supports_namespaces()    # asked once: a pre-108 chain answers [] for every book below
             except Exception as exc:  # noqa: BLE001 — a read that cannot be made is a reason, never "no namespace"
-                return ({}, {}, f"could not ask the chain whether it has namespaces: {type(exc).__name__}: {exc}", {},
-                        set())
+                return unread(f"could not ask the chain whether it has namespaces: {type(exc).__name__}: {exc}")
             got, failed = {}, {}
             for ch in channels:
                 try:
@@ -229,7 +293,32 @@ class NamespaceService:
             # chain is asked, when the reader can
             known_ns = {c for chain in got.values() for c in chain}
             is_ns = getattr(reader, "is_namespace", None)
-            namespaces = set(c for c in namespaces_also if c in got)
+            namespaces, ended = set(c for c in namespaces_also if c in got), set()
+            for ch in sorted(namespaces - known_ns) if supported and callable(is_ns) else ():
+                try:
+                    if is_ns(ch) is False:
+                        ended.add(ch)
+                except Exception:  # noqa: BLE001 — not asked: it stays what the record calls it
+                    pass
+            namespaces -= ended
+            for ch in told if supported else ():
+                try:
+                    chain = got[ch] if ch in got else [int(a) for a in reader.namespace_ancestors(ch)]
+                except Exception:  # noqa: BLE001 — not placed by the chain: it stays where the record puts it
+                    continue
+                yes: Any = ch in known_ns or None
+                if yes is None and callable(is_ns):
+                    try:
+                        yes = is_ns(ch)
+                    except Exception:  # noqa: BLE001 — not asked
+                        pass
+                if yes is False:
+                    ended.add(ch)
+                elif yes or chain:
+                    got[ch] = chain
+                    known_ns.update(chain)
+                    namespaces.add(ch)
+            unasked: set = set()
             for ch in got:
                 if ch in known_ns or ch in namespaces:
                     namespaces.add(ch)
@@ -238,17 +327,20 @@ class NamespaceService:
                         if is_ns(ch):
                             namespaces.add(ch)
                     except Exception:  # noqa: BLE001 — not known to be a namespace: placed as a book
-                        pass
+                        unasked.add(ch)
             members: dict = {}
             if callable(getattr(reader, "channel_actants", None)) and callable(getattr(reader, "channel_listeners",
                                                                                      None)):
-                for ch in sorted(set(channels) | {c for chain in got.values() for c in chain}):
+                for ch in sorted(set(channels) | set(got) | {c for chain in got.values() for c in chain}):
                     try:
                         members[ch] = {"actants": set(reader.channel_actants(ch)),
                                        "listeners": set(reader.channel_listeners(ch))}
                     except Exception:  # noqa: BLE001 — a seat not read is shown as not known, never as "none"
                         continue
-            return got, failed, None, members, namespaces
+            # last, so its time limit covers its own reads only. A chain with no namespaces seats nobody on one
+            seated = self._seated(reader, address, got, (set(got) | known_ns | ended) - unasked, namespaces, known_ns,
+                                  members, frozenset({*channels, *namespaces_also, *told})) if supported else {"known": True, "why": None, "books": {}, "only": set()}
+            return got, {c: w for c, w in failed.items() if c not in got}, None, members, namespaces, ended, seated
         finally:
             # a reader is dialled per build: its socket is closed here, whatever happened above
             close = getattr(reader, "close", None)
@@ -323,16 +415,23 @@ class NamespaceService:
         # namespaces an invite's grant names: read like a held book's own namespace channel, so the chain says where
         # each sits and who is seated there
         granted = self._grant_namespaces(archive)
+        # and the namespaces a custodian's reply named (one that holds no book of ours is known only by its reply)
+        told = {_int_channel(n.get("channel")): n["path"] for n in h.get("namespaces") or [] if isinstance(n.get("path"), str)}
+        told.pop(None, None)
         gchans = tuple(g["channel"] for g in granted)
-        anc, failed, note, members, own_ns = self._read_chain(archive, sorted(set(channels) | set(gchans)), gchans)
-        source = SOURCE_CHAIN if anc or (not failed and note is None) else SOURCE_RECORDS
+        anc, failed, note, members, own_ns, ended, seated = self._read_chain(
+            archive, sorted(set(channels) | set(gchans)), gchans, tuple(told), address)
+        # ENDED: the chain says the channel is a namespace no longer (it was retired). It is not a folder, whatever a
+        # record calls it
+        granted = [g for g in granted if g["channel"] not in ended]
+        told = {c: p for c, p in told.items() if c not in ended}
+        # a folder found by its seat alone says nothing of whether the held books' places were read
+        source = SOURCE_CHAIN if any(c in anc for c in {*channels, *gchans, *told}) or (not failed and note is None) else SOURCE_RECORDS
 
         # NAMES: a reply that named a channel first, then the nearest namespace of a book a record placed
         names: dict = {}
-        for n in h.get("namespaces") or []:
-            ch = _int_channel(n.get("channel"))
-            if ch and isinstance(n.get("path"), str):
-                names.setdefault(ch, n["path"])
+        for ch, path in told.items():
+            names.setdefault(ch, path)
         for g in granted:
             names.setdefault(g["channel"], g["path"])
             # the grant's path also names the namespaces above its channel, as far as the chain has them
@@ -341,10 +440,27 @@ class NamespaceService:
                 depth = len(segs) - 1 - i
                 if depth >= 1:
                     names.setdefault(a, "/" + "/".join(segs[:depth]))
+        def elsewhere(chain: list, path: str) -> bool:
+            """A folder with these ancestors is somewhere else than `path` says."""
+            up = _parent_path(path)
+            return (up != "/") if not chain else (up == "/" or names.get(chain[0], up) != up)
+        # a path a reply gives to one channel is never another's, unless that channel has moved on; and then a book's
+        # claim to it must fit where the book's folder is, since the claim may be as old as the reply
+        said = {p: c for c, p in told.items() if not (c in own_ns and elsewhere(anc.get(c) or [], p))}
         for b in books:
-            ch = _int_channel(b.get("channel"))
-            if ch in anc and anc[ch] and claimed.get(b.get("uuid")):
-                names.setdefault(anc[ch][0], claimed[b.get("uuid")])
+            ch, claim = _int_channel(b.get("channel")), claimed.get(b.get("uuid"))
+            if ch in anc and anc[ch] and claim and said.get(claim, anc[ch][0]) == anc[ch][0] and not (
+                    claim in told.values() and elsewhere(anc[ch][1:], claim)):
+                names.setdefault(anc[ch][0], claim)
+        for c, path in told.items():
+            # a reply's path names the namespaces above it too. It is a GUESS, since somebody may have moved the folder
+            # since: only where the chain has as many as the path, no record calls one of them something else, and no
+            # record gives one of those names to another channel
+            segs, chain = [x for x in path.split("/") if x], anc.get(c) or []
+            guess = {a: "/" + "/".join(segs[:len(segs) - 1 - i]) for i, a in enumerate(chain)}
+            if len(chain) == len(segs) - 1 and all(names.get(a, p) == p for a, p in guess.items()) and not any(
+                    p in guess.values() and guess.get(a) != p for a, p in names.items()):
+                names.update(guess)
 
         parent: dict = {}
         for chain in anc.values():
@@ -403,6 +519,8 @@ class NamespaceService:
                 path = base + "/" + unnamed(c)      # two channels, one name: the second keeps its channel
             n = node(path, c, bool(name), "the chain" + (" · named by a record" if name else ""))
             n["channel"] = c
+            if c in seated["only"]:
+                n["found"] = "seat"                 # nothing told this room of it but the chain's list of my seats
             n["chain"] = True                       # placed by the chain's parent pointers (not a record's word)
             if name and name != path:
                 n["recorded_as"] = name             # a record's path the chain does not agree with — shown
@@ -442,6 +560,16 @@ class NamespaceService:
         for g in granted:
             if g["channel"] in anc:
                 path_of(g["channel"])
+        for c in told:                          # and one a reply names, which may hold no book of ours: only when the
+            if c in own_ns:                     # chain confirmed it (its own book, when held, puts it in `anc` too)
+                path_of(c)
+        held = {b.get("uuid") for b in books}
+        for c, uuid in sorted(seated["books"].items()):         # the ones the chain seats me on
+            n = nodes[path_of(c)]
+            if uuid not in held:
+                n["ask_key"] = uuid             # its own book, which this room has never held: its key can be asked for
+        for c in sorted(own_ns - set(seated["books"])):
+            path_of(c)                          # one whose book's uuid was not read is a folder all the same
         grant_seat = {g["channel"]: g.get("seat") for g in granted}
         # namespaces a record names that hold none of this room's books (one made with create_namespace): placed by
         # their path
@@ -449,7 +577,7 @@ class NamespaceService:
         for path, ch in recorded:
             if not isinstance(path, str) or not path.startswith("/") or path == "/":
                 continue
-            if ch and ch in by_channel:
+            if ch and (ch in by_channel or ch in ended):
                 continue
             if path not in nodes:
                 ensure_prefixes(path)
@@ -458,9 +586,24 @@ class NamespaceService:
                 # a node a book's record claim made first, with no channel: the reply says which channel it is, so
                 # its own book's /lifecycle.yobj can be read for it
                 nodes[path]["channel"] = ch
+        # folders that went along with one that moved, and whose names no record tells now. Where the chain was read it draws
+        # them itself, as `(ch22)`; else they are drawn here, by what they were called
+        lost = []
+        for u in h.get("unnamed") or []:
+            top = nodes.get(u["top"])
+            if top is None or (nodes.get(u["carried"]) or {}).get("named"):
+                continue                        # a book placed there by a record says the name
+            if top.get("chain"):
+                if not any(under(p, u["top"]) and not n["named"] for p, n in nodes.items()):
+                    continue
+            else:
+                node(u["path"], None, False, f"a record from before it moved ({u['was']})")
+            lost.append(u)
         for n in nodes.values():
             c = n.get("channel")
             n.update(seats(c, above(c) if c else []))
+            if n.get("seat") not in ("actant", "listener"):
+                n.pop("ask_key", None)          # on the channel in some other way: no seat, so no key to ask for
             if c in grant_seat and grant_seat[c] in ("actant", "listener"):
                 # what the invite's grant says it was MEANT to seat: a claim, not a seat. It is always kept apart
                 # (`granted_as`) and grants nothing: no seat, no write, no seating (`may_of`); the chain's member sets
@@ -469,9 +612,10 @@ class NamespaceService:
                 if not n.get("seat_known"):
                     # the chain's member sets were not read for it: shown in `unconfirmed` (unchanged)
                     n.update(invited_as=grant_seat[c])
-        return {"nodes": nodes, "source": source, "note": note, "unread": unread,
+        return {"nodes": nodes, "source": source, "note": note, "unread": unread, "lost": lost,
+                "seated": {"known": seated["known"], "why": seated["why"]}, "found": seated["only"],
                 "failed": {str(k): v for k, v in failed.items()},
-                "anc": anc, "parent": parent, "members": members, "address": address, "svc_ok": svc_ok,
+                "anc": anc, "parent": parent, "members": members, "address": address, "svc_ok": svc_ok, "ended": ended,
                 "ns_channels": sorted({c for chain in anc.values() for c in chain}
                                       | {n["channel"] for n in nodes.values() if isinstance(n.get("channel"), int)})}
 
@@ -554,7 +698,7 @@ class NamespaceService:
         return {"path": ns["path"], "name": ns["name"], "channel": ns["channel"], "named": ns["named"],
                 "seat": ns.get("seat"), "seat_known": bool(ns.get("seat_known")),
                 "can_seat": bool(ns.get("can_seat")),
-                "requestable": requestable(ns["path"]),
+                "requestable": requestable(ns["path"]), "ask_key": ns.get("ask_key"),
                 "may": may_of(ns),
                 "counts": {"repos": len(repos), "volumes": len(books) - len(repos), "namespaces": len(kids)},
                 "has_children": bool(kids)}
@@ -595,6 +739,17 @@ class NamespaceService:
             out.append(dict(r, services=mine, services_known=known and self._services is not None))
         return out
 
+    @staticmethod
+    def _renamed(tree: dict, path: str = "/") -> Optional[str]:
+        """What a page says about the folders at or under `path` whose names went when they moved along, or None."""
+        was = [u["was"] for u in tree.get("lost") or [] if under(u["top"], path) or under(path, u["top"])]
+        if not was:
+            return None
+        one = len(was) == 1
+        return (f"{'A folder' if one else f'{len(was)} folders'} moved along with another, and this room does not know "
+                f"{'its name' if one else 'their names'} now. Before the move: {', '.join(was)}. Ask your custodian to share your "
+                "folders with you again, then refresh.")
+
     # -- the API's questions ---------------------------------------------------------------------------
     def children(self, archive: str, parent: Optional[str] = "/") -> dict:
         """The namespaces directly under `parent` — ONE level, the overview's unit of reading."""
@@ -610,7 +765,8 @@ class NamespaceService:
         out = {"archive": archive, "parent": parent, "source": tree["source"], "namespaces": kids,
                "address": tree.get("address")}
         if parent == "/":
-            out.update({"note": tree["note"], "unread": tree["unread"]})
+            out.update({"note": tree["note"], "unread": tree["unread"], "seated": tree["seated"]})
+        out["renamed"] = self._renamed(tree, parent)
         return out
 
     def get(self, archive: str, path: str) -> dict:
@@ -633,7 +789,7 @@ class NamespaceService:
                     "repos": [b for b in books if b["role"] == "repo"],
                     "volumes": [b for b in books if b["role"] == "volume"],
                     "namespaces": kids,
-                    "breadcrumb": _breadcrumb(path)})
+                    "breadcrumb": _breadcrumb(path), "renamed": self._renamed(tree, path)})
         if ns.get("recorded_as"):
             out["recorded_as"] = ns["recorded_as"]
         # PEOPLE TO PICK for "Seat someone…": the addresses the chain seats on this namespace's channel and the
@@ -677,12 +833,60 @@ class NamespaceService:
         hidden = self._hidden(archive, tree)
         rows = []
         for path, n in sorted(nodes.items()):
-            if path == "/" + UNSORTED or path == "/":
+            if path == "/" + UNSORTED or path == "/" or n.get("found"):     # `found`: see `design_source`
                 continue
             inside = self._inside(nodes, path, hidden[1])
             rows.append({"path": path, "name": n["name"], "channel": n.get("channel"), "named": bool(n.get("named")),
                          "archived": inside is not None, "archived_in": inside, "parent": _parent_path(path)})
         return {"namespaces": rows, "source": tree["source"], "note": tree["note"], "address": tree.get("address")}
+
+    def design_source(self, archive: str) -> dict:
+        """The whole tree as the namespace designer needs it (`readingroom.namespace_design`): every folder and book
+        this room knows, ARCHIVED ONES INCLUDED (they still fill the folder they sit in), each with its channel, its
+        parent on the chain and the seats read there. A folder found only by the chain's list of my seats is left out:
+        it has no name to design with, and that list may be cut short, so it would differ from one read to the next and make
+        a design stale. `{source, note, address, unread, namespaces, books}`."""
+        tree = self._tree(archive)
+        nodes, parent, members = tree["nodes"], tree["parent"], tree["members"]
+        hidden = self._hidden(archive, tree)
+
+        def seats(ch: Any) -> Optional[list]:
+            m = members.get(ch) if ch else None
+            if m is None:
+                return None
+            return ([{"address": a, "tier": "actant"} for a in sorted(m["actants"])]
+                    + [{"address": a, "tier": "listener"} for a in sorted(m["listeners"] - m["actants"])])
+
+        spaces, books = [], []
+        for path, n in sorted(nodes.items()):
+            loose = path == "/" + UNSORTED
+            ch = n.get("channel")
+            if n.get("found"):
+                continue
+            if not loose:
+                govs, up = [], parent.get(ch)
+                while up is not None and up not in govs and up != ch:
+                    govs.append(up)
+                    up = parent.get(up)
+                spaces.append({"path": path, "name": n["name"], "channel": ch, "named": bool(n["named"]),
+                               "chain": bool(n.get("chain")), "chain_parent": parent.get(ch), "governors": govs,
+                               # whether the chain said what is above it: "nothing" and "not read" are not the same
+                               "above_known": ch in tree["anc"] or ch in parent,
+                               "seat": n.get("seat"), "seat_known": bool(n.get("seat_known")), "seats": seats(ch),
+                               "archived": self._inside(nodes, path, hidden[1]) is not None})
+            for b in n["books"]:
+                if ch is not None and b.get("channel") == ch:
+                    continue                    # the folder's OWN book: it is the folder, not something in it
+                if loose and (_int_channel(b.get("channel")) in tree["ended"]
+                              or str(b.get("label") or "").startswith("namespace book")):
+                    continue                    # the own book of a folder that was retired: not a book to arrange
+                books.append({"uuid": b.get("uuid"), "channel": _int_channel(b.get("channel")),
+                              "label": b.get("label") or b.get("uuid"), "in": None if loose else path,
+                              "chain": b.get("placed") == "chain", "role": b.get("role"), "seats": seats(b.get("channel")),
+                              "archived": self._book_hidden(nodes, path, b, hidden)})
+        return {"source": tree["source"], "note": tree["note"], "address": tree.get("address"), "renamed": self._renamed(tree),
+                "unread": tree["unread"], "namespaces": spaces, "books": books,
+                "members": {c: m for c, m in members.items() if c not in tree["found"]}}
 
     def archived(self, archive: str, path: Optional[str] = "/") -> dict:
         """The Archived tab (plan O11): the archived books and namespaces at or under `path` this room can read,
@@ -747,8 +951,10 @@ class NamespaceService:
 
         When the chain could not be read, seats are unknown: nothing is listed as the person's own. The namespaces a
         record places a held book in, and those an invite named, come back as `unconfirmed` (no seat claimed, no star).
-        Returns `{groups, unconfirmed, invited, other, unread, source, note, address, starred_known}`; `invited` is
-        additive (granted-but-unseated namespaces, see below)."""
+        Returns `{groups, unconfirmed, invited, other, unread, source, note, address, starred_known, seated}`; `invited`
+        is additive (granted-but-unseated namespaces, see below). `seated` is `{known, why}`: whether the chain said which
+        folders the address is seated on; when not, `groups` may be missing some. A group's `ask_key` is the uuid of the
+        folder's own book when the room does not hold it."""
         tree = self._tree(archive, holdings)
         hidden = self._hidden(archive, tree)
         nodes = tree["nodes"]
@@ -777,7 +983,7 @@ class NamespaceService:
             ch = n.get("channel")
             groups.append({"path": path, "name": n["name"], "channel": ch, "named": n["named"],
                            "seat": n.get("seat"), "seat_known": bool(n.get("seat_known")),
-                           "can_seat": bool(n.get("can_seat")),
+                           "can_seat": bool(n.get("can_seat")), "ask_key": n.get("ask_key"), "found": n.get("found"),
                            "starred": bool(isinstance(ch, int) and ch in stars),
                            "counts": {"books": len(shown),
                                       "namespaces": len(self._children_of(nodes, path, hidden[1]))},
@@ -825,7 +1031,8 @@ class NamespaceService:
                 row = {k: v for k, v in rows[u["uuid"]].items() if not k.startswith("_")}
                 unread.append(dict(self._with_services(archive, tree, [row], memo)[0], why=u.get("why")))
         return {"groups": groups, "unconfirmed": unconfirmed, "invited": invited, "other": other, "unread": unread, "source": tree["source"], "note": tree["note"],
-                "address": tree.get("address"), "starred_known": starred is not None}
+                "address": tree.get("address"), "starred_known": starred is not None,
+                "seated": tree["seated"]}
 
     def writes_somewhere(self, archive: str, holdings: Optional[dict] = None) -> Optional[bool]:
         """Whether the person holds an ACTANT seat on any namespace of this archive, ARCHIVED ONES INCLUDED (an
@@ -834,7 +1041,9 @@ class NamespaceService:
         tree = self._tree(archive, holdings)
         if tree.get("source") != SOURCE_CHAIN:
             return None
-        return any(n.get("seat") == "actant" for p, n in tree["nodes"].items() if p != "/" + UNSORTED)
+        if any(n.get("seat") == "actant" for p, n in tree["nodes"].items() if p != "/" + UNSORTED):
+            return True
+        return False if tree["seated"]["known"] else None       # a list cut short proves no absence
 
     def place(self, archive: str, channel: Optional[int]) -> Optional[dict]:
         """What the seat actions need about one channel the tree knows (a namespace or a held book): its path, the

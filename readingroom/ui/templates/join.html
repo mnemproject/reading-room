@@ -1,19 +1,19 @@
 {% extends "base.html" %}
 {% block title %}Join an archive{% endblock %}
 {% block content %}
-<h1>Join an archive</h1>
-<p class="sub">One screen: choose the archive, choose who you join it as, and the page says what will happen
-before anything is done. Your keys never leave this computer; the custodian reviews your request and seats you.</p>
+<h1 class="join-title">Join an archive</h1>
+<p class="sub">Paste the link your custodian sent you. You join nothing until you confirm on the next step, and your
+keys never leave this computer.</p>
 
 <div id="wizard">
   <!-- 0 · RESTORE FIRST. A person with an identity already (a handover to a new machine, a lost laptop) is not made to
        find an invite: the words (12 classic, 24 post-quantum) or the encrypted backup file come first, then the archive. -->
   <section id="restore-first" class="join-section">
-    <h2>Restore</h2>
-    <p class="sub">Already have an identity? Bring it back first, three ways: from a handover package, from your encrypted backup
-      file, or from your recovery words. Only after that, if you have none, make a new one (below).</p>
-    <button type="button" id="restore-open" class="secondary" aria-controls="restore" aria-expanded="false">Restore my identity (handover package, backup file or words)</button>
-    <p class="note">Brings back the identity you wrote down or saved. It asks for the archive afterwards; no invite is needed.</p>
+    <!-- one line while closed: first in order, but it never crowds out the link box -->
+    <div class="restore-line">
+      <div><h2>Already have an identity?</h2> Bring it back first. No invite is needed.</div>
+      <button type="button" id="restore-open" class="secondary" aria-controls="restore" aria-expanded="false">Restore my identity</button>
+    </div>
     <div id="restore" class="restore-box" hidden>
         <h3>Bring back your identity</h3>
         <p class="sub">Bring back an identity you already have on this archive, from the recovery words you wrote
@@ -78,39 +78,38 @@ before anything is done. Your keys never leave this computer; the custodian revi
     </div>
   </section>
 
-  <!-- RESTORE IS FIRST, A NEW IDENTITY SECOND (machine-agents design §6.3, HO1). Minting itself still happens
-       after the archive is chosen; this section only says so, in order. -->
-  <section id="new-identity-second" class="join-section">
-    <h2>Or make a new identity</h2>
-    <p class="note">If you have no identity to restore, make a new one: choose the archive below, then “Mint a new identity on <your archive>”.
-      It is minted on this computer and you are asked to back it up.</p>
-  </section>
-
   <!-- 1 · WHICH ARCHIVE. THE NAME COMES FROM THE LINK (docs/archive-name-build-plan.md): the archive is held under
        the name its intake gives it, which is also its permalink host <name>.local. Nobody types it. -->
   <section id="pick-archive" class="join-section">
     <h2>1 · Which archive</h2>
-    <label class="mono">a new archive — paste its intake URL, or the invite link your custodian sent
-      <input id="link" class="mono" placeholder="https://join.example.net/join/archive?invite=…" autocomplete="off">
-    </label>
-    <div id="link-help" class="note">
-      <p>An <strong>intake URL</strong> is the address where an archive takes join requests. An <strong>invite link</strong>
-        is that address plus a one-use token, made for you by the archive's custodian.</p>
-      <p>Get it from the custodian: in their console, <em>Add seat / invite</em>. It looks like
-        <code>https://&lt;the archive's intake&gt;/join/archive?invite=…</code>. An invite-only archive needs the
-        invite link, not the bare intake URL.</p>
-      <p>What happens next: you choose who you join as (an identity you hold, or a new one), then send the request;
-        the custodian approves the seat.</p>
+    <div class="link-card">
+      <label for="link">Archive link</label>
+      <div class="join-link-row">
+        <input id="link" class="mono" type="text" inputmode="url" placeholder="https://join.example.net/join/archive?invite=…"
+               autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="link-error new-identity-second">
+        <button type="button" id="load" class="primary">Look up link</button>
+      </div>
+      <p id="link-error" class="link-error" role="alert" hidden></p>
+      <!-- RESTORE IS FIRST, A NEW IDENTITY SECOND (machine-agents design §6.3, HO1): minting happens after the archive
+           is chosen; this line only says so. -->
+      <p id="new-identity-second" class="note">No identity yet? You can make a new one on the next step.</p>
+      <details id="link-help" class="note">
+        <summary>Where do I find this link?</summary>
+        <p>Ask the archive's custodian. In their console it is under <em>Add seat / invite</em>, and it looks like
+          <code>https://&lt;the archive's intake&gt;/join/archive?invite=…</code></p>
+        <p>That is an <strong>invite link</strong>, made for you and used once. An <strong>intake URL</strong> is the same
+          address without the invite. An invite-only archive needs the invite link, not the bare intake URL.</p>
+        <p>What happens next: you choose who you join as, then send the request; the custodian approves the seat.</p>
+      </details>
+      <label id="alias-row" class="mono" hidden>a name for this one on this machine (lowercase letters, digits and hyphens)
+        <input id="alias" class="mono" aria-describedby="link-error" placeholder="e.g. family-archive" autocomplete="off">
+      </label>
+      <!-- an invite link opened as a /join fragment link: named, and looked up only when the person says so -->
+      <p id="invite-ready" class="note" hidden>An invite link is ready. It will ask <strong id="invite-host" class="mono"></strong>
+        what it is for. <button type="button" id="invite-go" class="primary">Look up this invite</button></p>
     </div>
-    <label id="alias-row" class="mono" hidden>a name for this one on this machine (lowercase letters, digits and hyphens)
-      <input id="alias" class="mono" placeholder="e.g. family-archive" autocomplete="off">
-    </label>
-    <button id="load" class="secondary">Look up this link</button>
-    <!-- an invite link opened as a /join fragment link: named, and looked up only when the person says so -->
-    <p id="invite-ready" class="note" hidden>An invite link is ready. It will ask <strong id="invite-host" class="mono"></strong>
-      what it is for. <button type="button" id="invite-go">Look up this invite</button></p>
     {% if deployments %}
-    <p class="sub">…or an archive this room already holds:</p>
+    <h3 class="held-title">Or open one already on this computer</h3>
     <div id="held-list" class="held-list" role="radiogroup" aria-label="archives this room holds">
       {% for d in deployments %}<button type="button" class="held" role="radio" aria-checked="false"
           data-dep="{{ d.name }}"><strong>{{ d.name }}</strong>
@@ -348,4 +347,4 @@ before anything is done. Your keys never leave this computer; the custodian revi
   <p id="join-error" class="mono" style="color: var(--danger)" hidden></p>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ static('keyfile.js') }}"></script><script src="{{ static('restore_first.js') }}"></script><script src="{{ static('handover_open.js') }}"></script><script src="{{ static('seat_words.js') }}"></script><script src="{{ static('join.js') }}"></script>{% endblock %}
+{% block scripts %}<script src="{{ static('keyfile.js') }}"></script><script src="{{ static('restore_first.js') }}"></script><script src="{{ static('handover_open.js') }}"></script><script src="{{ static('seat_words.js') }}"></script><script src="{{ static('grant_words.js') }}"></script><script src="{{ static('join.js') }}"></script>{% endblock %}

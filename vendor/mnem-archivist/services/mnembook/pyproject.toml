@@ -3,7 +3,7 @@ name = "mnem-mnembook"
 version = "0.0.1"
 description = "mnembook client: channel lifecycle + arikuri (content) placement on the metarium pallet"
 requires-python = ">=3.11"
-dependencies = ["mnem-core==0.24.0"]  # mnembook.client moved there (B10); resolved from services/_wheels (PIP_FIND_LINKS)
+dependencies = ["mnem-core==0.26.0"]  # mnembook.client moved there (B10); resolved from services/_wheels (PIP_FIND_LINKS)
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-xdist>=3.5"]

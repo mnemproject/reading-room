@@ -4,14 +4,19 @@
 <nav id="ns-crumbs" class="mono ns-crumbs" aria-label="Namespace path"></nav>
 <h1 id="ns-title">Namespaces</h1>
 <p id="ns-sub" class="sub mono"></p>
+<p class="note"><a href="/wizards/{{ archive | urlencode }}">Set up namespaces with your chat</a></p>
 <p id="ns-source" class="note" hidden>The chain could not be read here, so books are placed only where a record names
   their namespace: <span id="ns-source-why"></span></p>
 <p id="ns-unread" class="note" hidden></p>
+<p id="ns-renamed" class="note" hidden></p>
+<p id="ns-seated" class="note" hidden></p>
 <!-- "New book here" / "New namespace": each opens the home page's request form with the namespace filled in;
      nothing is filed until you submit it there -->
 <div id="ns-actions" class="ns-actions" hidden>
   <a id="ns-new-book" class="btn secondary" hidden>New book here</a>
   <a id="ns-new-namespace" class="btn secondary">New namespace</a>
+  <!-- the namespace designer: draw the whole tree as folders, then send it as one request -->
+  <a class="btn secondary" href="/n/{{ archive | urlencode }}/design">Design folders</a>
 </div>
 
 <section id="ns-desk" class="ns-desk" hidden>
