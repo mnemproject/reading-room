@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import Counter
 from typing import Any, Optional
 
 from .namespace_design import SETTLE_AFTER, DesignError, NamespaceDesignService, _age, _now
@@ -72,18 +73,32 @@ def places(r: dict, undone: bool) -> Optional[str]:
     return f"Old place: {at(old, was)}, retired. New place: {at(new, now if now != was else None)}."
 
 
-def went_along(r: dict) -> list:
+def went_along(r: dict, undone: bool) -> list:
     """The folders inside one that moved with its contents, as the reply names them: `[{old_path, path, old_channel, channel}]`.
-    An entry that does not fit the move it is in is left out, and only that one."""
+    An entry that does not fit this move is left out, and only that one. After a build a folder keeps its place below the one
+    that moved. After an undo that kept a part, `path` is where the folder is now, wherever that is."""
     out = []
     for f in r["folders"] if isinstance(r.get("folders"), list) else ():
         if not isinstance(f, dict):
             continue
         old, new, was, now = _path(f.get("old_path")), _path(f.get("path")), f.get("old_channel"), f.get("channel")
-        if (old and new and old.startswith(r["old_path"] + "/") and new.startswith(r["path"] + "/")
-                and all(type(c) is int and c > 0 for c in (was, now))):
-            out.append({"old_path": old, "path": new, "old_channel": was, "channel": now})
+        if not (old and new and old.startswith(r["old_path"] + "/") and all(type(c) is int and c > 0 for c in (was, now))) or was == now:
+            continue
+        row = {"old_path": old, "path": new, "old_channel": was, "channel": now}
+        if (undone or new == r["path"] + old[len(r["old_path"]):]) and row not in out:
+            out.append(row)
     return out
+
+
+def _agreed(folders: list, used: set) -> None:
+    """Leave out every entry that something else in the reply speaks against: a change's own path or channel (`used`), or
+    another entry. Of two entries that cannot both be true nothing here tells which is wrong, so both go."""
+    def marks(f: dict) -> tuple:
+        return f["path"], ("old", f["old_path"]), f["old_channel"], f["channel"]
+    count = Counter(m for row in folders for f in row.get("folders") or () for m in marks(f))
+    for row in folders:
+        if row.get("folders"):
+            row["folders"] = [f for f in row["folders"] if all(count[m] == 1 and m not in used for m in marks(f))]
 
 
 def reply_facts(text: Any) -> Optional[dict]:
@@ -93,16 +108,25 @@ def reply_facts(text: Any) -> Optional[dict]:
     if doc is None:
         return None
     folders, books, retired, moved = [], {}, [], {}
-    counts = ("done",) if doc.get("status") == "undone" else ("done", "skipped")
+    undone = doc.get("status") == "undone"
+    counts = ("done",) if undone else ("done", "skipped")
+    # what the reply says of each change itself comes before what it lists as gone along
+    used = {c for r in doc["results"] for c in (_channel(r.get("channel")), _channel(r.get("old_channel"))) if c}
+    used |= {r["path"] for r in doc["results"] if r["op"] in ("make_namespace", "move_namespace") and r["status"] in counts and _path(r.get("path"))}
     for r in doc["results"]:
         ch, path = _channel(r.get("channel")), r.get("path")
         if r["status"] not in counts:
             continue
         if r.get("op") in ("make_namespace", "move_namespace") and isinstance(path, str) and path.startswith("/"):
             row = {"path": path, "channel": ch, "book_uuid": r.get("book_uuid")}
-            # moved with its contents: the old folder is retired. Not after an undo, which may have left it standing
-            if doc.get("status") != "undone" and _path(r.get("old_path")) and _path(r["old_path"]) != path:
-                row.update(old_path=r["old_path"], old_channel=_channel(r.get("old_channel")), folders=went_along(r))
+            if r["op"] == "move_namespace" and not _path(r.get("old_path")):
+                row["moved"] = True             # empty, and on its own channel still
+            elif r["op"] == "move_namespace" and r["old_path"] != path:
+                # moved with its contents: the old folder is retired. Not so sure after an undo, which may have left it standing;
+                # a folder inside is listed only when its old one is gone
+                row["folders"] = went_along(r, undone)
+                if not undone:
+                    row.update(old_path=r["old_path"], old_channel=_channel(r.get("old_channel")))
             folders.append(row)
         elif r.get("op") == "make_book" and isinstance(r.get("book_uuid"), str):
             books[r["book_uuid"]] = path if isinstance(path, str) else None
@@ -110,6 +134,7 @@ def reply_facts(text: Any) -> Optional[dict]:
             retired.append({"path": path if isinstance(path, str) else None, "channel": ch})
         elif r["op"] == "move_book" and ch and isinstance(path, str) and path.startswith("/"):
             moved[str(ch)] = path               # the folder that holds it now
+    _agreed(folders, used)
     made = sum(1 for r in doc["results"] if r["status"] in counts)
     return {"digest": doc["design_digest"], "status": str(doc.get("status") or "")[:40], "namespaces": folders, "books": books,
             "retired": retired, "moved_books": moved, "keys": len(doc["keys"]), "sentence": f"Your folder design is {str(doc.get('status') or 'answered')[:40]}: {made} of "

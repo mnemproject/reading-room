@@ -41,9 +41,9 @@ LANES = {"correspondence": "/correspondence", "relay": "/relay", "discovery": "/
 #: books-scope share's `project_uuid`, which is what teaches the home page a book's project), every
 #: already-cached envelope keeps its older shape for good, and the feature reads as broken on exactly the
 #: envelopes the operator already has. Bump this whenever `_summary`'s output gains or loses a field.
-SUMMARY_VERSION = 11     # 7: a reply's `namespace` ({path, channel, book_uuid}) — NS4; 8: an email's sender read from its sealed body;
+SUMMARY_VERSION = 12     # 7: a reply's `namespace` ({path, channel, book_uuid}) — NS4; 8: an email's sender read from its sealed body;
                          # 9: a namespace design's reply (`design`); 10: what it retired and moved;
-                         # 11: the old place of a folder moved with its contents
+                         # 11: the old place of a folder moved with its contents; 12: which folders inside it fit, and which moved alone
 
 
 def _seen_key(lane: str, uuid: str) -> str:

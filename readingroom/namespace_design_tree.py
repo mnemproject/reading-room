@@ -421,6 +421,16 @@ def book_names(n: dict) -> set:
     return {x for x in (n.get("name"), n.get("label")) if x}
 
 
+def same_name(p: dict, n: dict, to: dict) -> Optional[str]:
+    """Why book `n` cannot be in folder `to` under its name, or None. The custodian's tools look at the archive as it is: a book
+    that leaves in this design still has its name there, and so has an archived one."""
+    same = [x for x in p["nodes"].values() if n.get("name") and x["kind"] == "book" and x["ref"] != n["ref"] and n["name"] in book_names(x)
+            and to["ref"] in (x["parent"], x["was"])]
+    if any(x["was"] == to["ref"] for x in same):
+        return f"{label_of(to)} already holds a book called {n['name']}"
+    return f"{label_of(to)} would hold two books called {n['name']}" if same else None
+
+
 def problems(snap: dict, ops: list, p: Optional[dict] = None) -> list:
     """Everything that stops this design from being sent: `[{op, why}]`, `op` None for the design as a whole."""
     p = p or project(snap, ops)
@@ -452,9 +462,7 @@ def problems(snap: dict, ops: list, p: Optional[dict] = None) -> list:
                 add(oid, book_name_refusal(op["name"]))
                 if n["parent"] == ROOT:
                     add(oid, "a book goes in a folder; a request cannot put one at the top of the archive")
-                same = [x for x in holds(p, n["parent"]) if x["kind"] == "book" and op["name"] in book_names(x)]
-                if len(same) > 1:
-                    add(oid, f"{op['namespace']} would hold two books called {op['name']}")
+                add(oid, same_name(p, n, nodes[n["parent"]]))
         elif kind in ("move_book", "move_namespace"):
             n = next(x for x in nodes.values() if x.get("channel") == op["channel"])
             before = dict(n, state="same", op=None)
@@ -465,11 +473,8 @@ def problems(snap: dict, ops: list, p: Optional[dict] = None) -> list:
             add(oid, not_movable(snap, p, before) or not_a_place(snap, to) or not_into(p, before, to))
             if n["parent"] == n["was"]:
                 add(oid, f"{label_of(n)} is already in {op['to']}")
-            if kind == "move_book" and n.get("name") and any(
-                    x["kind"] == "book" and x["ref"] != n["ref"] and not x["archived"] and n["name"] in book_names(x)
-                    and to["ref"] in (x["parent"], x["was"]) for x in nodes.values()):
-                # one that leaves in this design counts too: the custodian's tools look at the archive as it is
-                add(oid, f"{op['to']} already holds a book called {n['name']}")
+            if kind == "move_book":
+                add(oid, same_name(p, n, to))
             if op["to"] == ROOT:
                 add(oid, "a request cannot move something to the top of the archive")
             if kind == "move_namespace":

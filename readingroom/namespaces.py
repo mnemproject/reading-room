@@ -393,7 +393,7 @@ class NamespaceService:
                     continue
                 seen.add(b.get("uuid"))
                 row = dict(b)
-                if ns and not row.get("namespace"):
+                if ns and not row.get("namespace") and not row.get("unplaced"):     # `unplaced`: it left, and nothing says where to
                     row["_claimed_ns"] = ns
                 if puuid and not row.get("project_uuid"):
                     row["project_uuid"] = puuid
@@ -418,9 +418,11 @@ class NamespaceService:
         # and the namespaces a custodian's reply named (one that holds no book of ours is known only by its reply)
         told = {_int_channel(n.get("channel")): n["path"] for n in h.get("namespaces") or [] if isinstance(n.get("path"), str)}
         told.pop(None, None)
+        # and those that left the folder they were in: the chain says where they are, a record only what they were called
+        strayed = {_int_channel(c): p for c, p in (h.get("strayed") or {}).items() if _int_channel(c)}
         gchans = tuple(g["channel"] for g in granted)
         anc, failed, note, members, own_ns, ended, seated = self._read_chain(
-            archive, sorted(set(channels) | set(gchans)), gchans, tuple(told), address)
+            archive, sorted(set(channels) | set(gchans)), gchans, (*told, *strayed), address)
         # ENDED: the chain says the channel is a namespace no longer (it was retired). It is not a folder, whatever a
         # record calls it
         granted = [g for g in granted if g["channel"] not in ended]
@@ -461,6 +463,9 @@ class NamespaceService:
             if len(chain) == len(segs) - 1 and all(names.get(a, p) == p for a, p in guess.items()) and not any(
                     p in guess.values() and guess.get(a) != p for a, p in names.items()):
                 names.update(guess)
+
+        for c, path in strayed.items():         # last: the name only, since its path is where it no longer is
+            names.setdefault(c, path)
 
         parent: dict = {}
         for chain in anc.values():

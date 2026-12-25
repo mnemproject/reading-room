@@ -266,6 +266,85 @@ def _moved_whole(design: Any) -> list:
                    and _namespace_path(n.get("path"))), key=lambda x: -x[0].count("/"))
 
 
+class _Moves:
+    """What one design's reply says of folders this room knew: read once, then asked for each project and book. `before` is
+    `{path: channel}` as the room knew it just before the reply, `former` is `{path: (channel, when)}` of names a
+    channel had until then.
+
+    A reply is written after its moves: one paused in between can come after other replies that tell of the folder at its new
+    place, or of a new folder with a retired one's name. What those told stays."""
+
+    def __init__(self, design: Any, before: dict, former: Optional[dict] = None) -> None:
+        self.design, self.before = design if isinstance(design, dict) else {}, before
+        self.rows = [n for n in _entries(self.design.get("namespaces")) if isinstance(n, dict)]
+        self.whole = _moved_whole(self.design)
+        #: folders that moved by themselves, by channel: the chain moves only an empty one
+        moved = {n.get("channel"): n["path"] if _namespace_path(n.get("path")) else None for n in self.rows if n.get("moved")}
+        self.alone = {ch: p for ch, p in moved.items() if not (ch and before.get(p) == ch)}     # else it was known there already
+        retired = [r for r in _entries(self.design.get("retired")) if isinstance(r, dict)]
+        self.retired_paths = {r["path"] for r in retired if isinstance(r.get("path"), str)
+                              and not (r.get("channel") and before.get(r["path"]) not in (None, r["channel"]))}
+        self.retired = {r["channel"] for r in retired if r.get("channel")}
+        self.emptied = self.retired_paths | {p for p, ch in before.items() if ch and (ch in self.alone or ch in self.retired)}
+        #: {path a folder had before the room knew it at its new place: (that place, or None for one retired since, until when)}
+        self.old_names = {p: (moved.get(ch), until) for p, (ch, until) in (former or {}).items()
+                          if not before.get(p) and (ch in moved or ch in self.retired)}
+        self.inner = self._inner()
+        self.went = dict([(f["old_path"], f["path"]) for f in self.inner] + self.whole)
+        # a change on a channel the room has no path for: any folder it knows only by path may be the one
+        self.unplaced = {*self.alone, *(r.get("channel") for r in retired if not r.get("path"))} - set(before.values())
+        self._asked: dict = {}
+
+    def _inner(self) -> list:
+        """The folders the reply lists as gone along. One that what the room knows speaks against is left out."""
+        listed = [f for n in self.rows for f in _entries(n.get("folders")) if isinstance(f, dict)
+                  and _namespace_path(f.get("old_path")) and _namespace_path(f.get("path"))]
+        if not listed:
+            return []
+        where = {ch: p for p, ch in self.before.items() if ch}
+        undone = self.design.get("status") == "undone"
+        said = {*(n.get("channel") for n in self.rows), *self.retired, *(f.get(k) for f in listed for k in ("old_channel", "channel"))}
+
+        def fits(f: dict) -> bool:
+            was, there = self.before.get(f["old_path"]), self.before.get(f["path"])
+            if was and was != f.get("old_channel") and f.get("old_channel") in where:
+                return False                    # its old channel is another folder
+            if undone:                          # `path` is where it is now, the newer word; but not a name another folder has
+                return not there or there == f.get("channel") or there in said
+            known = where.get(f.get("channel"))
+            return known in (None, f["path"]) or _follow(known, self.whole) != known
+        return [f for f in listed if fits(f)]
+
+    def after(self, path: Any, *, said: Any = None, book: bool = False) -> Optional[str]:
+        """Where the folder at `path` is after the reply, or None when it is no more, or the reply does not say. What the reply
+        says of a folder's own channel comes before the way to it: one that left by itself, or was retired, did not go along
+        with the one above it. `book`: the path is where a book was; a folder that moved by itself or was retired was empty,
+        so the book is somewhere else. `said`: when it was said to be at `path`; after a folder gave up a name, that name is
+        another folder's."""
+        if not isinstance(path, str) or not (self.went or self.alone or self.retired or self.retired_paths or self.old_names):
+            return path
+        key = (path, book, said if self.old_names else None)
+        if key not in self._asked:
+            self._asked[key] = self._after(path, book, said)
+        return self._asked[key]
+
+    def _after(self, path: str, book: bool, said: Any) -> Optional[str]:
+        at, sure = path, True
+        while at:
+            if at in self.went:
+                return self.went[at] + path[len(at):] if sure or book or not self.unplaced else None
+            ch = self.before.get(at)
+            if at in self.retired_paths or (ch and ch in self.retired):
+                return None
+            if ch and ch in self.alone:
+                return self.alone[ch] if at == path and not book else None
+            if at in self.old_names and not _later(said, self.old_names[at][1]):
+                return self.old_names[at][0] if at == path and not book else None
+            sure = sure and bool(ch)
+            at = at.rpartition("/")[0]
+        return path
+
+
 def _follow(path: Any, went: list) -> Any:
     """Where a path is after one reply's moves: under the new path of the nearest folder that moved, else as it was."""
     for old, new in went if isinstance(path, str) else ():
@@ -840,14 +919,23 @@ class BookService:
         # THE NAMESPACE A BOOK WAS TOLD IT SITS IN: an ask or a reply that named it, else (for a project's book)
         # the namespace the whoami records for its project — a project's repo and volume sit directly in it,
         # whether the project is a manifest there or (N2) the namespace itself
-        book_ns = self._learned_book_namespaces(archive)
         replies = self._replies_in_order(archive)
+        steps = self._folder_names(archive, replies=replies)[2]
+        book_ns, nowhere = self._book_places(archive, replies, steps)
         for slot in projects:
-            for row in replies if slot.get("namespace") else ():    # a whoami from before a folder moved says its old path
-                if not _later(whoami_at, row.get("at")):
-                    slot["namespace"] = _follow(slot["namespace"], _moved_whole(row.get("design")))
+            for row, step in zip(replies, steps):                   # a whoami from before a folder moved says its old path
+                if slot.get("namespace") and not _later(whoami_at, row.get("at")):
+                    slot["namespace"] = step.after(slot["namespace"], said=whoami_at)
+            if not slot.get("namespace"):
+                slot.pop("namespace", None)                         # its folder is no more, or nothing says where it went
             for b in slot["books"]:
-                ns = book_ns.get(b["uuid"]) or slot.get("namespace")
+                ns = book_ns.get(b["uuid"])
+                # a book that left for somewhere the room was not told of is not in its project's folder either, unless the
+                # whoami is newer than that
+                if not ns and b["uuid"] in nowhere and not _later(whoami_at, nowhere[b["uuid"]]):
+                    b["unplaced"] = True
+                    continue
+                ns = ns or slot.get("namespace")
                 if ns:
                     b["namespace"] = ns
         # A BOOK IN A NAMESPACE WITH NO PROJECT is a normal book (D7: every book has one namespace, a project is
@@ -901,7 +989,7 @@ class BookService:
                 _p["project_uuid"] = _puuid(_p.get("project_id") or "") if _p.get("project_id") else None
             except Exception:  # noqa: BLE001 — decoration; never cost the holdings
                 _p["project_uuid"] = None
-        known, unnamed = self._folder_names(archive, projects, whoami_at)
+        known, unnamed, _steps, strayed = self._folder_names(archive, projects, whoami_at)
         return {"projects": projects, "offered": offered, "whoami_stamp": whoami_stamp,
                 "in_namespace": [{"namespace": k, "books": sorted(v, key=lambda r: str(r.get("label") or ""))}
                                  for k, v in sorted(in_namespace.items())],
@@ -912,6 +1000,8 @@ class BookService:
                 "namespaces": known,
                 # folders this room could name before they moved along with another, and cannot now
                 "unnamed": unnamed,
+                # folders that left the one they were in, by channel: a name for the chain's own placing, never a place
+                "strayed": strayed,
                 "book_detail": detail,
                 # keys that came sealed v1 to a born-native identity, whichever caller collected them
                 "v1_for_born_native": self.v1_grants(archive),
@@ -1073,6 +1163,12 @@ class BookService:
         book in (`namespace:` beside `book_uuid:` / `code_book_uuid:` …), else this identity's own ask that named
         one (`create_book` / `new_project` with `params.namespace`), matched to the reply by `request_uuid`. A
         reply is the custodian's word and wins over the ask."""
+        replies = self._replies_in_order(archive)
+        return self._book_places(archive, replies, self._folder_names(archive, replies=replies)[2])[0]
+
+    def _book_places(self, archive: str, replies: list, steps: list) -> tuple:
+        """`(_learned_book_namespaces, {book_uuid: when})`: the second holds the books that were told to be somewhere and are
+        there no more, and nothing says where they went."""
         out: dict = {}
         told: dict = {}                         # when each was said
         asked = {e["uuid"]: e.get("namespace") for e in self._filed_log(archive)
@@ -1093,21 +1189,36 @@ class BookService:
         # a design moves books that exist: its reply names each by channel, and the newest one says where it is. A folder that
         # moved with its contents took its books along: what was told of them before names its old path
         moved: dict = {}
-        for row in self._replies_in_order(archive):
+        put: dict = {}                          # when each was put there
+        nowhere: dict = {}
+        left: dict = {}                         # {channel: when} of a moved book that then was not where it had been put
+        for row, step in zip(replies, steps):
             design, at = row.get("design"), str(row.get("at") or "")
             if not isinstance(design, dict):
                 continue
-            went = _moved_whole(design)
-            for b in [b for b in out if went and not _later(told[b], at)]:     # told after the move: it means a new folder there
-                out[b] = _follow(out[b], went)
-            moved = {ch: _follow(ns, went) for ch, ns in moved.items()}
-            moved.update(design.get("moved_books") if isinstance(design.get("moved_books"), dict) else {})
+            for b, ns in out.items():
+                if ns and not _later(told[b], at):                  # told after the move: it means a new folder there
+                    out[b] = step.after(ns, said=told[b], book=True)
+                    if not out[b]:
+                        nowhere[b] = at
+            for ch, ns in moved.items():
+                if ns:
+                    moved[ch] = step.after(ns, said=put.get(ch), book=True)
+                    if not moved[ch]:
+                        left[ch] = at
+            here = design.get("moved_books") if isinstance(design.get("moved_books"), dict) else {}
+            moved.update(here)
+            put.update(dict.fromkeys(here, at))
         if moved:
             for uuid, info in (self.join._read(archive, "books.json") or {}).items():
-                ns = moved.get(str((info or {}).get("channel"))) if isinstance(info, dict) else None
-                if _namespace_path(ns):
-                    out[uuid] = ns
-        return out
+                ch = str((info or {}).get("channel")) if isinstance(info, dict) else None
+                if _namespace_path(moved.get(ch)):
+                    out[uuid] = moved[ch]
+                    nowhere.pop(uuid, None)
+                elif ch in moved and ch in left and not (uuid in told and _later(told[uuid], left[ch])):
+                    out[uuid] = None            # what was told of it before that is older still
+                    nowhere[uuid] = left[ch]
+        return {b: ns for b, ns in out.items() if ns}, nowhere
 
     def _replies_in_order(self, archive: str) -> list:
         """The custodian's replies, oldest first: a later one is the truth about a folder an earlier one made. Of a design's
@@ -1133,14 +1244,18 @@ class BookService:
         made (`_learned_book_namespaces`)."""
         return self._folder_names(archive, projects, whoami_at)[0]
 
-    def _folder_names(self, archive: str, projects: Optional[list] = None, whoami_at: Any = None) -> tuple:
-        """`(the known namespaces, the UNNAMED ones)`. Unnamed: a folder this room could name, that went along with one that
+    def _folder_names(self, archive: str, projects: Optional[list] = None, whoami_at: Any = None, *,
+                      replies: Optional[list] = None) -> tuple:
+        """`(the known namespaces, the UNNAMED ones, the `_Moves` of each reply, the STRAYED ones)`. Strayed: `{channel: path}`
+        of a folder that left the one it was in, and no record says where to: only the chain can place it. Unnamed: a folder this room could name, that went along with one that
         moved, in a reply that did not say what it is now: `{path, top, was}`. Its `path` is the room's own word for it
         (`/team/lab/(was deep)`), never a name: the custodian has to say that."""
         found: dict = {}
         lost: dict = {}                         # {where it would be if it kept its name: {was, channel, top}}
         gone: dict = {}                         # {path a folder was retired or moved from: when}, until it is made again
         left: dict = {}                         # {path a folder left with its contents: when}: what was under it went too
+        former: dict = {}                       # {path a channel was known at before it was told to be elsewhere: (channel, when)}
+        strayed: dict = {}
 
         def number(channel):
             return channel if isinstance(channel, int) and not isinstance(channel, bool) and channel > 0 else None
@@ -1148,9 +1263,11 @@ class BookService:
         def forget(channel, path=None):
             """No folder of this channel is known by its name any more, nor (a retirement) one at `path` with no channel."""
             ch = number(channel)
+            strayed.pop(ch, None)
             for p in [p for p, s in found.items() if (ch and s["channel"] == ch) or (p == path and not (ch and s["channel"]))]:
                 del found[p]
-            for p in [p for p, s in lost.items() if (ch and s["channel"] == ch) or path in (p, s["was"], s["top"])]:
+            for p in [p for p, s in lost.items() if (ch and s["channel"] == ch) or path in (p, s["top"])
+                      or (path == s["was"] and not (ch and s["channel"]))]:
                 del lost[p]
 
         def add(path, channel, via):
@@ -1159,6 +1276,7 @@ class BookService:
             ch = number(channel)
             gone.pop(path, None)
             left.pop(path, None)
+            strayed.pop(ch, None)
             for p in [p for p, s in lost.items() if p == path or (ch and s["channel"] == ch)]:
                 del lost[p]
             if ch is not None and path in found and found[path]["channel"] not in (None, ch):
@@ -1166,19 +1284,20 @@ class BookService:
             if ch is not None:
                 for p in [p for p, s in found.items() if s["channel"] == ch and p != path]:
                     del found[p]                # moved: one channel has one name, and an older whoami may say the old one
-                    gone[p] = at
+                    gone[p], former[p] = at, (ch, at)
             slot = found.setdefault(path, {"path": path, "channel": None, "via": via})
             if ch is not None and slot["channel"] is None:
                 slot.update(channel=ch, via=via)
 
-        at = None
-        for row in self._replies_in_order(archive):     # a rejected one names a namespace that was never made
+        at, steps = None, []
+        for row in self._replies_in_order(archive) if replies is None else replies:     # a rejected one names what was never made
             ns, at = row.get("namespace"), row.get("at")
+            step = _Moves(row.get("design"), {p: s["channel"] for p, s in found.items()} if isinstance(row.get("design"), dict) else {}, former)
+            steps.append(step)
             if isinstance(ns, dict):
                 add(ns.get("path"), ns.get("channel"), "a reply from your custodian")
             if isinstance(row.get("design"), dict):     # one design, many folders; retirements come last in it
-                went = _moved_whole(row["design"])
-                order = [old for old, _new in went]
+                order = [old for old, _new in step.whole]
                 for made in sorted((m for m in _entries(row["design"].get("namespaces")) if isinstance(m, dict)),
                                    key=lambda m: order.index(m["old_path"]) if m.get("old_path") in order else len(order)):
                     old, new = made.get("old_path"), made.get("path")
@@ -1188,12 +1307,23 @@ class BookService:
                             lost[_follow(p, [(old, new)])] = {**s, "top": new}
                         forget(made.get("old_channel"), old)
                         for p in [p for p in found if p.startswith(old + "/")]:
-                            lost[_follow(p, [(old, new)])] = {"was": p, "channel": found.pop(p)["channel"], "top": new, "at": at}
+                            lost[_follow(p, [(old, new)])] = {"was": p, "channel": found.pop(p)["channel"], "top": new, "at": at, "step": step}
                         left[old] = at
                     add(new, made.get("channel"), "a reply from your custodian")
-                    for f in _entries(made.get("folders")) if old in order else ():      # what went along, by its new name
-                        if isinstance(f, dict):
-                            add(f.get("path"), f.get("channel"), "a reply from your custodian")
+                for f in step.inner:                         # what went along, by its new name
+                    forget(f.get("old_channel"), f["old_path"])
+                    add(f["path"], f.get("channel"), "a reply from your custodian")
+                # one that moved by itself or was retired was empty: what this room knew in it had left, and nothing says where to
+                def emptied(path):
+                    return any(path.startswith(old + "/") for old in step.emptied)
+                for p in [p for p, s in lost.items() if emptied(p) or (s.get("step") is step and emptied(s["was"]))]:
+                    s = lost.pop(p)
+                    if s.get("step") is step and s["channel"]:      # so it did not go along with the one above it either
+                        strayed[s["channel"]] = s["was"]
+                for p in [p for p, s in found.items() if step.before.get(p, 0) == s["channel"] and emptied(p)]:
+                    ch = found.pop(p)["channel"]
+                    if ch:
+                        strayed[ch] = p
                 for r in _entries(row["design"].get("retired")):
                     if isinstance(r, dict):
                         forget(r.get("channel"), r.get("path"))
@@ -1215,7 +1345,7 @@ class BookService:
                 up = up.rpartition("/")[0]
             unnamed.append({"top": s["top"], "was": s["was"], "carried": p,
                             "path": up + "".join(f"/(was {seg})" for seg in p[len(up):].split("/") if seg)})
-        return sorted(found.values(), key=lambda n: n["path"]), unnamed
+        return sorted(found.values(), key=lambda n: n["path"]), unnamed, steps, strayed
 
     def namespace_reader(self, archive: str):
         """`(reader, None)` — something with `supports_namespaces()` and `namespace_ancestors(channel)` that reads
