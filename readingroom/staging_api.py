@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .session import JoinError
-from .staging import CHUNK_THRESHOLD, GROUP_MAX, PLAIN_FILE_MAX, StagingService, UnlinkedItems, WaitingTargets, record_dest
+from .staging import NoFee, CHUNK_THRESHOLD, GROUP_MAX, PLAIN_FILE_MAX, StagingService, UnlinkedItems, WaitingTargets, record_dest
 
 #: Uploads larger than this are streamed to disk and sealed from there (never read into memory).
 STREAM_THRESHOLD = CHUNK_THRESHOLD
@@ -293,7 +293,7 @@ def mount_staging(app: FastAPI, svc: StagingService) -> None:
                                expect_paths.split("\n") if expect_paths.strip() else None,
                                expect_identity=identity or None,
                                confirm_unlinked=[p for p in confirm_unlinked.split("\n") if p.strip()] or None)
-        except (UnlinkedItems, WaitingTargets) as e:     # `needs: confirm_unlinked` / `needs: waiting_targets`
+        except (UnlinkedItems, WaitingTargets, NoFee) as e:      # `needs: confirm_unlinked` / `waiting_targets`; `reason: chain_fee`
             return JSONResponse(status_code=409, content=e.payload())
         except JoinError as e:
             return _err(e)

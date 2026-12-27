@@ -281,6 +281,11 @@ def mount_app_bridge(app: FastAPI, bridge: AppBridge) -> None:
             return _refuse(409, str(e))
         return {"records": got.get("records") or {}, "errors": got.get("errors") or {}}
 
+    def _note(archive: str, book: str, **served) -> None:
+        making = getattr(app.state, "making", None)
+        if making is not None:
+            making.note_served(archive, book, **served)          # what a project's check compares with (making.py)
+
     @app.get(v1 + "/archives/{archive}/books/{book}/object")
     def stored_object(archive: str, book: str, request: Request, kuri: str = ""):
         g = bridge.gate(request, archive, book)
@@ -292,6 +297,8 @@ def mount_app_bridge(app: FastAPI, bridge: AppBridge) -> None:
             data, unsealed = bridge.browse.stored_object(archive, book, kuri)
         except JoinError as e:
             return _refuse(409, str(e))
+        if unsealed and data[:1] not in (b"{", b"["):          # a record or a folder list is not a file somebody made
+            _note(archive, book, data=data, path=kuri)
         # `X-Mnem-Unsealed: 0` says the bytes are as stored: a cleartext folder or commit, OR a sealed object this
         # identity's key does not open. The app tells those apart; the room does not guess.
         return Response(content=data, media_type="application/octet-stream",
@@ -315,6 +322,7 @@ def mount_app_bridge(app: FastAPI, bridge: AppBridge) -> None:
                 return _refuse(400, "path or kuri is required")
         except JoinError as e:
             return _refuse(409, str(e))
+        _note(archive, book, kuri=kuri, path=path, data=data)
         headers = {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
         size = data.size if isinstance(data, ChunkedMedia) else len(data)
         rng = parse_range(request.headers.get("range"), size)

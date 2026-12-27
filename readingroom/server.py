@@ -563,6 +563,13 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                    lambda: person_writes_anywhere(archive, h),
                    where="home"))
     mount_mnembyte_offer(app, cfg.resolved_data_dir, cfg.mnembyte_url)
+    # CONNECT TO MNEMBYTE (docs/connect-protocol.md): a key of this room's own, let into the person's home by its code
+    from .mnembyte_connect import MnembyteConnect
+    from .mnembyte_connect_api import mount_mnembyte_connect
+    from .mnembyte_home import Opener, connect_chain
+    app.state.mnembyte_connect = MnembyteConnect(join_svc, cfg.resolved_data_dir, cfg.mnembyte_url,
+                                                 opener=Opener(join_svc, chain=(cfg.extra or {}).get("home_chain") or connect_chain))
+    mount_mnembyte_connect(app, app.state.mnembyte_connect)
     # THE BALANCE WATCH (readingroom/topup.py): reads only; the person's yes files the top_up through the route above
     from .topup import TopUpService
     from .topup_api import mount_topup
@@ -778,6 +785,10 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .share_links_api import mount_share_links
     mount_share_links(app, ShareLinkService(staging_svc, app.state.media_lists, browse_svc, metarium_svc,
                                             history_svc, book_svc))
+    # THE MAKING RECORD (docs/making-record.md): what a project used, written down as it is used
+    from .making import MakingService
+    from .making_api import mount_making
+    mount_making(app, MakingService(cfg.resolved_data_dir, app.state.share_links, drafts_svc._off_limits))
     # FEEDS AND STORES FOR VISITORS (§11h): GET-only pages over T6 listings and T9 prices; the publish choice stages
     from .feeds import PublishChoiceService, VisitorService
     from .feeds_api import mount_feeds
@@ -917,6 +928,14 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .target import TargetService
     from .target_api import mount_targets
     mount_targets(app, TargetService(book_svc, namespaces=ns_svc))
+    # SET UP MY MNEMBYTE HOME (docs/mnembyte-setup.md): the same wizard, over what is really so in the person's home
+    if this_agent is None:
+        from .mnembyte_setup import MnembyteSetup
+        from .mnembyte_setup_api import mount_mnembyte_setup
+        app.state.mnembyte_setup = MnembyteSetup(app.state.mnembyte_connect, book_svc, staging_svc, app.state.market,
+                                                 app.state.media_lists, app.state.targets, cfg.resolved_data_dir,
+                                                 making=lambda: getattr(app.state, "making", None))
+        mount_mnembyte_setup(app, app.state.mnembyte_setup)
 
     return app
 

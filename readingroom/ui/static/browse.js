@@ -294,17 +294,27 @@
   // mnemdrive's threat scan files a record beside each file a link brought in, at /.scans/<the file's path>. A tile
   // is badged only when the check has something to say: the file was too big to scan whole ("partly scanned"), or
   // a writer RELEASED it after the scan held it. A clean scan says nothing; a held file is not in the book at all
-  // (the Share sheet lists those). One listing read and one batch of records per folder; a failure badges nothing.
+  // (the Share sheet lists those). The records' folder is read page after page (`restOfFolder`), then one batch of records;
+  // a page that fails ends the list there.
   var SCAN_ROOT = '/.scans';
+  // the rest of a folder from `cursor` on, after what was `seen` of it
+  function restOfFolder(at, cursor, seen) {
+    return api(base + '/list?folder=' + encodeURIComponent(at) + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')).then(function (r) {
+      if (!r.ok) return seen;                     // what was read already still counts (a scan's warning, a row to pick)
+      seen = seen.concat(r.j.entries || []);
+      var next = r.j.next_cursor;
+      return next && next !== cursor ? restOfFolder(at, next, seen) : seen;
+    });
+  }
   function scanBadges(entries, at) {
     var f = norm(at);
     if (f === SCAN_ROOT || f.indexOf(SCAN_ROOT + '/') === 0 || f.indexOf('/.') === 0) return;
     var files = entries.filter(function (e) { return !e.is_folder && !e.staged && e.kuri; });
     if (!files.length) return;
-    api(base + '/list?folder=' + encodeURIComponent(SCAN_ROOT + (f === '/' ? '/' : f + '/'))).then(function (r) {
-      if (!r.ok || norm(folder) !== f) return;
+    restOfFolder(SCAN_ROOT + (f === '/' ? '/' : f + '/'), null, []).then(function (scans) {
+      if (norm(folder) !== f) return;
       var byName = {};
-      (r.j.entries || []).forEach(function (s) { if (!s.is_folder && s.kuri) byName[baseName(s.path)] = s.kuri; });
+      scans.forEach(function (s) { if (!s.is_folder && s.kuri) byName[baseName(s.path)] = s.kuri; });
       var want = files.filter(function (e) { return byName[baseName(e.path)]; });
       if (!want.length) return;
       var fd = new FormData(); fd.append('kuris', want.map(function (e) { return byName[baseName(e.path)]; }).join('\n'));
@@ -948,7 +958,12 @@
     var box = $('link-picker'); box.textContent = '';
     var reading = el('div', 'link-row disabled'); reading.appendChild(window.busy.node('reading…'));
     box.appendChild(reading);
-    api(base + '/list?folder=' + encodeURIComponent(link.folder)).then(function (r) {
+    var at = link.folder;
+    api(base + '/list?folder=' + encodeURIComponent(at)).then(function (r) {
+      if (!r.ok || !r.j.next_cursor) return r;
+      return restOfFolder(at, r.j.next_cursor, r.j.entries || []).then(function (all) { return { ok: true, j: { entries: all } }; });
+    }).then(function (r) {
+      if (link.folder !== at) return;             // another folder was opened while this one was read
       box.textContent = '';
       if (!r.ok) { box.appendChild(el('div', 'link-row disabled', r.j.error || 'could not list this folder')); return; }
       var entries = (r.j.entries || []).filter(function (e) { var p = norm(e.path); return p !== '/' && p !== norm(link.folder); });
@@ -965,6 +980,7 @@
         var isRec = !e.is_folder && kindOf(e) === 'record';
         var chosenPath = link.object && link.object.path;
         var row = el('div', 'link-row' + (e.is_folder ? ' folder' : isRec ? '' : ' disabled') + (chosenPath === norm(e.path) ? ' on' : ''));
+        row.dataset.path = norm(e.path);
         row.appendChild(el('span', 'sq'));
         row.appendChild(el('span', 'link-row-name', baseName(e.path) + (e.is_folder ? '/' : '')));
         if (e.staged) row.appendChild(el('span', 'chip pending', 'pending'));
@@ -990,7 +1006,10 @@
     window.busy.wrap(null, api(base + '/graph/candidate?path=' + encodeURIComponent(path) + withKuri(kuri)),
                      { label: 'reading that record…', note: 'link-note' }).then(function (r) {
       if (!r.ok) { linkError(r.j.error || 'could not read that record'); return; }
-      link.object = r.j; renderLinkEnds(); linkBrowse(link.folder);
+      link.object = r.j; renderLinkEnds();
+      $('link-picker').querySelectorAll('.link-row').forEach(function (row) {      // marked in place: the folder is not read again
+        row.classList.toggle('on', row.dataset.path === norm(r.j.path));
+      });
     });
   }
 

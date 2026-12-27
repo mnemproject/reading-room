@@ -54,6 +54,24 @@ def _persons_click(request: Request, body: dict) -> bool:
             and getattr(request.state, "room_processor", None) is None)
 
 
+async def body_of(request: Request) -> Optional[dict]:
+    """The JSON object that was sent ({} for nothing), or None."""
+    raw = await request.body()
+    try:
+        b = {} if not raw else json.loads(raw) if len(raw) <= _MAX_BODY else None
+    except (ValueError, RecursionError):
+        b = None
+    return b if isinstance(b, dict) else None
+
+
+def chat_act(svc: WizardService, act: str, at: tuple, b: dict) -> dict:
+    """One of the chat's acts (`CHAT`) on `at`: archive, run, conversation."""
+    return {"claim": lambda: svc.claim(*at, b.get("session")),
+            "alive": lambda: svc.alive(*at, b.get("claim")),
+            "release": lambda: svc.release(*at, b.get("claim")),
+            "done": lambda: svc.done(*at, b.get("claim"), b.get("outcome"), b.get("links"))}[act]()
+
+
 def mount_wizards(app: FastAPI, svc: WizardService) -> None:
     def answer(fn: Callable[[], Any]) -> Any:
         try:
@@ -89,18 +107,16 @@ def mount_wizards(app: FastAPI, svc: WizardService) -> None:
     async def act_on(archive: str, run: str, conversation: str, act: str, request: Request):
         if act not in PERSON and act not in CHAT:
             return JSONResponse(status_code=404, content={"error": "no such action"})
-        raw = await request.body()
-        try:
-            b = {} if not raw else json.loads(raw) if len(raw) <= _MAX_BODY else None
-        except (ValueError, RecursionError):
-            b = None
-        if not isinstance(b, dict):
+        b = await body_of(request)
+        if b is None:
             return JSONResponse(status_code=400, content={"error": "send a JSON object"})
         if act in PERSON and not _persons_click(request, b):
             return JSONResponse(status_code=403, content={
                 "error": f"only the person may do this, with a click on the room's page /wizards/{archive}. "
                          "A chat never does it for them"})
         at = (archive, run, conversation)
+        if act in CHAT:
+            return await run_in_threadpool(answer, lambda: chat_act(svc, act, at, b))
         if act == "edit" and "prompt" not in b:
             return JSONResponse(status_code=400, content={"error": "send the prompt (null goes back to the original)"})
         do = {
@@ -109,9 +125,5 @@ def mount_wizards(app: FastAPI, svc: WizardService) -> None:
             "skip": lambda: svc.skip(*at),
             "reopen": lambda: svc.reopen(*at),
             "take-back": lambda: svc.take_back(*at),
-            "claim": lambda: svc.claim(*at, b.get("session")),
-            "alive": lambda: svc.alive(*at, b.get("claim")),
-            "release": lambda: svc.release(*at, b.get("claim")),
-            "done": lambda: svc.done(*at, b.get("claim"), b.get("outcome"), b.get("links")),
         }[act]
         return await run_in_threadpool(answer, do)

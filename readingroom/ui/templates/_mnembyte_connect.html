@@ -1,0 +1,45 @@
+{# The connect form and its state, on its own page and as the first step of "Set up my mnembyte home". `here`: where it posts. #}
+{% set unclaimed = now and now.home and not now.home.claimed %}
+{% if review %}
+<h2>{{ t('review_title') }}</h2>
+<p>{{ t('review_site') }}<br><strong class="mono" id="mc-site">{{ review.site }}</strong></p>
+<p>{{ t('review_name') }}<br><strong id="mc-name">{{ review.name }}</strong></p>
+<p class="note">{{ t('review_sends') }}</p>
+<form method="post" action="{{ here }}/send">
+  <input type="hidden" name="token" value="{{ review.token }}">
+  <button type="submit" class="primary">{{ t('send') }}</button> <a href="{{ back_to }}">{{ t('back') }}</a>
+</form>
+{% elif site %}
+<p>{{ t('site') }}<br><strong class="mono" id="mc-site">{{ site }}</strong></p>
+{% if now %}
+<h2>{{ now.name }}</h2>
+<p id="mc-state" data-state="{{ now.state }}">{{ states[now.state] }}</p>
+{% if now.check and now.state != 'forgotten' %}<p>{{ t('check') }}: <strong class="mono" id="mc-check">{{ now.check }}</strong><br><span class="note">{{ t('check_note') }}</span></p>{% endif %}
+{% if live %}
+<p>{{ t('home') }} <strong id="mc-home">{{ now.home.name }}</strong>{% if unclaimed %}<br><span class="note" id="mc-not-claimed">{{ t('not_claimed') }}</span>{% endif %}</p>
+{% if now.channels %}<p>{{ t('channels') }}: {{ now.channels|map(attribute='name')|join(', ') }}</p>{% endif %}
+<form method="post" action="{{ here }}/ask"><button type="submit">{{ t('ask') }}</button></form>
+{% if now.state == 'connected' and here == back_to and not can_open %}
+<p id="mc-no-open">{{ no_open }}</p>
+{% elif now.state == 'connected' and here == back_to %}
+<form method="post" action="{{ here }}/open">
+  <p>{{ t('is_mine_not_claimed' if unclaimed else 'is_mine', home=now.home.name) }}</p>
+  <input type="hidden" name="home" value="{{ now.home.id }}">
+  <button type="submit" class="primary">{{ t('open') }}</button>
+</form>
+{% endif %}
+<h2>{{ t('forget_title') }}</h2>
+<p class="note">{{ t('forget_note') }}</p>
+<form method="post" action="{{ here }}/forget"><button type="submit">{{ t('forget') }}</button></form>
+{% endif %}
+{% endif %}
+{% if not live %}
+{% if now %}<h2>{{ t('again') }}</h2>{% endif %}
+<p>{{ t('how') }}</p>
+<form method="post" action="{{ here }}/review" autocomplete="off">
+  <p><label for="mc-code">{{ t('code') }}</label><br><input id="mc-code" name="code" class="mono" required maxlength="40" autocapitalize="none" spellcheck="false" placeholder="k7qm-2x9d-r4tw"></p>
+  <p><label for="mc-given">{{ t('name') }}</label><br><input id="mc-given" name="name" required maxlength="40" value="{{ given }}"><br><span class="note">{{ t('name_note') }}</span></p>
+  <button type="submit" class="primary">{{ t('next') }}</button>
+</form>
+{% endif %}
+{% endif %}

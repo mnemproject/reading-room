@@ -33,12 +33,17 @@
       var book = opt.book(); if (!book) return Promise.resolve([]);
       var key = book + '|' + folder;
       if (cache[key]) return Promise.resolve(cache[key]);
-      var url = '/api/archives/' + encodeURIComponent(opt.archive) + '/books/' + encodeURIComponent(book) + '/list?' +
-        new URLSearchParams({ folder: folder });
-      return fetch(url).then(function (r) { return r.ok ? r.json() : { entries: [] }; }).then(function (d) {
-        var kids = (d.entries || []).filter(function (e) { return e.is_folder && e.path !== folder; }).map(function (e) { return e.path; });
-        cache[key] = kids; return kids;
-      }).catch(function () { return []; });
+      var url = '/api/archives/' + encodeURIComponent(opt.archive) + '/books/' + encodeURIComponent(book) + '/list?', kids = [];
+      function page(cursor) {
+        return fetch(url + new URLSearchParams(cursor ? { folder: folder, cursor: cursor } : { folder: folder })).then(function (r) {
+          if (!r.ok) throw new Error('not listed');
+          return r.json();
+        }).then(function (d) {
+          (d.entries || []).forEach(function (e) { if (e.is_folder && e.path !== folder) kids.push(e.path); });
+          return d.next_cursor && d.next_cursor !== cursor ? page(d.next_cursor) : (cache[key] = kids);
+        });
+      }
+      return page(null).catch(function () { return kids; });       // a part is shown, and asked for again next time
     }
     // lists that exist only as names so far: made here, or aimed at by planned crossings
     function pending() {

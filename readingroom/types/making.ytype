@@ -1,0 +1,249 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "making",
+  "label": "Making record",
+  "description": "What went into one project, written down while it was made (docs/making-record.md). One entry per work: which work and exact version, whose it is, under which license, what the license check answered at that moment, whether the work is IN the project or the project was MADE WITH it, and what for. An entry is never erased: a correction is kept beside what it corrected. It says what was declared and when; it is not proof that nothing else was used. Works that were only looked at are never in it. Kept in the maker's own private book at /making/YYYY/MM/DD/<HHMM>-<slug>-<6hex>.yobj. Book-local first; a YIP to yettagam once the shape has held.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "making_id",
+      "title",
+      "started_at",
+      "saved_at",
+      "for_sale",
+      "uses"
+    ],
+    "properties": {
+      "making_id": {
+        "type": "string",
+        "pattern": "^[0-9]{8}-[0-9]{4}-[0-9a-f]{6}$"
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+      },
+      "started_at": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "saved_at": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "for_sale": {
+        "type": "boolean",
+        "description": "Whether the maker meant to sell the result when this was saved."
+      },
+      "uses": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "id",
+            "kind",
+            "for",
+            "at",
+            "work"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "in",
+                "with"
+              ],
+              "description": "in: it is part of the project. with: a tool or skill the project was made with."
+            },
+            "for": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "how": {
+              "type": "string",
+              "enum": [
+                "copied",
+                "declared",
+                "outside"
+              ],
+              "description": "copied: the room checked the license and copied it. declared: it was already in the project when it was listed. outside: it is not in any book this room reads, so nothing about it was checked."
+            },
+            "removed": {
+              "type": "boolean",
+              "description": "Taken off the list later; the reason is in corrections."
+            },
+            "work": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "uri": {
+                  "type": "string"
+                },
+                "ytype": {
+                  "type": "string"
+                },
+                "creator": {
+                  "type": "string"
+                },
+                "owner": {
+                  "type": "string",
+                  "description": "SS58 address of who filed the original (the verified signer)."
+                },
+                "content_hash": {
+                  "type": "string"
+                },
+                "commit": {
+                  "type": "string",
+                  "description": "The commit that wrote the original's record, when known."
+                },
+                "url": {
+                  "type": "string"
+                }
+              }
+            },
+            "license": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "uri": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "preset": {
+                  "type": "string"
+                },
+                "attribution": {
+                  "type": "string"
+                }
+              }
+            },
+            "rights": {
+              "type": "object",
+              "description": "What the license check answered at `at`, for each right. `by: stated` means the maker said the work is their own.",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "allowed",
+                  "reason"
+                ],
+                "properties": {
+                  "allowed": {
+                    "type": "boolean"
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "type": "string"
+                  },
+                  "size": {
+                    "type": "integer"
+                  },
+                  "kuri": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "corrections": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "at",
+                  "why"
+                ],
+                "properties": {
+                  "at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "why": {
+                    "type": "string"
+                  },
+                  "was": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "set_aside": {
+        "type": "array",
+        "description": "One entry per file that matched a work which was opened, and that the maker said is not a use of it. Neither the file nor the work is named.",
+        "items": {
+          "type": "object",
+          "required": [
+            "why",
+            "at"
+          ],
+          "properties": {
+            "why": {
+              "type": "string"
+            },
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        }
+      },
+      "not_compared": {
+        "type": "object",
+        "description": "Present when the comparison before saving was incomplete, with the maker's reason for saving anyway.",
+        "properties": {
+          "works": {
+            "type": "integer"
+          },
+          "places": {
+            "type": "integer"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "why": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

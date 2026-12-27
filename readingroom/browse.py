@@ -35,7 +35,9 @@ def _media_by_kuri(kl, kuri: str) -> Union[bytes, ChunkedMedia]:
     try:
         return kl.read_kuri(kuri)
     except chunked.ChunkedBlobError as e:
-        return ChunkedMedia(kl._archiver(), e.manifest, kl.origin.channel_id, kl.key)
+        media = ChunkedMedia(kl._archiver(), e.manifest, kl.origin.channel_id, kl.key)
+        media.manifest_kuri = kuri            # which file this is, for the making record (making.py)
+        return media
 
 
 class BrowseService:
@@ -58,6 +60,22 @@ class BrowseService:
         if r.status_code != 200:
             raise JoinError(f"the index refused the listing ({r.status_code}): {r.text[:200]}")
         return r.json()
+
+    def list_all(self, archive: str, book: str, folder: str, limit: int = 500) -> list:
+        """Every entry of a folder, page after page. For a caller that takes the listing as the whole folder: delivered
+        keys and messages lie in up to 256 shard folders a level, and one page is fewer. A page that fails fails it all,
+        so a part is never taken for the whole."""
+        out: list = []
+        cursor, seen = None, set()
+        while True:
+            page = self.list_folder(archive, book, folder, cursor=cursor, limit=limit)
+            out.extend(page.get("entries") or [])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return out
+            if cursor in seen:
+                raise JoinError(f"the index refused the listing of {folder}: it gave the same page twice")
+            seen.add(cursor)
 
     def read_record(self, archive: str, book: str, path: str, kuri: Optional[str] = None) -> dict:
         """The record at `path`. With `kuri` — the leaf's address the INDEX listing already handed the
@@ -91,8 +109,7 @@ class BrowseService:
         from content import navigate
         root = kl._origin_root()
         if not root:
-            from content.tree import NotInTree
-            raise NotInTree("origin book is empty (nothing anchored yet)")
+            raise navigate.NotInTree("origin book is empty (nothing anchored yet)")
         store = kl._proxy_store()
         return BrowseService._bytes_at_kuri(kl, navigate.resolve(store, root, path))
 
@@ -223,8 +240,7 @@ class BrowseService:
             addr = self.books.join.address(archive)
             if not pb or not addr:
                 return None
-            listing = self.list_folder(archive, pb["book"], "/principals", None)
-            for e in listing.get("entries") or []:
+            for e in self.list_all(archive, pb["book"], "/principals"):
                 path = e.get("path")
                 if e.get("is_folder") or not path or not str(path).endswith(".yobj"):
                     continue
@@ -251,7 +267,9 @@ class BrowseService:
         reads them), unwrap what is addressed to us, MERGE into the workspace keyring (never replace: a
         keyring that loses a key is a book lost forever), and record the book's coordinates if unknown.
 
-        Keys already held are skipped; a leaf that will not unwrap (sealed to another key, another
+        Keys already held are never replaced; a delivered key that DIFFERS from the held one is named in
+        `different_key` (`_check_held`), `unchecked` says that some are still to be compared, and `retry` that
+        something could not be read, so ask again later. A leaf that will not unwrap (sealed to another key, another
         principal's leaf) is reported by book, never raised — one bad leaf must not stop the others.
 
         `v1_for_born_native` names the collected books whose grant was sealed v1 (X25519 alone) although this
@@ -262,8 +280,9 @@ class BrowseService:
         (`BookService.record_granted`), because a held key is never collected again and the caller that happened to
         collect it (a key request's poll, the inbox processor) may have nobody to tell."""
         from content.keygrants import keyring_book_of, merge_grants, scheme_for, unwrap_content_key
-        from content.keyring import KeyRing, atomic_write_text
+        from content.keyring import atomic_write_text
 
+        from .books import ring_to_add_to
         from .pq_status import SCHEME_V2, own_grant_is_v1
 
         pb = self.books.principal_book(archive)
@@ -282,17 +301,21 @@ class BrowseService:
 
         # every `.yobj` under /keyring, flat or role-grouped (`/keyring/<role>/<aa>/<bb>/<project>/<book>.yobj`)
         leaves: list = []
+        kuris: dict = {}
+        unlisted = False
         stack = ["/keyring"]
         while stack:
             folder = stack.pop()
             try:
-                listing = self.list_folder(archive, pb["book"], folder, None)
+                entries = self.list_all(archive, pb["book"], folder)
             except JoinError:
                 if folder == "/keyring":
                     return {"collected": [], "skipped": sorted(held), "errors": {}, "v1_for_born_native": [],
+                            "different_key": self.books.different_keys(archive), "unchecked": False, "retry": True,
                             "note": "no /keyring folder in the principal book yet — nothing delivered"}
+                unlisted = True
                 continue
-            for e in listing.get("entries") or []:
+            for e in entries:
                 path = e.get("path")
                 if not path or path == folder:
                     continue
@@ -300,8 +323,11 @@ class BrowseService:
                     stack.append(path)
                 elif path.endswith(".yobj"):
                     leaves.append(path)
+                    kuris[path] = e.get("kuri")
 
         by_book: dict = {}
+        held_leaves: dict = {}
+        new_leaves: dict = {}
         errors: dict = {}
         kl, _ = self.books.worktree(archive, pb["book"])
         for path in leaves:
@@ -310,8 +336,10 @@ class BrowseService:
             except Exception:  # noqa: BLE001 — a leaf whose name is not a book uuid is not a grant
                 continue
             if book in held:
+                held_leaves.setdefault(book, []).append(path)
                 continue
             try:
+                new_leaves.setdefault(book, []).append(path)
                 by_book.setdefault(book, []).append(json.loads(self._leaf_bytes(kl, path)))
             except Exception as exc:  # noqa: BLE001
                 errors[book] = f"could not read {path}: {type(exc).__name__}: {exc}"
@@ -366,12 +394,29 @@ class BrowseService:
             # under the identity lock, as every keyring write (see `JoinService.register_keys`)
             with self.books.join._identity_lock(archive):
                 ring_path = self.books.join.keyring_path(archive)
-                ring = KeyRing.load(ring_path) if os.path.exists(ring_path) else KeyRing({})
+                ring = ring_to_add_to(ring_path)
                 for book, key in got.items():
-                    ring.set(book, key)
-                ring.save(ring_path)
-        if collected or filled:
-            atomic_write_text(coords_path, json.dumps(coords, indent=2), mode=0o600)
+                    # saved by somebody else since this pass began: theirs stays (never `has`, which a catch-all key
+                    # answers for any book)
+                    if book in ring.book_uuids():
+                        collected.remove(book)
+                        held_leaves[book] = new_leaves[book]
+                    else:
+                        ring.set(book, key)
+                v1_grants = [b for b in v1_grants if b in collected]
+                if collected:
+                    ring.save(ring_path)
+        if got or filled:
+            # read again under the lock: a reply opened meanwhile has saved its book's own name, and only what is
+            # missing there is added
+            with self.books.join._identity_lock(archive):
+                now = self.books.join._read(archive, "books.json") or {}
+                for book, info in coords.items():
+                    if book not in now:
+                        now[book] = info
+                    elif isinstance(info, dict) and isinstance(now[book], dict) and now[book].get("channel") is None:
+                        now[book]["channel"] = info.get("channel")
+                atomic_write_text(coords_path, json.dumps(now, indent=2), mode=0o600)
         if collected:
             # WHAT ARRIVED, AND WHEN — so the books list can say "new" until this identity opens it. In
             # the identity's own folder: a grant sealed to one identity is news to that identity only.
@@ -381,8 +426,65 @@ class BrowseService:
                 self.books.record_granted(archive, collected, v1=v1_grants)
             except (OSError, ValueError):
                 pass
+        different, unchecked, retry = [], False, True
+        try:
+            if not unlisted:                    # else a book would be judged on part of its leaves
+                unchecked, retry = self._check_held(archive, kl, held_leaves, kuris, enc_priv, enc_pub)
+        except Exception:  # noqa: BLE001 — a notice: losing it costs the notice, never the collection
+            pass
+        try:
+            different = self.books.different_keys(archive)
+        except Exception:  # noqa: BLE001 — as above
+            pass
         return {"collected": collected, "skipped": sorted(held), "errors": errors, "channels_filled": filled,
-                "v1_for_born_native": v1_grants}
+                "v1_for_born_native": v1_grants, "different_key": different, "unchecked": unchecked, "retry": retry}
+
+    #: held books whose delivered key one collection compares; the rest wait for the next one
+    CHECK_HELD_AT_MOST = 40
+
+    def _check_held(self, archive: str, kl, held_leaves: dict, kuris: dict, enc_priv: bytes, enc_pub: bytes) -> tuple:
+        """Does the key the archive delivers for a book ALREADY held match the held one? The held key stays either
+        way: which of the two opens the book is the custodian's to say. The delivered key is the one a fresh room
+        would collect (every leaf, merged). A book is read again only when its leaves or the keyring changed, and the
+        answer is remembered in `key-checks.json` without either key. A grant that does not open says nothing.
+        `(more books are waiting for the next pass, a grant could not be read)`."""
+        from content.keygrants import merge_grants, unwrap_content_key
+        from content.keyring import KeyRing
+
+        ring_path = self.books.join.keyring_path(archive)
+        if not held_leaves or not ring_path or not os.path.exists(ring_path):
+            return False, False
+        stamp, ring, old = os.stat(ring_path).st_mtime_ns, KeyRing.load(ring_path), self.books.key_checks(archive)
+        new, todo, retry = {}, [], False
+        for book, paths in held_leaves.items():
+            seen = {"leaves": sorted([p, kuris.get(p)] for p in paths), "ring": stamp}
+            was = old.get(book) if isinstance(old.get(book), dict) else None
+            if was is not None:
+                new[book] = was
+            same = was is not None and {k: was.get(k) for k in seen} == seen and all(k for _, k in seen["leaves"])
+            unread = same and was.get("unread") is True
+            if not same or unread:
+                todo.append((2 if unread else 1 if was else 0, book, paths, seen))
+        todo.sort(key=lambda t: t[:2])                  # no answer yet first, what would not read last time last
+        for _, book, paths, seen in todo[:self.CHECK_HELD_AT_MOST]:
+            differs = (new.get(book) or {}).get("differs") is True
+            try:
+                recs = [json.loads(self._bytes_at_kuri(kl, kuris[p]) if kuris.get(p) else self._leaf_bytes(kl, p))
+                        for p in paths]
+            except Exception:  # noqa: BLE001 — unread is not an answer: the last one stands, and it is asked again
+                new[book] = {**seen, "differs": differs, "unread": True}
+                retry = True
+                continue
+            try:
+                grants = merge_grants(recs, book)
+                differs = grants is not None and unwrap_content_key(grants, enc_priv, enc_pub) != ring.key_for(book)
+            except Exception:  # noqa: BLE001 — sealed to an earlier key, or to somebody else
+                differs = False
+            new[book] = {**seen, "differs": differs}
+        if new != old:
+            self.books.save_key_checks(archive, new)
+        waiting = todo[self.CHECK_HELD_AT_MOST:]
+        return any(t[0] < 2 for t in waiting), retry or bool(waiting)
 
     def read_bytes(self, archive: str, book: str, path: str) -> Tuple[Union[bytes, "ChunkedMedia"], str]:
         """The bytes at a tree path — and, for a RECORD that points at media by address, the media. Under

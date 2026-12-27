@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+{% block title %}{{ w('title') }}{% endblock %}
+{#- "Set up my mnembyte home" (mnembyte_setup_api.py). Every word is in mnembyte_setup_words.py; the connect form brings its own. -#}
+{% set f = facts %}
+{% set base = "/set-up-mnembyte" %}
+{% macro act(step, name, label, digest="") %}
+<form method="post" action="{{ base }}/step/{{ step }}/{{ name }}">{% if digest %}<input type="hidden" name="digest" value="{{ digest }}">{% endif %}<button type="submit">{{ label }}</button></form>
+{% endmacro %}
+{% macro look_in(path, label) %}
+<a href="/browse/{{ f.archive | urlencode }}/{{ f.place.book }}?folder={{ (path.rsplit('/', 1)[0] ~ '/') | urlencode }}&amp;select={{ path | urlencode }}&amp;open=1">{{ label }}</a>
+{% endmacro %}
+{% macro license_line() %}
+<p>{{ w('license_is', label=licenses[f.license.preset][0] if f.license.preset in licenses else f.license.label) }}{% if f.license.names %} {{ w('license_names', name=f.license.names) }}{% endif %}</p>
+{% endmacro %}
+{% macro goes_to() %}
+<p class="note">{{ w('target') }}</p>
+<div class="su-card">{% include "_target_card.html" %}</div>
+{% endmacro %}
+{% macro pick_place() %}
+<h3>{{ w('place') }}</h3>
+<p class="note">{{ w('place_note') }}</p>
+{% for p in f.places %}
+<form method="post" action="{{ base }}/place"><input type="hidden" name="book" value="{{ p.book }}">
+  <button type="submit" aria-label="{{ w('place_pick') }}: {{ p.name }}">{{ w('place_pick') }}</button> <strong>{{ p.name }}</strong></form>
+{% endfor %}
+<p class="note">{{ w('more_channels') }}</p>
+{% endmacro %}
+
+{% block content %}
+<h1>{{ w('title') }}</h1>
+<p class="sub">{{ w('lede') }}</p>
+{% if problem or setup_problem %}<p class="danger" role="alert" id="su-problem">{{ problem or setup_problem }}</p>{% endif %}
+{% if site and not run and not setup_problem %}
+<p class="note">{{ w('need') }}</p>
+<form method="post" action="{{ base }}/start"><button type="submit" class="primary">{{ w('start') }}</button></form>
+{% endif %}
+{% if notice %}<p class="danger" role="alert" id="su-notice">{{ notice }}</p>{% endif %}
+{% for word, text, book in behind %}<p id="su-{{ word | replace('_', '-') }}{% if book %}-{{ loop.index }}{% endif %}">{{ text }}{% if book %} <a href="/browse/{{ f.archive | urlencode }}/{{ book }}">{{ w('place_open') }}</a>{% endif %}</p>
+{% endfor %}
+{% if finished %}
+<section class="su-end"><h2>{{ w('all_done') }}</h2><p>{{ w('all_done_note') }}</p>
+{% if f.work %}<p>{{ look_in(f.work.path, w('saved_look')) }}</p>{% endif %}</section>
+{% endif %}
+{% if steps %}
+<ol class="su-steps">
+{% for s in steps %}
+{% set open = s.id == open_step %}
+{% set shown = 'unavailable' if s.id == 'look' and not f.can_open and s.state != 'done' else 'now' if open and s.state == 'offered' else ('waiting' if s.state == 'offered' else s.state) %}
+<li id="step-{{ s.id }}" data-state="{{ s.state }}"{% if open %} aria-current="step"{% endif %}>
+<details{% if open %} open{% endif %}>
+<summary><strong>{{ loop.index }}. {{ s.words.title }}</strong> <span class="chip{% if s.state == 'done' %} ok{% elif open %} accent{% endif %}">{{ w('state_' ~ shown) }}</span></summary>
+<dl><dt>{{ w('will') }}</dt><dd>{{ s.words.will }}</dd>
+<dt>{{ w('stays') }}</dt><dd>{{ s.words.stays }}</dd>
+<dt>{{ w('done_when') }}</dt><dd>{{ s.words.done }}</dd></dl>
+
+{% if s.id == 'look' and not f.can_open and s.state != 'done' %}<p id="su-no-open">{{ w('no_open_yet') }}</p>{% endif %}
+{#- what is there already -#}
+{% if s.id == 'connect' and s.state == 'done' and now %}
+<p>{{ w('connected', home=now.home.name, name=now.name) }}</p>
+<details><summary>{{ w('connection') }}</summary>{% if f.waits %}<p class="danger">{{ w('waits_here', n=f.waits) }}</p>{% endif %}{% include "_mnembyte_connect.html" %}</details>
+{% elif s.id == 'look' and s.state == 'done' and f.places %}
+<p>{{ w('places') }}</p>
+<ul>{% for p in f.places %}<li>{{ p.name }} · <a href="/browse/{{ f.archive | urlencode }}/{{ p.book }}">{{ w('place_open') }}</a></li>{% endfor %}</ul>
+{% elif s.id == 'channel' and f.channel %}
+<p>{{ w('channel_is', title=f.channel.record.title, medium=mediums.get(f.channel.record.medium, f.channel.record.medium)) }}</p>
+{% elif s.id == 'work' and f.work %}
+<p>{{ w('work_is', title=f.work.record.title) }} {{ look_in(f.work.path, w('place_open')) }}</p>
+{% elif s.id == 'license' and f.license %}
+{{ license_line() }}
+{% endif %}
+{% if s.result %}<p class="note">{% if s.result.session != 'you' %}{{ w('claude_wrote', session=s.result.session) }} {% endif %}{{ s.result.outcome }}</p>{% endif %}
+
+{#- the step itself -#}
+{% set there = f[s.id] if s.id in ('channel', 'work', 'license') else none %}
+{% if open and not f.problem and not there %}
+{% if s.id == 'connect' %}{% include "_mnembyte_connect.html" %}
+{% elif s.id == 'look' and not f.can_open %}
+{% elif s.id == 'look' and now %}
+<form method="post" action="{{ here }}/open"><p>{{ t('is_mine_not_claimed' if not now.home.claimed else 'is_mine', home=now.home.name) }}</p><input type="hidden" name="home" value="{{ now.home.id }}">
+  <button type="submit" class="primary">{{ w('open') }}</button></form>
+{% elif s.id == 'profile' %}
+<p><a href="{{ site }}/you" target="_blank" rel="noopener noreferrer">{{ w('profile_go') }}</a><br>
+<a href="{{ site }}/account/name" target="_blank" rel="noopener noreferrer">{{ w('name_go') }}</a></p>
+<p class="note">{{ w('profile_note') }}</p>
+{{ act('profile', 'did', w('profile_done')) }}
+{% elif s.id == 'making' %}
+<p><a href="/making">{{ w('making_go') }}</a></p>
+{% elif not f.place %}{{ pick_place() }}
+{% elif card is defined and card %}
+{% if s.id == 'channel' %}
+<p>{{ w('place_is', place=f.place.name) }}</p>
+{% if f.places | length > 1 %}<details><summary>{{ w('place_change') }}</summary>{{ pick_place() }}</details>{% else %}<p class="note">{{ w('more_channels') }}</p>{% endif %}
+{{ goes_to() }}
+<form method="post" action="{{ base }}/channel" autocomplete="off"><input type="hidden" name="target" value="{{ card.fingerprint }}">
+  <p><label for="su-channel">{{ w('channel_name') }}</label><br><input id="su-channel" name="title" required maxlength="80" value="{{ typed.title or '' }}"></p>
+  <p><label for="su-medium">{{ w('channel_medium') }}</label><br><select id="su-medium" name="medium" required>
+  {% for k, label in mediums.items() %}<option value="{{ k }}"{% if typed.medium == k %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></p>
+  <button type="submit" class="primary">{{ w('channel_make') }}</button></form>
+{% elif s.id == 'work' %}
+{{ goes_to() }}
+<form method="post" action="{{ base }}/work" enctype="multipart/form-data" autocomplete="off"><input type="hidden" name="target" value="{{ card.fingerprint }}">
+  <p><label for="su-file">{{ w('file') }}</label><br><input id="su-file" type="file" name="file" required accept="image/*,audio/*,video/*"><br><span class="note">{{ w('file_note') }}</span></p>
+  <p><label for="su-title">{{ w('work_title') }}</label><br><input id="su-title" name="title" maxlength="200" value="{{ typed.title or '' }}"><br><span class="note">{{ w('work_title_note') }}</span></p>
+  <button type="submit" class="primary">{{ w('work_add') }}</button></form>
+{% elif s.id == 'license' %}
+{{ goes_to() }}
+<form method="post" action="{{ base }}/license"><input type="hidden" name="target" value="{{ card.fingerprint }}">
+  <fieldset><legend>{{ w('license_pick') }}</legend>
+  {% for k, (label, note) in licenses.items() %}<p><label><input type="radio" name="preset" value="{{ k }}" required{% if typed.preset == k %} checked{% endif %}> {{ label }}</label><br><span class="note">{{ note }}</span></p>{% endfor %}</fieldset>
+  <p><label for="su-name">{{ w('license_name') }}</label><br><input id="su-name" name="name" maxlength="200" value="{{ typed.name if typed.name is defined else now.home.name }}"><br><span class="note">{{ w('license_name_note') }}</span></p>
+  <button type="submit" class="primary">{{ w('license_add') }}</button></form>
+{% elif s.id == 'save' and waiting is defined %}
+{{ goes_to() }}
+<form method="post" action="{{ base }}/save" autocomplete="off"><input type="hidden" name="target" value="{{ card.fingerprint }}">
+  <input type="hidden" name="identity" value="{{ waiting.identity }}"><input type="hidden" name="seen" value="{{ waiting.seen }}">
+  {% for p in waiting.paths %}<input type="hidden" name="path" value="{{ p }}">{% endfor %}
+  <p>{{ w('waiting') }}</p>
+  <ul id="su-waiting">{% for r in waiting.rows %}<li><strong>{{ r.name }}</strong> <span class="chip">{{ w('kind_' ~ r.change) if r.change in ('added', 'modified', 'removed') else r.change }}</span>{% if r.names %}<br>{{ w('license_names', name=r.names) }}{% endif %}<br><span class="mono note">{{ r.path }}</span></li>{% endfor %}</ul>
+  {% if f.license %}{{ license_line() }}{% endif %}
+  {% if waiting.support %}<p class="note">{{ w('row_support', n=waiting.support) }}</p>{% endif %}
+  {% if confirm %}<div role="alert"><p>{{ w('unlinked') }}</p><ul>{% for p in confirm %}<li class="mono">{{ p }}<input type="hidden" name="confirm" value="{{ p }}"></li>{% endfor %}</ul><p class="note">{{ w('unlinked_note') }}</p></div>{% endif %}
+  <p><label for="su-message">{{ w('message') }}</label><br><input id="su-message" name="message" required maxlength="200" value="{{ typed.message or w('message_default', title=f.work.record.title) }}"><br><span class="note">{{ w('message_note') }}</span></p>
+  <button type="submit" class="primary">{{ w('save_anyway') if confirm else w('save') }}</button></form>
+{% endif %}
+{% endif %}
+{% elif open and not there %}<p><a href="{{ base }}">{{ w('look_again') }}</a></p>
+{% elif s.state in ('waiting', 'offered') %}<p class="note">{{ w('waits') }}</p>
+{% elif s.state == 'unread' %}<p class="note">{{ w('making_unread') }} <a href="/making">{{ w('place_open') }}</a></p>
+{% elif s.state == 'unavailable' %}<p class="note">{{ w('making_later') }}</p>
+{% endif %}
+
+{#- with Claude, or not at all -#}
+{% if s.state == 'working' %}
+<p>{{ w('claude_working', session=s.claim.session) }}{% if s.claim.stale %} {{ w('claude_quiet') }}{% endif %}</p>{{ act(s.id, 'take-back', w('claude_back')) }}
+{% elif s.state == 'accepted' %}
+<p>{{ w('claude_say', ask=w('claude_ask')) }}</p>{{ act(s.id, 'reopen', w('claude_undo')) }}
+{% elif open and not (s.id == 'look' and not f.can_open) %}
+<details><summary>{{ w('claude') }}</summary><p class="note">{{ w('claude_note') }}</p><div class="su-prompt">{{ s.prompt }}</div>{{ act(s.id, 'accept', w('claude_accept'), s.digest) }}</details>
+{% endif %}
+{% if s.state == 'skipped' %}{{ act(s.id, 'reopen', w('reopen')) }}
+{% elif open and s.skippable and s.state != 'working' %}
+{% if s.id == 'license' %}<p class="note">{{ w('skip_license') }}</p>{% endif %}{{ act(s.id, 'skip', w('skip')) }}
+{% endif %}
+</details></li>
+{% endfor %}
+</ol>
+{% endif %}
+<style>
+  .su-steps { list-style: none; padding: 0; max-width: 78ch; }
+  .su-steps > li { border: 1px solid var(--line-strong); padding: 12px 14px; margin-bottom: 8px; overflow-wrap: anywhere; scroll-margin-top: 80px; }
+  .su-steps > li[aria-current] { border-color: var(--ink); }
+  .su-steps summary { cursor: pointer; }
+  .su-steps dt { color: var(--ink-muted); font-size: 12px; margin-top: 8px; } .su-steps dd { margin: 0; }
+  .su-steps form { margin: 10px 0; }
+  .su-steps input:not([type=radio]):not([type=hidden]), .su-steps select { max-width: 100%; box-sizing: border-box; }
+  .su-steps fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+  .su-card { overflow-x: auto; } .su-card table { table-layout: auto; width: auto; } .su-card th { white-space: nowrap; overflow-wrap: normal; }
+  .su-prompt { white-space: pre-wrap; background: var(--bg-sunken); padding: 10px 12px; }
+</style>
+{% endblock %}

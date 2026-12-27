@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ t('title') }}{% endblock %}
+{% block content %}
+<h1>{{ t('title') }}</h1>
+<p class="sub">{{ t('lede') }}</p>
+{% if problem %}<p class="danger" role="alert" id="mc-problem">{{ problem }}</p>{% endif %}
+{% include "_mnembyte_connect.html" %}
+{% if setup_link %}<p><a href="/set-up-mnembyte">{{ setup_link }}</a></p>{% endif %}
+{% endblock %}

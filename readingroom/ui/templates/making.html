@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Making{% endblock %}
+{% block content %}
+<div id="mr" data-making="{{ making }}">
+{% if missing %}<p class="note warn">{{ missing }}. <a href="/making">All your projects</a></p>{% endif %}
+{% if making %}
+<p class="mono note"><a href="/making">← all your projects</a></p>
+<h1 id="mr-title">Loading…</h1>
+<p class="sub" id="mr-about"></p>
+<p id="mr-sum" role="status"></p>
+<p id="mr-note" class="dr-note" role="status"></p>
+<label class="mr-sale"><input type="checkbox" id="mr-sale"> I want to sell this</label>
+
+<section aria-labelledby="mr-in-h"><h2 id="mr-in-h">In it</h2><div id="mr-in"></div></section>
+<section aria-labelledby="mr-with-h"><h2 id="mr-with-h">Made with</h2><div id="mr-with"></div></section>
+<details id="mr-off-box" hidden><summary>Taken off the list</summary><div id="mr-off"></div></details>
+
+<section aria-labelledby="mr-check-h">
+  <h2 id="mr-check-h">Is anything missing?</h2>
+  <p class="note">Compares the files in the project folder with every work opened here while you made it. It finds identical
+    files only. An edited copy, or a file another program fetched, does not show.</p>
+  <button type="button" id="mr-check">Compare now</button>
+  <div id="mr-found" role="status"></div>
+</section>
+
+<details id="mr-looked-box"><summary id="mr-looked-h">Looked at</summary>
+  <p class="note">Kept on this computer only. These are never saved to a book and are not credited.</p>
+  <ul id="mr-looked" class="dr-list"></ul></details>
+
+<section aria-labelledby="mr-save-h">
+  <h2 id="mr-save-h">Keep this record</h2>
+  <p class="note">It goes in your own private book. Nothing is sent until you push it from the review sheet.</p>
+  <form id="mr-save" class="dr-form"><label>Private book <select id="mr-dest"></select></label>
+    <button type="submit">Show where it goes</button></form>
+  <div id="mr-target"></div>
+</section>
+{% else %}
+<h1>Making</h1>
+<p class="sub">What went into each thing you made: whose work, under which license, and what for. <a href="/">← home</a></p>
+<form id="mr-new" class="dr-form">
+  <label>What are you making? <input name="title" required maxlength="120"></label>
+  <label>Its folder on this computer <input name="folder" class="mono" required placeholder="~/Movies/the-last-tram"></label>
+  <label class="mr-sale"><span><input type="checkbox" name="for_sale" value="yes"> I want to sell it</span></label>
+  <button class="primary" type="submit">Start</button>
+</form>
+<p id="mr-note" class="dr-note" role="status"></p>
+<h2>Your projects</h2>
+<div id="mr-list"><p class="note">Loading…</p></div>
+{% endif %}
+</div>
+<link rel="stylesheet" href="{{ static('drafts.css') }}">
+<style>
+#mr-title, #mr-about { overflow-wrap: anywhere; } #mr-sum { font-weight: 600; }
+.mr-sale { display: inline-block; margin: 4px 0 10px; }
+.mr-use { box-shadow: var(--edge); background: var(--bg-surface); padding: 12px 14px; margin: 10px 0; overflow-wrap: anywhere; }
+.mr-use h3 { margin: 0; font-size: 15px; } .mr-use p { margin: 4px 0; } .mr-use summary { cursor: pointer; }
+.mr-ok { color: var(--ink-muted); } .mr-bad { color: var(--warn); font-weight: 600; }
+.mr-use form { margin-top: 8px; } .mr-was { font-size: 12.5px; color: var(--ink-muted); }
+</style>
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('draftkit.js') }}"></script>
+<script src="{{ static('making.js') }}"></script>
+{% endblock %}

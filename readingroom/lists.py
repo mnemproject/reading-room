@@ -275,10 +275,10 @@ class ListService:
         return _summary(folder, rec, path) if rec else None
 
     def resolve_book(self, archive: str, book: Optional[str] = None) -> str:
-        """`book`, or the archive's principal book when none is named."""
+        """`book`, or the archive's private book (`BookService.private_book`) when none is named."""
         if book:
             return book
-        pb = self.books.principal_book(archive)
+        pb = self.books.private_book(archive)
         if not pb:
             raise JoinError("no principal book is known for this archive yet — name a book (?book=)")
         return pb["book"]

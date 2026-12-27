@@ -426,6 +426,16 @@ def _request_amount(kind: str, amount) -> Optional[int]:
         raise JoinError("the amount must be more than nothing")
     return value
 
+def ring_to_add_to(path: str):
+    """The keyring at `path`, ready for one more book's key. A ring whose one key covers every book keeps doing so:
+    without the flag, the first key listed beside it would stop it answering for all the others."""
+    from content.keyring import KeyRing
+    ring = KeyRing.load(path) if os.path.exists(path) else KeyRing({})
+    if ring.per_book:
+        return ring
+    return KeyRing({b: ring.key_for(b) for b in ring.book_uuids()}, default=ring.key_for(""), single=True)
+
+
 class BookService:
     def __init__(self, data_dir: str, join: JoinService,
                  stacks: Optional[Callable] = None,
@@ -637,6 +647,26 @@ class BookService:
         return sorted(b for b, rec in self._granted(archive).items()
                       if b in held and isinstance(rec, dict) and rec.get("v1") is True)
 
+    def key_checks(self, archive: str) -> dict:
+        """`key-checks.json` in the acting identity's folder: `{book: {leaves, ring, differs}}`, what `collect_keys`
+        found when it compared a delivered key with the one held. It never holds a key."""
+        try:
+            c = self.join._read(archive, "key-checks.json") or {}
+        except (ValueError, OSError):
+            return {}
+        return c if isinstance(c, dict) else {}
+
+    def save_key_checks(self, archive: str, checks: dict) -> None:
+        from content.keyring import atomic_write_text
+        atomic_write_text(os.path.join(self.join.workspace(archive), "key-checks.json"),
+                          json.dumps(checks, indent=2), mode=0o600)
+
+    def different_keys(self, archive: str) -> list:
+        """The held books whose custodian delivered a key that is not the one this room holds."""
+        held = self._held(archive)
+        return sorted(b for b, rec in self.key_checks(archive).items()
+                      if b in held and isinstance(rec, dict) and rec.get("differs") is True)
+
     def record_granted(self, archive: str, books: list, v1: "list | tuple" = ()) -> None:
         """Remember that these books' keys were just collected for the acting identity. A collection only
         ever happens for a key NOT already held, so it is always news — a book whose key was lost and is
@@ -702,6 +732,21 @@ class BookService:
             if is_principal_label(info.get("label")):
                 return {"book": uuid, "channel": info.get("channel"), "label": info.get("label")}
         return None
+
+    def private_book(self, archive: str) -> Optional[dict]:
+        """Where something only this person may read is kept: the principal book; in a mnembyte home, which has none, its library
+        when this computer was let into it. None: there is no such place here."""
+        pb = self.principal_book(archive)
+        if pb is not None or not self.is_home(archive):
+            return pb
+        for uuid, info in (self.join._read(archive, "books.json") or {}).items():
+            if info.get("room") == "library":
+                return {"book": uuid, "channel": info.get("channel"), "label": info.get("label")}
+        return None
+
+    def is_home(self, archive: str) -> bool:
+        """A mnembyte home (mnembyte_home.py), which has no principal book, no custodian to ask and no mailbox."""
+        return self.join.join_response(archive).get("principal") == "none"
 
     def live_whoami(self, archive: str) -> Optional[tuple]:
         """The whoami AS THE CUSTODIAN LAST FILED IT — `/whoami.yobj` in the operator's principal book, read
@@ -1005,6 +1050,8 @@ class BookService:
                 "book_detail": detail,
                 # keys that came sealed v1 to a born-native identity, whichever caller collected them
                 "v1_for_born_native": self.v1_grants(archive),
+                # held keys that are not the ones the custodian delivered
+                "different_key": self.different_keys(archive),
                 "note": ("a book's project is only known when the operator learned it — the whoami names "
                          "projects and roles, not which book belongs to which, so the rest are grouped by "
                          "the purpose the custodian recorded")}

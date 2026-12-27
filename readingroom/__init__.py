@@ -103,5 +103,11 @@ def read_build(path: Optional[str] = None) -> dict:
     return dict(info) if build_problem(info) is None else _source()
 
 
+# when pytest runs this process (8.2 and later say so) or a test started it, and only then: the person's own vaults are out of
+# reach (readingroom/vault_guard.py)
+if "PYTEST_VERSION" in os.environ or "MNEM_TEST_GUARDED_VAULTS" in os.environ:
+    from . import vault_guard
+    vault_guard.arm()
+
 BUILD = read_build()
 __version__ = BUILD["version"]

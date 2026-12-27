@@ -47,10 +47,10 @@ class ProfileService:
         """`(path, record)` of the operator's principal in their principal book, or None. The folder holds
         one principal per operator; the first record of the principal ytype is it."""
         try:
-            listing = self.browse.list_folder(archive, pb["book"], "/principals", None)
+            entries = self.browse.list_all(archive, pb["book"], "/principals")
         except JoinError:
             return None
-        for e in listing.get("entries") or []:
+        for e in entries:
             path = e.get("path")
             if e.get("is_folder") or not path or not path.endswith(".yobj"):
                 continue

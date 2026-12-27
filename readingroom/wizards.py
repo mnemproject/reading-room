@@ -19,6 +19,10 @@ STATES of a conversation:
     done      the chat reported an outcome
     skipped   the person passed over it (this counts as settled for the ones that need it)
 
+WHAT IS REALLY SO. A service may be given `seen`, which looks at the real state: `{conversation: True | False | None}`. True is
+done, whoever did it. False is not done, whatever a chat reported: it is offered again, and a chat cannot report it done.
+None (or no `seen`) means nobody can tell, and the stored decision stands.
+
 `waiting` and `offered` are worked out from `needs`; only a decision is stored. A claim is a random token that only the
 chat that made it was given. It goes stale after `STALE_SECONDS` without a sign of life; then any chat may release it.
 
@@ -338,11 +342,14 @@ class WizardService:
 
     def __init__(self, root: str, identity: Callable[[str], Optional[str]], *, definitions: Optional[dict] = None,
                  now: Callable[[], float] = time.time, stale_seconds: int = STALE_SECONDS,
-                 real_name: Callable[[str], str] = lambda archive: archive) -> None:
+                 real_name: Callable[[str], str] = lambda archive: archive,
+                 seen: Callable[[str], dict] = lambda archive: {}, must_see: bool = False) -> None:
         self.root = os.path.abspath(root)
         self.definitions = load_definitions() if definitions is None else definitions
         self._identity = identity
         self._real_name = real_name
+        self._seen = seen
+        self._must_see = must_see                           # a chat's `done` needs True from `seen`, not only no False
         self._now = now
         self._stale = stale_seconds
         self._lock = threading.Lock()
@@ -435,13 +442,13 @@ class WizardService:
                     raise WizardError("bad result")
                 o["links"] = _good_links(o["links"])
 
-    def _write(self, folder: str, run: dict) -> None:
+    def _write(self, folder: str, run: dict, seen: Optional[dict] = None) -> None:
         # what is about to be saved is read back first, exactly as a later read would: an unreadable file is never made
         text = json.dumps(run, sort_keys=True, indent=1)
         try:
             back = json.loads(text)
             self._check_run(back, run["id"], os.path.basename(os.path.dirname(folder)))
-            self._view(back)
+            self._view(back, seen)
             if back != run:
                 raise WizardError("it would not read back the same")
         except (ValueError, KeyError, TypeError, AttributeError) as e:
@@ -472,17 +479,30 @@ class WizardService:
 
     # ---- the view
     @staticmethod
-    def _open_ids(d: dict, run: dict) -> set:
+    def _kept_state(cid: str, run: dict, seen: dict) -> Optional[str]:
+        """The stored decision, put right by what is really so. A chat that holds a claim keeps it until it reports."""
+        got = run["conversations"].get(cid, {}).get("state")
+        if got == "working" or seen.get(cid) is None:
+            return got
+        return "done" if seen[cid] else None if got == "done" else got
+
+    def _open_ids(self, d: dict, run: dict, seen: dict) -> set:
         """The conversations nothing may rest on yet: not settled, or resting on one that is not."""
         out: set = set()
         for c in d["conversations"]:                          # needs name earlier ones only, so one pass is enough
-            if run["conversations"].get(c["id"], {}).get("state") not in SETTLED or out & set(c["needs"]):
+            if self._kept_state(c["id"], run, seen) not in SETTLED or out & set(c["needs"]):
                 out.add(c["id"])
         return out
 
-    def _state(self, conv: dict, run: dict, d: dict) -> str:
-        got = run["conversations"].get(conv["id"], {}).get("state")
-        return got or ("waiting" if self._open_ids(d, run) & set(conv["needs"]) else "offered")
+    def _state(self, conv: dict, run: dict, d: dict, seen: dict) -> str:
+        got = self._kept_state(conv["id"], run, seen)
+        return got or ("waiting" if self._open_ids(d, run, seen) & set(conv["needs"]) else "offered")
+
+    @staticmethod
+    def _shelve(kept: dict) -> None:
+        """An outcome that no longer holds is kept, as an earlier one."""
+        if "result" in kept:
+            kept["earlier"] = (kept.get("earlier", []) + [kept.pop("result")])[-MAX_EARLIER:]
 
     @staticmethod
     def _shipped_prompt(conv: dict, run: dict) -> str:
@@ -496,12 +516,14 @@ class WizardService:
         """Names one exact prompt text of one conversation of one run: what an acceptance is given for."""
         return _sha([run_id, conv_id, prompt])
 
-    def _view(self, run: dict) -> dict:
+    def _view(self, run: dict, seen: Optional[dict] = None) -> dict:
         d = self._definition(run)
+        seen = self._seen(run["archive"]) if seen is None else seen
         rows = []
         for conv in d["conversations"]:
             kept = run["conversations"].get(conv["id"], {})
-            state = self._state(conv, run, d)
+            state = self._state(conv, run, d, seen)
+            result = kept.get("result")                       # none when it is done and no chat reported it
             prompt = self._prompt(conv, run)
             digest = self.prompt_digest(run["id"], conv["id"], prompt)
             if state in ("accepted", "working") and kept["accepted"] != digest:
@@ -510,8 +532,9 @@ class WizardService:
             row = {"id": conv["id"], "title": conv["title"], "why": conv["why"], "done_when": conv["done_when"],
                    "needs": list(conv["needs"]), "state": state, "prompt": prompt,
                    "original_prompt": self._shipped_prompt(conv, run), "edited": "edited" in kept,
-                   "digest": digest, "result": self._shown_result(kept["result"]) if state == "done" else None,
-                   "earlier": [self._shown_result(o) for o in kept.get("earlier", [])]}
+                   "digest": digest, "result": self._shown_result(result) if result and state == "done" else None,
+                   "earlier": [self._shown_result(o) for o in kept.get("earlier", [])
+                               + ([result] if result and state != "done" else [])]}
             if state == "working":
                 k = kept["claim"]                                     # never the token: only the chat that claimed holds it
                 row["claim"] = {"session": k["session"], "since": _iso(k["since"]), "seen": _iso(k["seen"]),
@@ -598,17 +621,23 @@ class WizardService:
     # ---- a change
     def _change(self, archive: str, run_id: str, conv_id: str, fn: Callable) -> Any:
         """Read, change one conversation, write, all under the lock. `fn(conv, kept, state, run, definition)`."""
+        seen = self._seen(os.path.basename(os.path.dirname(self._dir(archive))))     # looked at before the lock: it may be slow
         with self._writing():
             folder = self._dir(archive)
             run = self._read(folder, run_id)
             d = self._definition(run)
-            self._view(run)                                   # a run that cannot be shown is not changed either
+            self._view(run, seen)                             # a run that cannot be shown is not changed either
             conv = next((c for c in d["conversations"] if c["id"] == conv_id), None)
             if conv is None:
                 raise WizardNotFound("this wizard has no such conversation")
-            extra = fn(conv, run["conversations"].setdefault(conv_id, {}), self._state(conv, run, d), run, d)
-            self._write(folder, run)
-            return {**(extra or {}), "run": self._view(run)}
+            kept = run["conversations"].setdefault(conv_id, {})
+            state = self._state(conv, run, d, seen)
+            if kept.get("state") == "done" and state != "done":
+                kept.pop("state")
+                self._shelve(kept)
+            extra = fn(conv, kept, state, run, d)
+            self._write(folder, run, seen)
+            return {**(extra or {}), "run": self._view(run, seen)}
 
     def _shown(self, conv: dict, run: dict, digest: Any) -> None:
         if digest != self.prompt_digest(run["id"], conv["id"], self._prompt(conv, run)):
@@ -676,6 +705,8 @@ class WizardService:
         def go(conv, kept, state, run, d):
             if state not in _STORED:
                 raise WizardConflict(f"“{conv['title']}” is already open")
+            if state == "done" and kept.get("state") != "done":
+                raise WizardConflict(f"“{conv['title']}” is really done, so there is nothing to reopen")
             after = {conv_id}
             for c in d["conversations"]:                     # needs name earlier ones only, so one pass finds them all
                 if after & set(c["needs"]):
@@ -688,8 +719,7 @@ class WizardService:
                     if k.get("state") == "accepted":
                         k.pop("state")
                         k.pop("accepted")
-            if state == "done":
-                kept["earlier"] = (kept.get("earlier", []) + [kept.pop("result")])[-MAX_EARLIER:]
+            self._shelve(kept)
             kept.pop("claim", None)
             kept.pop("accepted", None)
             kept.pop("state")
@@ -702,6 +732,28 @@ class WizardService:
                 raise WizardConflict(f"no chat is working on “{conv['title']}”")
             kept.pop("claim")
             kept["state"] = "accepted"
+        return self._change(archive, run_id, conv_id, go)
+
+    def start_over(self, archive: str, run_id: str) -> dict:
+        """Every decision of the run is put back at once: yeses, skips, claims and what was called done. Outcomes are kept as earlier ones."""
+        with self._writing():
+            folder = self._dir(archive)
+            run = self._read(folder, run_id)
+            for kept in run["conversations"].values():
+                self._shelve(kept)
+                for k in ("state", "accepted", "claim"):
+                    kept.pop(k, None)
+            self._write(folder, run)
+            return {"run": self._view(run)}
+
+    def person_did(self, archive: str, run_id: str, conv_id: str, words: str) -> dict:
+        """The person says they did it, where the room cannot look for itself. `words` is the room's own sentence."""
+        def go(conv, kept, state, run, d):
+            if state not in ("offered", "accepted", "working"):
+                raise WizardConflict(f"“{conv['title']}” is {state}")
+            kept.pop("accepted", None)
+            kept.pop("claim", None)                          # a chat that helped has nothing left to report
+            kept.update(state="done", result={"outcome": words, "links": [], "session": "you", "at": _iso(self._now())})
         return self._change(archive, run_id, conv_id, go)
 
     # ---- the chat's acts
@@ -759,8 +811,14 @@ class WizardService:
             raise WizardError(f"at most {MAX_LINKS} links")
         kept_links = [_link(x) for x in links or []]
 
+        really = self._seen(os.path.basename(os.path.dirname(self._dir(archive)))).get(conv_id)
+
         def go(conv, kept, state, run, d):
             k = self._held(conv, kept, state, token)
+            if really is False:
+                raise WizardConflict(f"the room looked, and “{conv['title']}” is not done yet. Go on with it, or release it")
+            if self._must_see and really is not True:
+                raise WizardConflict(f"the room could not look whether “{conv['title']}” is done. Try again later, or release it")
             kept["result"] = {"outcome": text, "links": kept_links, "session": k["session"], "at": _iso(self._now())}
             kept.pop("claim")
             kept.pop("accepted")

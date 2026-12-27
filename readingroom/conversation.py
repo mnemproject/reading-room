@@ -692,7 +692,10 @@ class ConversationService:
     # -- where
     def principal(self, archive: str) -> dict:
         from .session import JoinError
-        pb = self.books.principal_book(archive)
+        pb = self.books.private_book(archive)
+        if (not pb or pb.get("channel") is None) and self.books.is_home(archive):
+            raise JoinError("this home has no private place for it: its library was not opened to this computer. Connect again "
+                            "and pick the library")
         if not pb or pb.get("channel") is None:
             raise JoinError("no principal book is known for this identity yet — the join response names it")
         return pb
@@ -970,6 +973,7 @@ class ConversationService:
         from .session import JoinError
         on = [a for a in self.books.archives()
               if (a.get("endpoints") or {}).get("genesis") == genesis and a.get("identity")]
+        on.sort(key=lambda a: self.books.is_home(a["name"]))   # a home on the same chain never takes an archive's records
         for a in on:
             try:
                 held = {int(b["channel"]) for b in self.books.books(a["name"])

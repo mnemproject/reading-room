@@ -173,7 +173,7 @@ class BrowseStore:
         self._b, self._a, self._book = browse, archive, book
 
     def list(self, folder: str) -> list:
-        return (self._b.list_folder(self._a, self._book, folder, None) or {}).get("entries") or []
+        return self._b.list_all(self._a, self._book, folder)
 
     def read(self, path: str) -> Optional[bytes]:
         try:

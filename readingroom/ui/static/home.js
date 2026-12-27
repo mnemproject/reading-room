@@ -643,6 +643,7 @@
       .then(function (r) {
         collecting = false;
         if (current !== want || !r.ok) return;
+        window.rrGrantWords.showDifferent($('different-key-note'), r.j.different_key);
         var got = (r.j.collected || []).length, errs = Object.keys(r.j.errors || {});
         if (got) { say('holdings', 'collected ' + got + ' key(s) your custodian sealed to you', 'ok'); loadBooks(false); }
         else if (errs.length) say('holdings', 'a delivered key did not unwrap: ' + errs.map(function (b) { return b.slice(0, 8) + ' — ' + r.j.errors[b]; }).join('; '), true);
@@ -752,6 +753,7 @@
       offeredApexes = (h.offered && h.offered.apexes) || [];
       $('holdings-note').textContent = h.note || '';
       if (current === want) window.rrGrantWords.show($('v1-grants-note'), h.v1_for_born_native);
+      if (current === want) window.rrGrantWords.showDifferent($('different-key-note'), h.different_key);
       if (window.rrYourFolder && $('your-folder')) window.rrYourFolder.render($('your-folder'), h.your_folder);
       // any held book without its key → one collection attempt (a re-render after it, never a loop)
       if (tryCollect !== false) {

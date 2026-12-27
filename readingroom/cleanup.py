@@ -139,7 +139,7 @@ class CleanupService:
 
     def _list(self, archive: str, book: str, folder: str) -> list:
         try:
-            return list(self.browse.list_folder(archive, book, folder).get("entries") or [])
+            return self.browse.list_all(archive, book, folder)
         except JoinError:
             return []
 

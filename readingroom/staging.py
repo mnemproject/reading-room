@@ -96,6 +96,20 @@ ENTITY_LAYOUT = {
 }
 
 
+class NoFee(JoinError):
+    """The chain did not take a save because the signing key cannot pay its fee. The batch is still staged: the log is cleared only
+    after a push landed. Said here, on the one write path, so that no page shows the node's own error."""
+
+    def __init__(self, raw: str):
+        super().__init__("This save did not go through: this computer's key does not hold enough to pay the chain's fee. What you "
+                         "prepared is still here. The archive's custodian can send the key some; a mnembyte home sends it by itself. "
+                         "Try again in a few minutes.")
+        self.raw = raw
+
+    def payload(self) -> dict:
+        return {"error": str(self), "reason": "chain_fee", "detail": self.raw}
+
+
 class UnlinkedItems(JoinError):
     """The soft gate (C.5): the batch holds items with no edges and the push named no second confirmation for exactly
     those items. Not a refusal of the batch: the same push with `confirm_unlinked` naming them goes through."""
@@ -640,8 +654,8 @@ class StagingService:
             """The names the index lists in `folder`, or None when it did not answer."""
             if folder not in listings:
                 try:
-                    listing = browse.list_folder(archive, book, folder, limit=1000)
-                    listings[folder] = {e.get("path", "").rstrip("/") for e in listing.get("entries") or []}
+                    listings[folder] = {e.get("path", "").rstrip("/")
+                                        for e in browse.list_all(archive, book, folder, limit=2000)}   # the index's most: asked per file
                 except JoinError:
                     listings[folder] = None
             return listings[folder]
@@ -2013,7 +2027,12 @@ class StagingService:
             raise JoinError("a commit message is required — say what this batch is before pushing")
         # the soft gate, UNDER THE STAGE LOCK and before the signature: what is confirmed is what is pushed
         gate = self._graph_gate(kl, confirm_unlinked, graph_exempt, graph_exempt_paths, archive=archive, book=book)
-        res = _call(kl.push_shallow, signer=signer, committed_at=_now(), message=msg)
+        try:
+            res = _call(kl.push_shallow, signer=signer, committed_at=_now(), message=msg)
+        except Exception as e:
+            if "inability to pay some fees" in str(e).lower():
+                raise NoFee(f"{e}") from e
+            raise
         out = {"kind": res.kind, "origin_root": res.origin_root,
                "commit_kuri": getattr(res, "commit_kuri", None),
                "conflicts": [str(c) for c in (getattr(res, "conflicts", None) or [])]}

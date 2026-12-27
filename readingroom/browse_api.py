@@ -139,6 +139,9 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
                 return JSONResponse(status_code=400, content={"error": "path or kuri is required"})
         except JoinError as e:
             return _err(e)
+        making = getattr(app.state, "making", None)
+        if making is not None:
+            making.note_served(archive, book, kuri=kuri, path=path, data=data)   # what a project's check compares with (making.py)
         if not path:
             path = kuri.replace("blake3://", "") or "download.bin"
         # the gate, the type, Range and the headers: the shared channel viewer's response (one code base, §6b)

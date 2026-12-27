@@ -4016,7 +4016,8 @@ class JoinService:
     def register_keys(self, dep: str) -> dict:
         """Register: bind the principal channel ON CHAIN, then unwrap the Packet-2 inline keyring and
         MERGE it into the deployment keyring — a keyring that loses a key is a book lost forever, so this
-        never replaces. An empty inline keyring (a re-join whose keys were already delivered) is a refusal
+        never replaces: a book already held keeps its key, and one whose answer carries another is named in
+        `different_key`. An empty inline keyring (a re-join whose keys were already delivered) is a refusal
         pointing at collect-keys, never a hollow success.
 
         BOTH HALVES, because registration is both. This used to unwrap the keys and stop, so an operator
@@ -4026,7 +4027,8 @@ class JoinService:
         bind is reported separately and never aborts the unwrap: the keys are the irreplaceable half, and
         a chain hiccup must not cost them."""
         from content.keygrants import unwrap_join_keyring
-        from content.keyring import KeyRing
+
+        from .books import ring_to_add_to
 
         resp = self._read(dep, "join-response.json")
         if not resp:
@@ -4054,9 +4056,12 @@ class JoinService:
         # to a path a migration is moving would otherwise land beside a folder nothing reads again.
         with self._identity_lock(dep):
             path = self.keyring_path(dep)
-            ring = KeyRing.load(path) if os.path.exists(path) else KeyRing({})
+            ring, different = ring_to_add_to(path), []
             for book, k in unwrapped.items():
-                ring.set(book, k)
+                if book not in ring.book_uuids():
+                    ring.set(book, k)
+                elif ring.key_for(book) != k:
+                    different.append(book)
             ring.save(path)
         # persist the coordinates the keyring entries carry (book -> channel/label) — the
         # home page needs coords, not just keys; MERGED like the ring, never replaced
@@ -4072,6 +4077,8 @@ class JoinService:
                 # FIELD-wise merge: a re-join entry that omits a field never erases a
                 # previously good coordinate
                 prior = coords.get(b) or {}
+                if b in different and prior.get("channel") is not None:
+                    continue                    # the kept key opens the book where it was: its coordinates stay with it
                 ch = _channel_of(entry.get("channel"))
                 coords[b] = {"channel": ch if ch is not None else prior.get("channel"),
                              "label": entry.get("book_label") or prior.get("label") or implied.get(b) or b}
@@ -4108,7 +4115,8 @@ class JoinService:
         # reads this back, so the wizard can say so on every visit.
         atomic_write_text(os.path.join(self.workspace(dep), "principal-channel.json"),
                           json.dumps(bind, indent=2), mode=0o600)
-        return {"books": sorted(unwrapped), "keyring_path": path, "principal_channel": bind,
+        return {"books": sorted(unwrapped), "different_key": sorted(different), "keyring_path": path,
+                "principal_channel": bind,
                 "grants": self.invite_grants(dep),
                 "endpoints": {k: resp.get(k) for k in
                               ("content_index", "media", "relay_url", "rpc", "genesis")

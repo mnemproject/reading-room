@@ -3,7 +3,7 @@
 {% block content %}
 <h1>Reading Room</h1>
 <p class="sub">Your archives, your books by namespace, and the asks you've filed.
-<a href="/join">Join an archive →</a> · <a href="/drafts">Drafts →</a> · <a href="/services">Services →</a></p>
+<a href="/join">Join an archive →</a> · <a href="/drafts">Drafts →</a> · <a href="/making">Making →</a> · <a href="/services">Services →</a></p>
 
 <div id="archives"></div>
 <!-- ON THIS MACHINE: archives the operator vault holds and this room does not yet — the person's own archive
@@ -46,6 +46,8 @@
   <p class="note" id="holdings-note"></p>
   <!-- keys that came sealed the old way to a post-quantum identity, as the room recorded them -->
   <p class="note mono warn" id="v1-grants-note" hidden></p>
+  <!-- held keys that are not the ones the custodian delivered -->
+  <p class="note mono warn" id="different-key-note" hidden></p>
   <div id="holdings"></div>
   </div>
   <!-- books your custodian shared that this identity does not hold yet -->

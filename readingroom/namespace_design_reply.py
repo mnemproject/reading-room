@@ -46,6 +46,8 @@ def _channel(v: Any) -> Optional[int]:
 
 #: What an older toolbox says of a move with contents: it refuses the whole design, and builds nothing.
 _NO_CONTENTS = re.compile(r"cannot move a namespace with its contents", re.I)
+DIFFERENT_KEY = ("this reply has a different key from the one you already had. Yours was kept; ask your custodian which one "
+                 "is right")
 CANNOT_YET = ("Your custodian’s tools cannot move a folder with its contents yet, so nothing in this design was built. The design is "
               "kept here: change it and send it again, for example with the books moved one by one, or ask your custodian to update "
               "their tools first")
@@ -199,8 +201,9 @@ class DesignReplies:
             name, purpose, folder = names.get(book, (None, None, None))
             rec = kept.get(book) or {}
             status = "opened" if book in held else "failed" if rec.get("status") == "failed" else "waiting"
+            why = rec.get("why") if status == "failed" else DIFFERENT_KEY if book in held and self._differs(archive, k) else None
             rows.append({"book_uuid": book, "channel": _channel(k.get("channel")), "name": name, "purpose": purpose,
-                         "namespace": folder, "status": status, "why": rec.get("why") if status == "failed" else None})
+                         "namespace": folder, "status": status, "why": why})
         opened = sum(1 for r in rows if r["status"] == "opened")
         return {**out, "status": doc.get("status"), "matches": matches,
                 "note": None if matches else "this reply is for a different design than the one this room sent, so its keys are "
@@ -252,14 +255,25 @@ class DesignReplies:
             raise ValueError("what it opened to is not a book key")
         return key, bool(self.join.born_native(archive)) and scheme != SCHEME_V2
 
+    def _differs(self, archive: str, k: dict) -> bool:
+        """Is the key this reply carries another one than the key held? The held key is kept; a reply key that does
+        not open says nothing."""
+        from content.keyring import KeyRing
+        try:
+            return self._unwrap(archive, k)[0] != KeyRing.load(self.join.keyring_path(archive)).key_for(k["book_uuid"])
+        except Exception:  # noqa: BLE001 — a notice, never a reason to lose the reply
+            return False
+
     def _keep(self, archive: str, k: dict, key: bytes, v1: bool, label: str) -> None:
         """Into this identity's keyring and book list, as `BrowseService.collect_keys` does: merged, never replaced."""
-        from content.keyring import KeyRing, atomic_write_text
+        from content.keyring import atomic_write_text
+
+        from .books import ring_to_add_to
         book, channel = k["book_uuid"], _channel(k.get("channel"))
         with self.join._identity_lock(archive):
             ring_path = self.join.keyring_path(archive)
-            ring = KeyRing.load(ring_path) if os.path.exists(ring_path) else KeyRing({})
-            if not ring.has(book):
+            ring = ring_to_add_to(ring_path)
+            if book not in ring.book_uuids():           # (never `has`: a catch-all key answers it for any book)
                 ring.set(book, key)
                 ring.save(ring_path)
             coords = self.join._read(archive, "books.json") or {}

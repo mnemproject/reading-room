@@ -1282,6 +1282,9 @@
         if (id === 'poll' && d0 === dep && g0 === gen) {
           seatPolled = { seat: r.j.seat || null, key: window.rrSeatWords.key(d0, r.j.identity || i0) };
         }
+        if (id === 'register' && d0 === dep && i0 === ident && g0 === gen && (r.j.different_key || []).length) {
+          window.rrGrantWords.showDifferent($('join-notice'), r.j.different_key);     // outside the step this completes
+        }
         return refresh();
       }).catch(function (e) { showError(String(e)); });
     });

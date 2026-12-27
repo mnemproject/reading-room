@@ -43,6 +43,14 @@ to the digest that was accepted. A run file that is damaged or does not match of
 - A claim is stale after 2 hours with no sign of life. Any chat may then release it. The person can take it back any time.
 - Starting a wizard with an unfinished run returns that run.
 
+## A wizard over what is really so
+
+`WizardService(seen=…)` may be given a function that looks at the real state: `{conversation: True | False | None}`. True
+is done, whoever did it. False is not done: it is offered again, a chat cannot report it done, and an old outcome is kept as
+an earlier one. None means nobody can tell, and the stored decision stands. `person_did` ends a conversation on the
+person's own word. The home's setup uses both, with its own definitions in `readingroom/data/wizards/mnembyte/`:
+`docs/mnembyte-setup.md`.
+
 ## API
 
 The routes are listed at the top of `readingroom/wizards_api.py`. The person's acts are `accept`, `edit`, `skip`, `reopen`

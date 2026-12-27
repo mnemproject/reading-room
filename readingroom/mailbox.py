@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import os
+import time
 from typing import Any, Callable, Optional
 
 from . import archivist
@@ -32,6 +33,9 @@ from .session import JoinError, _call
 #: deliberately NOT here: it carries standing facts (what is RUNNING), one leaf per (project, code book),
 #: superseded in place by a redeploy. Putting it in this dict would give every redeploy an "unread" badge
 #: and file it in the mailbox as if the custodian had written to you. It is read by `deployments()` below.
+#: when a delivered key could not be read to compare it with the held one, how long until it is asked for again
+KEYS_RETRY_SECONDS = 15 * 60
+
 LANES = {"correspondence": "/correspondence", "relay": "/relay", "discovery": "/discovery"}
 
 
@@ -217,6 +221,8 @@ class MailboxService:
         for uuid, info in coords.items():
             if is_principal_label(info.get("label")):
                 return {"book": uuid, "channel": info.get("channel"), "label": info.get("label")}
+        if resp.get("principal") == "none":
+            raise JoinError("a mnembyte home has no mailbox here")
         raise JoinError(f"{archive}: no principal book known — the join response names none, and none of "
                         "your books is labelled as one; re-poll the join response")
 
@@ -266,10 +272,10 @@ class MailboxService:
 
         def list_fn(folder: str) -> list[dict]:
             try:
-                return list(self.browse.list_folder(archive, book, folder).get("entries") or [])
+                return self.browse.list_all(archive, book, folder)
             except JoinError as e:
                 msg = str(e)
-                # `list_folder` names the two cases differently: an unreachable/refusing index says so,
+                # the listing names the two cases differently: an unreachable/refusing index says so,
                 # while a folder the book simply does not have resolves to an empty listing
                 if "unreachable" in msg or "refused" in msg or "does not serve" in msg:
                     failed.append(f"{folder}: {msg}")
@@ -304,7 +310,7 @@ class MailboxService:
 
         def list_fn(folder: str) -> list[dict]:
             try:
-                return list(self.browse.list_folder(archive, pb["book"], folder).get("entries") or [])
+                return self.browse.list_all(archive, pb["book"], folder)
             except JoinError:
                 return []
 
@@ -353,7 +359,7 @@ class MailboxService:
 
         def list_fn(folder: str) -> list[dict]:
             try:
-                return list(self.browse.list_folder(archive, pb["book"], folder).get("entries") or [])
+                return self.browse.list_all(archive, pb["book"], folder)
             except JoinError:
                 return []
 
@@ -549,7 +555,8 @@ class MailboxService:
             state = self._load(archive)
             cache: dict = state.get("cache") or {}
             listing: list = state.get("listing") or []
-            walked_root = state.get("walked_root")
+            # a walk from before every page was read may have saved a part as the whole: it is made once more
+            walked_root = state.get("walked_root") if state.get("every_page") else None
         failed: list = []
         named_namespace = False
         if force or root is None or root != walked_root or not listing:
@@ -586,7 +593,7 @@ class MailboxService:
             # it missed until the root happens to move again, so a reply lost to a momentary index blip
             # would never reach a polling inbox.
             if root is not None and not failed:
-                state["walked_root"] = root
+                state["walked_root"], state["every_page"] = root, True
             self._save(archive, state)
             seen = set(state.get("seen") or [])
         if named_namespace and self.on_namespace_reply is not None:
@@ -644,7 +651,12 @@ class MailboxService:
         root = box.get("root")
         root_moved = bool(root) and root != state.get("applied_root")
         collected: dict = {}
-        if collect is not None and (root_moved or not state.get("applied_root")):
+        # held keys still to be compared with the delivered ones (absent: a room that never compared any), or the time
+        # to ask again for what could not be read
+        due = state.get("keys_unchecked", True)
+        unchecked = due if isinstance(due, bool) else not (
+            isinstance(due, (int, float)) and 0 < due - time.time() <= KEYS_RETRY_SECONDS)   # further off: the clock was wrong
+        if collect is not None and (root_moved or not state.get("applied_root") or unchecked):
             try:
                 collected = collect(archive) or {}
             except Exception as e:  # noqa: BLE001 — a collection that fails is reported, not fatal to the apply
@@ -657,6 +669,9 @@ class MailboxService:
             state["applied"] = sorted(applied | {s["kuri"] for s in new})
             if root and not collected.get("error"):      # a collection that failed is tried again at the next apply
                 state["applied_root"] = root
+            if collected and not collected.get("error"):
+                state["keys_unchecked"] = (True if collected.get("unchecked") else
+                                           time.time() + KEYS_RETRY_SECONDS if collected.get("retry") else False)
             state["applied_at"] = _now()
             self._save(archive, state)
         return {"new": len(new), "effects": effects, "applied": len(state["applied"]),
