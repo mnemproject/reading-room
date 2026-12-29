@@ -50,6 +50,11 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
         from . import freshness
         return freshness.check()
 
+    @app.get("/api/join/unfinished")
+    def unfinished():
+        """The joins this room sent and has not finished. Read-only: nobody is asked."""
+        return {"joins": svc.unfinished()}
+
     @app.get("/api/join/{dep}/who")
     def who(dep: str):
         """The join screen's one read for a chosen archive: does this room hold it, the identities it holds there

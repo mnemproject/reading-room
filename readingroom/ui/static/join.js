@@ -23,8 +23,15 @@
   // So: (1) the archive — a link, or one this room holds, the chosen one visibly marked; (2) who you join as —
   // the identities this room holds there, the ones that could join with the same keys, or a NEW one, exactly one
   // selected and a sentence saying what Continue will do; (3) the steps, under a banner naming the identity.
-  // `gen` counts archive choices: an answer that comes back for an earlier choice paints nothing.
+  // `gen` counts choices: another archive, another identity, Continue, a mint. EVERY ANSWER ASKS FIRST whether the page is
+  // still where it was asked (2026-12-28: each handler had its own check, some had none, and a late answer painted, or acted
+  // on, a page that had moved on): `var here = place();` before asking, `if (!here()) return;` when it comes back.
   var gen = 0;
+  function place() {
+    var g = gen, d = dep, i = ident;
+    return function () { return g === gen && d === dep && i === ident; };
+  }
+  var minting = false;     // from the click until the words are in this page: nothing may leave it then
   var whoData = null;      // /api/join/<dep>/who for the archive on screen
   var choice = null;       // {kind: 'room'|'mint'|'reuse', row}
   var linkInfo = null;     // what the pasted link resolved to (/api/join/lookup), when the archive came from a link
@@ -69,8 +76,9 @@
   }
 
   function api(path, form) {
-    var opts = { method: 'POST' };
+    var opts = { method: 'POST' }, on = dep;
     var mint = path === '/mint';
+    if (!on) return Promise.reject(new Error('choose an archive first'));      // or it would act on one called "null"
     if (form) opts.body = new FormData(form);
     if (mint && fresh) {
       opts.body = opts.body || new FormData();
@@ -78,11 +86,11 @@
       opts.body.append('expect', expect);
     }
     // the mint names no identity — it MAKES one; every other step names the one it acts on
-    return fetch('/api/join/' + encodeURIComponent(dep) + path + (mint ? '' : who()), opts).then(parse)
+    return fetch('/api/join/' + encodeURIComponent(on) + path + (mint ? '' : who()), opts).then(parse)
       .then(function (r) {
         if (mint && r.ok && r.j.words && r.j.words.length) {
-          shown = { words: r.j.words, positions: r.j.check_positions || [],
-                    paper: { label: r.j.label || r.j.identity || '', archive: dep, address: r.j.address || '' } };
+          shown = { words: r.j.words, positions: r.j.check_positions || [], identity: r.j.identity,
+                    paper: { label: r.j.label || r.j.identity || '', archive: on, address: r.j.address || '' } };
           // BORN POST-QUANTUM NATIVE (N5): the second phrase, the 24 PQ words, in the same variable and nowhere else
           if (r.j.pq_words && r.j.pq_words.length) {
             shown.pq = r.j.pq_words; shown.pqPositions = r.j.pq_check_positions || [];
@@ -94,7 +102,7 @@
           ident = r.j.identity; fresh = false;
           var u = new URL(location.href);
           u.searchParams.delete('new'); u.searchParams.delete('expect');
-          u.searchParams.set('archive', dep); u.searchParams.set('identity', ident);
+          u.searchParams.set('archive', on); u.searchParams.set('identity', ident);
           history.replaceState(null, '', u.toString());
         }
         return r;
@@ -241,7 +249,8 @@
     if (params.get('restore') === '1' && !ident) pre = words;      // the switcher's “restore…” link
     if (pre) { pre.checked = true; pre.dispatchEvent(new Event('change')); }
     else choose(null);
-    $('who').hidden = false;
+    $('who').setAttribute('data-ready', '1');
+    fold();
   }
   function choose(c) {
     var inHave = c && (c.kind === 'have' || c.kind === 'reuse');
@@ -266,6 +275,7 @@
     $('wallet-box').hidden = true;
     // a change of mind after Continue: the steps below belonged to the other choice
     $('steps').hidden = true; $('as-identity').hidden = true;
+    setStep(null);
     var will = $('will-happen'), go = $('go');
     go.disabled = !c || c.kind === 'have';
     if (c && c.kind === 'have') {
@@ -313,6 +323,12 @@
     var c = choice;
     showError('');
     if (!c) return showError('choose who you join ' + dep + ' as');
+    // new words that could not be shown yet are still held here: only going on as their own identity keeps them
+    if ((shown || minting) && !(shown && c.kind === 'room' && c.row.identity === shown.identity)) {
+      if (!mayLeaveWords()) return;
+      forgetWords();
+    }
+    gen += 1;                 // what was asked for an earlier choice (a restore, a wallet) paints nothing over this one
     clearNotes();
     again = false;
     if (c.kind === 'room') {
@@ -357,10 +373,13 @@
     fd.append('confirm', 'same-address');
     var lab = $('reuse-label') && $('reuse-label').value.trim();
     if (lab) fd.append('label', lab);
-    var my = gen;
+    var my = gen, on = dep;
     var p = fetch('/api/join/' + encodeURIComponent(dep) + '/reuse', { method: 'POST', body: fd }).then(parse);
     return window.busy.wrap($('go'), p, { label: 'adding your identity…' }).then(function (res) {
-      if (my !== gen) return;
+      if (my !== gen) {                                      // they chose something else meanwhile; it WAS added, so say so
+        if (res.ok) notice('Your identity ' + res.j.identity + ' was added on ' + on + '. Choose it there to go on with it.');
+        return;
+      }
       if (!res.ok) return showError(res.j.error || res.j.detail || ('HTTP ' + res.status));
       ident = res.j.identity; fresh = false; pinUrl();
       return loadWho().then(refresh);
@@ -376,6 +395,9 @@
     if (!t || !t.scrollIntoView) return;
     var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     t.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'start' });
+    // the control that was pressed may have folded away: the keyboard goes on from what opened, never out of a field
+    var at = document.activeElement;
+    if (!at || at === document.body || !at.offsetParent) { t.setAttribute('tabindex', '-1'); t.focus({ preventScroll: true }); }
   }
   $('go').addEventListener('click', function () {
     var p = goOn();
@@ -526,7 +548,7 @@
     var first = document.querySelector('#words-checks input, #pq-checks input'); if (first) first.focus();
   });
   $('pq-back').addEventListener('click', function () { written = false; pqWritten = false; renderWords(); });
-  $('open-archive').addEventListener('click', function (e) {
+  function openAs(e) {
     var to = this.getAttribute('data-switch-to'), a = this.getAttribute('data-archive'), href = this.href;
     if (!to || !a) return;                     // already the active identity: an ordinary link
     e.preventDefault();
@@ -536,7 +558,9 @@
         if (!r.ok) return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
         location.href = href;
       }).catch(function (err) { showError(String(err)); });
-  });
+  }
+  $('open-archive').addEventListener('click', openAs);
+  $('first-steps').addEventListener('click', openAs);
   $('backup-again-cancel').addEventListener('click', function () {
     again = false; showError(''); refresh();
   });
@@ -560,7 +584,68 @@
     el.textContent = w.text;
     el.hidden = false;
   }
+  // ONE STEP AT A TIME (2026-12-28: everything stayed open at once, so a second link could be pasted in the middle of a
+  // join, and people clicked away while waiting and never came back to unwrap). A part that is done folds to one line that
+  // says what was chosen, with a button to choose again; only the part to do now is open. `where` is read from the page:
+  // no archive yet, an archive and no step, or a step.
+  // A JOIN THAT WAS SENT IS NOT LEFT BY ACCIDENT: until its keys are unwrapped the browser asks before the page is left,
+  // the page asks for the answer by itself, and every other page leads back here (way_back.js).
+  var stepNow = null, askTimer = null, asking = false, askError = null;
+  var ASK_EVERY = 15000;
+  function unfinished() { return stepNow === 'waiting' || stepNow === 'register'; }
+  function fold() {
+    var where = !dep || $('who').getAttribute('data-ready') !== '1' ? 'archive' : $('steps').hidden ? 'who' : 'step';
+    $('join-intro').hidden = where !== 'archive';
+    $('restore-line').hidden = where !== 'archive';
+    $('pick-archive').hidden = where !== 'archive';
+    $('done-archive').hidden = where === 'archive';
+    $('done-archive-name').textContent = dep || '';
+    $('who').hidden = where !== 'who';
+    $('done-who').hidden = where !== 'step';
+  }
+  function setStep(step) {
+    var before = stepNow;
+    stepNow = step;
+    fold();
+    clearTimeout(askTimer);
+    if (step === 'waiting') askTimer = setTimeout(askByItself, ASK_EVERY);
+    if (before !== step && window.rrUnfinishedJoin) window.rrUnfinishedJoin.round();
+  }
+  // words shown once are lost with the step that shows them: said before the page moves off it
+  function mayLeaveWords() {
+    if (minting) { showError('Your identity is being made. Its recovery words come next and are shown only once, so wait for them.'); return false; }
+    return !shown || window.confirm('Your recovery words are on this page and are shown only once. If you have not written ' +
+                                    'them down, press Cancel. Leave this step?');
+  }
+  function askByItself() {
+    if (stepNow !== 'waiting') return;
+    if (document.hidden || asking) { askTimer = setTimeout(askByItself, ASK_EVERY); return; }
+    var d0 = dep, i0 = ident, here = place();
+    asking = true;
+    api('/poll').then(function (r) {
+      asking = false;
+      if (!here() || stepNow !== 'waiting') return;
+      if (!r.ok) {
+        // said, and asked again: a computer that has just woken up has no network for a moment
+        askError = r.j.error || r.j.detail || ('HTTP ' + r.status);
+        showError(askError);
+        askTimer = setTimeout(askByItself, ASK_EVERY * 2);
+        return;
+      }
+      if (askError && errEl.textContent === askError) showError('');
+      askError = null;
+      seatPolled = { seat: r.j.seat || null, key: window.rrSeatWords.key(d0, r.j.identity || i0) };
+      if (r.j.step !== 'waiting') return refresh().then(bringIntoView);
+      showSeat(true);                     // still waiting: nothing else is painted again, so nothing typed is lost
+      askTimer = setTimeout(askByItself, ASK_EVERY);
+    }).catch(function () { asking = false; if (here() && stepNow === 'waiting') askTimer = setTimeout(askByItself, ASK_EVERY); });   // offline
+  }
+  window.addEventListener('beforeunload', function (e) {
+    if (!shown && !minting && !unfinished()) return;             // `shown`: words on the page that no other page can show
+    e.preventDefault(); e.returnValue = '';
+  });
   function refresh() {
+    if (!dep) return Promise.resolve();
     if (fresh) {
       // a NEW identity has no state yet: the only step is the mint
       $('steps').hidden = false;
@@ -570,15 +655,20 @@
       $('backup-notice').hidden = true;
       $('backup-again').hidden = true; again = false;
       showAs();
+      setStep('mint');
       return Promise.resolve();
     }
-    var my = gen;
+    var my = gen, here = place();
     return fetch('/api/join/' + encodeURIComponent(dep) + '/state' + who()).then(parse)
       .then(function (r) {
-        if (my !== gen) return;      // an answer for an archive no longer on screen paints nothing
-        if (!r.ok) return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
+        if (!here()) return;         // an answer for an archive or identity no longer on screen paints nothing
+        if (!r.ok) throw new Error(r.j.error || r.j.detail || ('HTTP ' + r.status));
         var s = r.j;
-        if (s.step === 'misconfigured') return showError(s.error);
+        // words shown once are never dropped for, or shown as, another identity's
+        if (shown && shown.identity && (s.identity || ident) !== shown.identity) {
+          return showError('The recovery words of ' + shown.identity + ' are still on this page. Write them down before anything else.');
+        }
+        if (s.step === 'misconfigured') throw new Error(s.error);     // said, and asked again while new words wait
         if (s.step === 'custodian') return showError(s.error);
         if (s.step === 'choose') {
           return showError('This archive has several identities here and none is active — choose one ' +
@@ -590,7 +680,11 @@
         ['mint', 'deposit', 'waiting', 'register', 'done', 'rejected'].forEach(function (k) {
           $('step-' + k).hidden = (s.step !== k);
         });
+        resending(false);
+        // nothing can be sent before this backup (the room refuses it), so sending is not offered beside it
+        if (s.born_native && s.backup_pending) $('step-deposit').hidden = true;
         showSeat(s.step === 'waiting');
+        setStep(s.step);
         // the standing reminder rides ALONGSIDE the step, never instead of it
         var notice = $('backup-notice');
         pendingNow = !!(s.minted && s.backup_pending);
@@ -658,16 +752,25 @@
           var other = !!(shownAs && active && shownAs !== active);
           into.href = '/?archive=' + encodeURIComponent(dep);
           into.textContent = 'Open ' + dep + (other ? ' as ' + shownAs.split('--')[0] : '') + ' →';
-          into.setAttribute('data-archive', dep);
-          into.setAttribute('data-switch-to', other ? shownAs : '');
-          into.title = other ? 'makes ' + shownAs + ' the active identity on ' + dep + ', then opens it' : '';
+          var steps = $('first-steps');
+          steps.href = '/wizards/' + encodeURIComponent(dep);
+          [into, steps].forEach(function (a) {
+            a.setAttribute('data-archive', dep);
+            a.setAttribute('data-switch-to', other ? shownAs : '');
+            a.title = other ? 'makes ' + shownAs + ' the active identity on ' + dep + ', then opens it' : '';
+          });
         }
         if (s.step === 'rejected') {
           $('reject-reason').textContent =
             (s.response_status || 'answered') + (s.response_reason ? ' — ' + s.response_reason : '');
         }
       })
-      .catch(function (e) { showError(String(e)); });
+      .catch(function (e) {
+        if (!here()) return;
+        showError(e && e.message ? e.message : String(e));
+        // new words are in this page and nowhere else: it goes on trying until it can show them
+        if (shown) setTimeout(function () { if (here()) { showError(''); refresh(); } }, 3000);
+      });
   }
 
   // WHAT THE CUSTODIAN FILED IN YOUR PRINCIPAL BOOK, on the Registered step: the whoami (`/whoami.yobj`) and
@@ -823,24 +926,42 @@
   }
   (function () { var b = window.busy.submitOf($('mint-form')); if (b) b.disabled = true; loadBuild(); })();
 
+  var namedByLink = '';     // the archive name the looked-up link put in the deposit form
   function wire(formId, path, label) {
     var form = $(formId), btn = window.busy.submitOf(form);
     form.addEventListener('submit', function (e) {
       e.preventDefault();
       showError('');
+      if (path === '/deposit' && !$('deposit-full-name').value.trim() && !$('no-name-ok').checked) {
+        $('no-name-line').hidden = false;
+        $('deposit-full-name').focus();
+        return showError('Type your name as the custodian wrote it, or tick the box under it to send the request without one.');
+      }
       if (path === '/mint' && !buildSettled) { return showError('Checking this room’s build; try again in a moment.'); }
       if (path === '/mint' && buildWarn && !$('build-warn-ok').checked) {
         return showError('This room may be out of date. Update it, or tick “Mint anyway” to go on.');
       }
+      if (path === '/mint') { gen += 1; minting = true; }      // a restore still under way paints nothing over the words
+      var d0 = dep, g0 = gen;                                    // not the identity: a mint makes it
+      // a mint shows its words once, and a request can be sent once: neither may be walked away from half done
+      holdChoice(true);
+      var done = function () {
+        holdChoice(false);
+        if (path === '/mint') { minting = false; showError(''); }            // "wait for them" is over
+      };
       window.busy.wrap(btn, api(path, e.target), { label: label })
         .then(function (r) {
+          done();
+          if (d0 !== dep || g0 !== gen) return;
           if (!r.ok) { showError(r.j.error || r.j.detail || ('HTTP ' + r.status)); }
-          // a mint made a new identity: list it in section 2, selected, before its steps are shown
-          else { return path === '/mint' ? loadWho().then(refresh) : refresh(); }
+          // a mint made a new identity: list it in section 2, selected, before its steps are shown. The words are shown
+          // whether or not that list can be read
+          else { return path === '/mint' ? loadWho().catch(function () {}).then(refresh) : refresh(); }
         })
-        .catch(function (err) { showError(String(err)); });
+        .catch(function (err) { done(); if (d0 === dep && g0 === gen) showError(String(err)); });
     });
   }
+  function holdChoice(on) { $('change-archive').disabled = $('change-who').disabled = on; }
 
   // ---------------------------------------------------------------- 1 · which archive
   // THE ARCHIVE'S NAME COMES FROM ITS LINK. A pasted link is looked up (the intake says what it calls the archive);
@@ -859,8 +980,9 @@
     var wr = document.querySelector('input[name=backup-way][value=words]');   // the next identity starts on the words
     if (wr && !wr.checked) { wr.checked = true; wr.dispatchEvent(new Event('change')); }
     $('dep').value = '';
+    $('deposit-form').reset(); namedByLink = ''; resending(false);       // another archive's link, name or token never rides along
     clearNotes();
-    $('who').hidden = true; rescueSub(); $('who-list').textContent = '';
+    $('who').setAttribute('data-ready', ''); rescueSub(); $('who-list').textContent = '';
     $('dep-name').textContent = ''; $('dep-host').textContent = ''; $('dep-held').textContent = '';
     $('will-happen').textContent = '';
     showBrings(null);
@@ -869,6 +991,7 @@
     $('have-list').hidden = true; $('have-list').textContent = ''; $('restore').hidden = true;
     $('file-saved').hidden = true;
     $('steps').hidden = true; $('as-identity').hidden = true;
+    setStep(null);
     forgetWords();
     markHeld(null);
     showError('');
@@ -926,7 +1049,7 @@
       var form = $('deposit-form');
       if (form) {
         form.intake_url.value = link;                 // the link pasted above is the one the request goes to
-        form.deployment.value = r.j.intake_name;      // the intake's own name, so an alias still files to it
+        form.deployment.value = namedByLink = r.j.intake_name;      // the intake's own name, so an alias still files to it
       }
       linkInfo = r.j;
       linkInfo.looked = window.rrRestoreFirst.stripInvite(link).link;     // exactly what was looked up, token-free
@@ -1026,7 +1149,8 @@
       if (pw.length < window.mnemKeyfile.MIN_PASSWORD) {
         return showError('use a password of at least ' + window.mnemKeyfile.MIN_PASSWORD + ' characters');
       }
-      var suggested = 'mnem-' + dep + '-identity.backup.json';
+      var suggested = 'mnem-' + dep + '-identity.backup.json', here = place(), moved = 'the page moved to another identity — nothing was saved';
+      var confirmAt = '/api/join/' + encodeURIComponent(dep) + '/confirm-file' + who(), gate = pendingNow;
       var picking = window.showSaveFilePicker
         ? window.showSaveFilePicker({ suggestedName: suggested, types: [{ description: 'mnem identity backup',
             accept: { 'application/json': ['.json'] } }] }).catch(function (err) {
@@ -1035,6 +1159,7 @@
             })
         : Promise.resolve(null);
       var p = picking.then(function (handle) {
+        if (!here()) throw new Error(moved);
         return api('/backup-material').then(function (r) {
           if (!r.ok) throw new Error(r.j.error || r.j.detail || ('HTTP ' + r.status));
           var material = r.j;
@@ -1067,22 +1192,23 @@
       }).then(function (saved) {
         // ANOTHER FILE after the gate: saved and checked to open again, but not recorded — the gate keeps the first
         // backup only and refuses a second confirm
-        if (!pendingNow) return { ok: true, j: {} };
+        if (!gate) return { ok: true, j: {} };
         var fd = new FormData();
         var f = window.mnemKeyfile.confirmFields(saved.file, saved.name);
         Object.keys(f).forEach(function (k) { fd.append(k, f[k]); });
-        return fetch('/api/join/' + encodeURIComponent(dep) + '/confirm-file' + who(), { method: 'POST', body: fd })
+        return fetch(confirmAt, { method: 'POST', body: fd })
           .then(parse);
       });
       window.busy.wrap(btn, p, { label: 'locking and saving…' }).then(function (r) {
-        if (!r.ok) return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
         form.reset(); hideBoth(); hints();
+        if (!here()) return;
+        if (!r.ok) return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
         forgetWords();
         again = false;
         var done = $('file-saved');
         if (done && savedAs) { done.textContent = '✓ Encrypted backup saved: ' + savedAs + '.'; done.hidden = false; }
         return refresh();
-      }).catch(function (err) { showError(err && err.message ? err.message : String(err)); });
+      }).catch(function (err) { if (here() || (err && err.message === moved)) showError(err && err.message ? err.message : String(err)); });
     });
   })();
   (function () {
@@ -1090,12 +1216,14 @@
     form.addEventListener('submit', function (e) {
       e.preventDefault();
       showError('');
+      var here = place();
       window.busy.wrap(btn, api('/confirm-words', form), { label: 'checking…' }).then(function (r) {
+        if (!here()) { form.reset(); return; }
         if (!r.ok) return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
         form.reset();
         forgetWords();
         return refresh();
-      }).catch(function (err) { showError(String(err)); });
+      }).catch(function (err) { if (here()) showError(String(err)); });
     });
   })();
 
@@ -1198,6 +1326,7 @@
       });
     }
     function send(join, button) {
+      var here = place();
       var p = resolveArchive().then(function (res) {
         return keysToSend().then(function (keys) {
           var fd = new FormData();
@@ -1213,6 +1342,14 @@
       });
       return window.busy.wrap(button, p, { label: join ? 'adding your identity…' : 'asking the chain…' })
         .then(function (r) {
+          if (!here()) {
+            // the person went on with something else meanwhile. What they typed goes, and what was done is said
+            if (r.ok) {
+              form.reset(); forgetPackage(); syncDoor();
+              notice(r.j.identity + ' was restored on ' + r.dep + '. Choose it there to go on with it.');
+            }
+            return;
+          }
           if (!r.ok) {
             if (r.j.unseated) {
               $('restore-unseated-msg').textContent = r.j.error;
@@ -1236,7 +1373,7 @@
           $('restore-unseated').hidden = true;
           ident = r.j.identity; fresh = false; pinUrl();
           return loadWho().then(refresh);
-        }).catch(function (e) { showError(e && e.message ? e.message : String(e)); });
+        }).catch(function (e) { if (here()) showError(e && e.message ? e.message : String(e)); });
     }
     form.addEventListener('submit', function (e) {
       e.preventDefault(); showError(''); notice(''); $('restore-unseated').hidden = true;
@@ -1258,38 +1395,83 @@
 
   var ck = $('collect-keys');
   if (ck) ck.addEventListener('click', function () {
-    var note = $('collect-note'), g0 = gen, i0 = ident;
+    var note = $('collect-note'), here = place();
     showError('');
     var p = fetch('/api/archives/' + encodeURIComponent(dep) + '/collect-keys' + who(), { method: 'POST' }).then(parse);
     window.busy.wrap(ck, p, { label: 'collecting…' }).then(function (r) {
-      if (gen !== g0 || ident !== i0) return;       // the page moved to another archive or identity: not its answer
+      if (!here()) return;
       if (!r.ok) { note.className = 'note mono danger'; note.textContent = r.j.error || r.j.detail || ('HTTP ' + r.status); return; }
       note.className = 'note mono ok';
       note.textContent = (r.j.collected || []).length + ' key(s) collected' + (r.j.note ? ' — ' + r.j.note : '');
       window.rrGrantWords.show($('join-notice'), r.j.v1_for_born_native);     // outside the step this collect completes and hides
       return refresh();
-    }).catch(function (e) { if (gen !== g0 || ident !== i0) return; note.className = 'note mono danger'; note.textContent = String(e); });
+    }).catch(function (e) { if (!here()) return; note.className = 'note mono danger'; note.textContent = String(e); });
   });
-  wire('deposit-form', '/deposit', 'filing the join request on chain…');
+  wire('deposit-form', '/deposit', 'sending your request…');
+  // the name that came with the link above goes with that link: another one pasted here names its own archive
+  document.querySelector('#deposit-form [name=intake_url]').addEventListener('input', function () {
+    var f = $('deposit-form');
+    if (namedByLink && f.deployment.value === namedByLink) f.deployment.value = '';
+    namedByLink = '';
+  });
+  // A REQUEST CAN BE SENT AGAIN, waiting or refused: the intake keeps one per identity and the new one replaces it. The step
+  // on file does not change until it is sent, so the page goes on asking for an answer meanwhile.
+  function resending(on) {
+    $('deposit-title').textContent = on ? 'Send your request again' : 'Send the join request';
+    $('resend-line').hidden = !on;
+    $('no-name-ok').checked = false; $('no-name-line').hidden = true;     // "without my name" is said for one request, never for the next
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.resend'), function (b) {
+    b.addEventListener('click', function () {
+      showError('');
+      resending(true);
+      $('step-waiting').hidden = $('step-rejected').hidden = true;
+      $('step-deposit').hidden = false;
+      document.querySelector('#deposit-form [name=intake_url]').focus();
+    });
+  });
+  $('resend-cancel').addEventListener('click', function () { showError(''); refresh(); });
   function press(id, path, label) {
     $(id).addEventListener('click', function () {
       showError('');
-      // what the click was FOR: an answer that comes back after the page moved to another archive or identity is never
-      // stored under the new one
-      var d0 = dep, i0 = ident, g0 = gen;
+      var d0 = dep, i0 = ident, here = place();
+      if (id === 'poll') asking = true;
       window.busy.wrap($(id), api(path), { label: label }).then(function (r) {
+        if (id === 'poll') asking = false;
+        if (!here()) return;
         if (!r.ok) { showError(r.j.error || r.j.detail || ('HTTP ' + r.status)); return; }
-        if (id === 'poll' && d0 === dep && g0 === gen) {
+        if (id === 'poll') {
           seatPolled = { seat: r.j.seat || null, key: window.rrSeatWords.key(d0, r.j.identity || i0) };
         }
-        if (id === 'register' && d0 === dep && i0 === ident && g0 === gen && (r.j.different_key || []).length) {
+        if (id === 'register' && (r.j.different_key || []).length) {
           window.rrGrantWords.showDifferent($('join-notice'), r.j.different_key);     // outside the step this completes
         }
         return refresh();
-      }).catch(function (e) { showError(String(e)); });
+      }).catch(function (e) { if (id === 'poll') asking = false; if (here()) showError(String(e)); });
     });
   }
   press('poll', '/poll', 'asking the custodian…');
+  // choosing again loses nothing: a join that was sent stays sent, and the line at the top of the page leads back to it
+  $('change-archive').addEventListener('click', function () {
+    if (!mayLeaveWords()) return;
+    var u = new URL(location.href);
+    ['archive', 'identity', 'new', 'expect', 'restore'].forEach(function (k) { u.searchParams.delete(k); });
+    history.replaceState(null, '', u.toString());
+    $('link').value = ''; $('alias-row').hidden = true;
+    resetView();
+    $('link').focus();
+  });
+  $('change-who').addEventListener('click', function () {
+    if (!mayLeaveWords()) return;
+    forgetWords();
+    // the step on screen belonged to the identity being let go: it is off the page BEFORE anything is asked, or a click
+    // in between would act with no identity named, which the room takes as the archive's active one
+    gen += 1;
+    ident = null; fresh = false; again = false; pinUrl(); notice('');
+    $('steps').hidden = true; $('as-identity').hidden = true; setStep(null);
+    window.busy.wrap($('change-who'), loadWho(), { label: 'reading…' })       // where each identity stands now
+      .catch(function (e) { showError(String(e)); });
+  });
   // a link from the switcher (“New identity…”) or a resumed join names its archive — and, when it names the
   // identity or asks for a new one, that choice too: shown selected and carried on. A bare `?archive=` only opens
   // the archive with its default selected, and waits for Continue.
@@ -1306,7 +1488,11 @@
   function takeHash() {
     var link = inviteFromHash(location.hash);
     if (!link) return false;
-    history.replaceState(null, '', location.pathname + location.search);
+    var u = new URL(location.href);
+    u.hash = '';
+    if (!mayLeaveWords()) { history.replaceState(null, '', u.toString()); return true; }
+    ['archive', 'identity', 'new', 'expect', 'restore'].forEach(function (k) { u.searchParams.delete(k); });
+    history.replaceState(null, '', u.toString());
     resetView();
     $('link').value = link;
     nameInviteHost(link);
@@ -1329,14 +1515,15 @@
   // idempotent — re-setting the same channel is a no-op migration, never a second seat
   var bind = $('bind-principal');
   if (bind) bind.addEventListener('click', function () {
-    var note = $('bind-note');
+    var note = $('bind-note'), here = place();
     note.className = 'note mono'; note.textContent = 'submitting…'; bind.disabled = true;
     api('/bind-principal').then(function (r) {
       bind.disabled = false;
+      if (!here()) { note.textContent = ''; return; }
       if (!r.ok) { note.className = 'note mono danger'; note.textContent = r.j.error || ('HTTP ' + r.status); return; }
       note.className = 'note mono ok';
       note.textContent = r.j.submitted ? ('set via ' + r.j.via) : (r.j.note || 'already set');
       refresh();
-    }).catch(function (e) { bind.disabled = false; note.className = 'note mono danger'; note.textContent = String(e); });
+    }).catch(function (e) { bind.disabled = false; if (!here()) { note.textContent = ''; return; } note.className = 'note mono danger'; note.textContent = String(e); });
   });
 })();

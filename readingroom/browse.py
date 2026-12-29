@@ -255,6 +255,34 @@ class BrowseService:
             return None
         return None
 
+    def keyring_leaves(self, archive: str, principal_book: str) -> tuple:
+        """Every `.yobj` under `/keyring` of the principal book, flat or role-grouped
+        (`/keyring/<role>/<aa>/<bb>/<project>/<book>.yobj`): `(paths, {path: kuri}, whether a folder could not be
+        listed)`. Raises when `/keyring` itself cannot be."""
+        leaves: list = []
+        kuris: dict = {}
+        unlisted = False
+        stack = ["/keyring"]
+        while stack:
+            folder = stack.pop()
+            try:
+                entries = self.list_all(archive, principal_book, folder)
+            except JoinError:
+                if folder == "/keyring":
+                    raise
+                unlisted = True
+                continue
+            for e in entries:
+                path = e.get("path")
+                if not path or path == folder:
+                    continue
+                if e.get("is_folder"):
+                    stack.append(path)
+                elif path.endswith(".yobj"):
+                    leaves.append(path)
+                    kuris[path] = e.get("kuri")
+        return leaves, kuris, unlisted
+
     def collect_keys(self, archive: str) -> dict:
         """Collect every content key the custodian has SEALED TO THIS OPERATOR and not yet held.
 
@@ -299,31 +327,12 @@ class BrowseService:
         del keys
         held = self.books._held(archive)
 
-        # every `.yobj` under /keyring, flat or role-grouped (`/keyring/<role>/<aa>/<bb>/<project>/<book>.yobj`)
-        leaves: list = []
-        kuris: dict = {}
-        unlisted = False
-        stack = ["/keyring"]
-        while stack:
-            folder = stack.pop()
-            try:
-                entries = self.list_all(archive, pb["book"], folder)
-            except JoinError:
-                if folder == "/keyring":
-                    return {"collected": [], "skipped": sorted(held), "errors": {}, "v1_for_born_native": [],
-                            "different_key": self.books.different_keys(archive), "unchecked": False, "retry": True,
-                            "note": "no /keyring folder in the principal book yet — nothing delivered"}
-                unlisted = True
-                continue
-            for e in entries:
-                path = e.get("path")
-                if not path or path == folder:
-                    continue
-                if e.get("is_folder"):
-                    stack.append(path)
-                elif path.endswith(".yobj"):
-                    leaves.append(path)
-                    kuris[path] = e.get("kuri")
+        try:
+            leaves, kuris, unlisted = self.keyring_leaves(archive, pb["book"])
+        except JoinError:
+            return {"collected": [], "skipped": sorted(held), "errors": {}, "v1_for_born_native": [],
+                    "different_key": self.books.different_keys(archive), "unchecked": False, "retry": True,
+                    "note": "no /keyring folder in the principal book yet — nothing delivered"}
 
         by_book: dict = {}
         held_leaves: dict = {}

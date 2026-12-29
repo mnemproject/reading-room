@@ -189,10 +189,16 @@ class NamespaceService:
         # that arrived mid-build would be hidden behind a stale tree for a whole TTL
         self._generation = 0
         self._lock = threading.Lock()
+        self._note_writes: Optional[Callable[..., Any]] = None
 
     def attach_services(self, services: Callable[[str], list]) -> None:
         """Wired once the mailbox exists (it is built after this service): where the delivered copies are read from."""
         self._services = services
+
+    def attach_writes(self, note: Callable[..., Any]) -> None:
+        """`note(archive, identity, address, path, channel)` is told of a namespace the chain seats the person on as an actant,
+        or of None when it seats them on none, each time a tree is read that knows (`readingroom.first_steps`). A note that fails costs the tree nothing."""
+        self._note_writes = note
 
     # -- reading the chain ----------------------------------------------------------------------------
     def _grant_namespaces(self, archive: str) -> list:
@@ -361,9 +367,23 @@ class NamespaceService:
             gen = self._generation
         tree = self._build(archive, holdings)
         with self._lock:
-            if self._generation == gen:          # forgotten while building: answer, but keep nothing
+            current = self._generation == gen
+            if current:                          # forgotten while building: answer, but keep nothing
                 self._cache[key] = (now, tree)
+        if current and self._note_writes is not None and key[1] and self._writes(tree) is not None:
+            path = self._writes_in(tree)
+            try:
+                self._note_writes(archive, key[1], tree["address"], path, tree["nodes"][path].get("channel") if path else None)
+            except Exception:  # noqa: BLE001 — a note beside the tree, never a reason not to show it
+                pass
         return tree
+
+    @staticmethod
+    def _writes_in(tree: dict) -> Optional[str]:
+        """The path of a namespace the chain says the person is an ACTANT of, or None."""
+        if tree.get("source") != SOURCE_CHAIN:
+            return None
+        return next((p for p, n in tree["nodes"].items() if n.get("seat") == "actant" and p != "/" + UNSORTED), None)
 
     def forget(self, archive: Optional[str] = None) -> None:
         """Drop the cached tree — every identity's on `archive` (all archives when None): the next read asks the
@@ -1043,10 +1063,13 @@ class NamespaceService:
         """Whether the person holds an ACTANT seat on any namespace of this archive, ARCHIVED ONES INCLUDED (an
         archived namespace keeps its seats, O11; the home only stops listing it). None when the chain was not read,
         so seats are unknown. Read from the same cached tree the home groups by ("Try mnembyte", hosting §1a)."""
-        tree = self._tree(archive, holdings)
+        return self._writes(self._tree(archive, holdings))
+
+    @classmethod
+    def _writes(cls, tree: dict) -> Optional[bool]:
         if tree.get("source") != SOURCE_CHAIN:
             return None
-        if any(n.get("seat") == "actant" for p, n in tree["nodes"].items() if p != "/" + UNSORTED):
+        if cls._writes_in(tree) is not None:
             return True
         return False if tree["seated"]["known"] else None       # a list cut short proves no absence
 

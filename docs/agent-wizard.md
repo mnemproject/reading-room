@@ -51,6 +51,14 @@ an earlier one. None means nobody can tell, and the stored decision stands. `per
 person's own word. The home's setup uses both, with its own definitions in `readingroom/data/wizards/mnembyte/`:
 `docs/mnembyte-setup.md`.
 
+The other wizards use it with `readingroom/first_steps.py`: a namespace that was made and a first file that was pushed count as done
+in **First steps** (`first-steps`), whoever did them. The local Archivist's page ticks its own last steps from the same record,
+with `GET /api/first-steps?genesis=<0x…>`. A namespace counts when the person's own request for one was answered with one, or when the
+chain seats them as an actant of one. A book of theirs in somebody else's namespace does not count. That call also has the room read
+its mail, at most once in 30 seconds, and waits 2 seconds for it: what a slower read finds shows the next time.
+Two limits: over the relay the room cannot read seats, so there only an answered request counts; and the mail of an identity whose key
+is in a browser extension is not read by that call (it would ask the person to sign), only when they open the room. A step's id there is the conversation's id, so do not rename one.
+
 ## API
 
 The routes are listed at the top of `readingroom/wizards_api.py`. The person's acts are `accept`, `edit`, `skip`, `reopen`

@@ -2,7 +2,7 @@
 {% block title %}Join an archive{% endblock %}
 {% block content %}
 <h1 class="join-title">Join an archive</h1>
-<p class="sub">Paste the link your custodian sent you. You join nothing until you confirm on the next step, and your
+<p class="sub" id="join-intro">Paste the link your custodian sent you. You join nothing until you confirm on the next step, and your
 keys never leave this computer.</p>
 
 <div id="wizard">
@@ -10,7 +10,7 @@ keys never leave this computer.</p>
        find an invite: the words (12 classic, 24 post-quantum) or the encrypted backup file come first, then the archive. -->
   <section id="restore-first" class="join-section">
     <!-- one line while closed: first in order, but it never crowds out the link box -->
-    <div class="restore-line">
+    <div class="restore-line" id="restore-line">
       <div><h2>Already have an identity?</h2> Bring it back first. No invite is needed.</div>
       <button type="button" id="restore-open" class="secondary" aria-controls="restore" aria-expanded="false">Restore my identity</button>
     </div>
@@ -123,6 +123,8 @@ keys never leave this computer.</p>
   <!-- 2 · WHO YOU JOIN AS. Built from /api/join/<archive>/who: the identities this room holds there, the ones on
        other archives that could join with the same keys, and minting a new one. Exactly one is selected and
        visibly so, and #will-happen says in words what Continue will do. Nothing is done until Continue. -->
+  <p id="done-archive" class="join-done" hidden><span class="tick" aria-hidden="true">✓</span> <span>Archive: <strong id="done-archive-name"></strong></span>
+    <button type="button" id="change-archive" class="secondary">Use a different link</button></p>
   <section id="who" class="join-section" hidden>
     <h2>2 · Who you join as</h2>
     <p id="name-line" class="sub mono">archive <strong id="dep-name"></strong> <span id="dep-host"></span></p>
@@ -140,11 +142,13 @@ keys never leave this computer.</p>
     <!-- what the invite brings (the custodian's preview at the intake), shown before the deposit -->
     <div id="invite-brings" class="invite-brings" aria-live="polite" hidden></div>
     <p id="will-happen" class="will-happen" aria-live="polite"></p>
-    <button id="go">Continue</button>
+    <button id="go" class="primary next">Continue</button>
   </section>
 
   <!-- 3 · the join itself, for exactly the identity named in this banner -->
+  <div id="done-who" class="join-done" hidden><span class="tick" aria-hidden="true">✓</span>
   <p id="as-identity" class="join-as mono" hidden></p>
+    <button type="button" id="change-who" class="secondary">Change who joins</button></div>
 
   <section id="steps" hidden>
     <div id="step-mint" hidden>
@@ -165,7 +169,7 @@ keys never leave this computer.</p>
             <code>-</code>, <code>_</code> or <code>.</code>. Your custodian sees it on the approval card, and it must differ
             from your other machines' nicknames.</p>
         </div>
-        <button class="big">Mint identity</button>
+        <button class="big primary">Mint identity</button>
       </form>
     </div>
 
@@ -211,7 +215,7 @@ keys never leave this computer.</p>
              mint's answer and the clock, in the page only; never logged, stored, put in a URL or sent anywhere. -->
         <div id="words-paper" class="mono words-paper" aria-label="write this on the paper too"></div>
         <ol id="words-list" class="mono words-grid"></ol>
-        <button type="button" id="words-written">I've written them down</button>
+        <button type="button" id="words-written" class="primary next">I've written them down</button>
       </div>
       <!-- THE SECOND PHRASE (design PD6, build plan N5): the 24 PQ words, shown once, after the account words and on their own
            page, under the warning. They live in the same page variable as the account words and nowhere else. -->
@@ -221,7 +225,7 @@ keys never leave this computer.</p>
           encryption key comes from them alone. <strong>Write them on the same paper, under the heading “PQ words”, in
           order.</strong> They are shown this once.</p>
         <ol id="pq-list" class="mono words-grid"></ol>
-        <button type="button" id="pq-written">I've written them down</button>
+        <button type="button" id="pq-written" class="primary next">I've written them down</button>
         <button type="button" id="pq-back" class="secondary">Show the account words again</button>
       </div>
       <div id="words-check" hidden>
@@ -230,7 +234,7 @@ keys never leave this computer.</p>
           <div id="words-checks"></div>
           <p class="sub" id="pq-ask" hidden>And these of your 24 PQ words:</p>
           <div id="pq-checks" hidden></div>
-          <button>Check my words</button>
+          <button class="primary next">Check my words</button>
           <button type="button" id="words-back" class="secondary" hidden>Show the words again</button>
         </form>
       </div>
@@ -256,7 +260,7 @@ keys never leave this computer.</p>
             </div>
             <p class="note" id="pw-match">the two must match</p>
           </div>
-          <button class="big" id="file-save">Choose where to save…</button>
+          <button class="big primary next" id="file-save">Choose where to save…</button>
           <button type="button" class="secondary" id="backup-again-cancel" hidden>Not now</button>
           <p class="note">Opens your computer's save dialog, so you pick the folder or the pen drive. Where a browser has
             no save dialog, the file goes to its downloads folder, and this page says so.</p>
@@ -271,7 +275,9 @@ keys never leave this computer.</p>
       <button type="button" id="backup-again-btn" class="secondary">Save an encrypted backup file…</button></p>
 
     <div id="step-deposit" hidden>
-      <h2>Send the join request</h2>
+      <h2 id="deposit-title">Send the join request</h2>
+      <p class="sub" id="resend-line" hidden>This replaces the request you sent before. Your identity and its backup stay as they are.
+        <button type="button" id="resend-cancel" class="linkish">Never mind</button></p>
       <!-- PD6: the warning again, before anything is sent, for a born-post-quantum-native identity (N5) -->
       <p class="sub danger-note" id="pq-warning-again" hidden></p>
       <p class="sub">The intake URL, or the invite link the custodian sent you — it already carries the
@@ -283,11 +289,14 @@ keys never leave this computer.</p>
           <label for="deposit-full-name" style="display:block;font-weight:600;font-size:1.05em">Your name, exactly as it is written in the custodian console</label>
           <p class="note" style="margin:6px 0 8px">If your custodian made a place for you in the directory first (a <b>named invite</b>), type your
             name <b>exactly as it appears on your person in the custodian console</b>: same spelling, same spaces. The custodian
-            checks it against theirs, and a different name is refused. Leave it empty only for an ordinary invite.</p>
+            checks it against theirs, and a different name is refused.</p>
           <input id="deposit-full-name" name="full_name" placeholder="your name as in the custodian console"
                  autocomplete="off" maxlength="120" style="width:100%;font-size:1.05em">
+          <!-- a request without the name is refused at the custodian's end, long after this page: so it is asked here -->
+          <label id="no-name-line" hidden style="display:block;margin-top:8px"><input type="checkbox" id="no-name-ok">
+            Send it without my name. My custodian has not added me as a person.</label>
         </div>
-        <button>Send join request</button>
+        <button class="primary next">Send join request</button>
         <details>
           <summary class="mono">the link didn't carry it</summary>
           <p class="note">An intake that fronts several archives needs the name, and a token sent to you
@@ -303,19 +312,21 @@ keys never leave this computer.</p>
       <h2>Waiting for the custodian</h2>
       <p class="sub">Request <span id="req-uuid" class="mono"></span> is with the custodian.</p>
       <p id="seat-progress" class="note" aria-live="polite" hidden></p>
-      <button id="poll">Poll now</button>
+      <p class="note">This page asks again by itself while it is open. If you leave, every page of this room shows the way back.</p>
+      <button id="poll" class="primary next">Poll now</button>
+      <p class="note">Left your name out, or wrote it differently from the custodian?
+        <button type="button" class="linkish resend">Send the request again</button></p>
     </div>
 
     <div id="step-register" hidden>
-      <h2>Accepted — register</h2>
-      <p class="sub">Registration is two acts: your delivered keys are unwrapped into your keyring, and
-        your address is pointed at your principal book on chain. Until that second act lands your
-        custodian cannot reach you — replies, relayed requests and curated shares all resolve through it.</p>
-      <button id="register">Unwrap keys and register</button>
+      <h2>Accepted: one step left</h2>
+      <p class="sub">The custodian said yes. This opens the keys they sent you and tells the archive where to reach you.
+        Until you press it, you cannot open the archive.</p>
+      <button id="register" class="primary next huge">Unwrap keys and register</button>
       <div id="restored-keys" hidden>
         <p class="sub">This identity came back from its recovery words, so its keys come from the grants your
           custodian filed in your principal book.</p>
-        <button id="collect-keys">Collect my keys</button>
+        <button id="collect-keys" class="primary next">Collect my keys</button>
         <span class="note mono" id="collect-note"></span>
       </div>
     </div>
@@ -334,12 +345,17 @@ keys never leave this computer.</p>
       <!-- THE WAY IN (2026-12-03): registering used to end on a keyring path and nowhere to go. The archive's home
            (its projects and books) is one click on, AS the identity this step shows: when that is not the archive's
            active identity, the link says so and makes it active first (the switcher's own route). -->
-      <p><a id="open-archive" class="btn big" href="/">Open the archive</a></p>
+      <!-- then the chat takes over: the First steps wizard, one prompt at a time -->
+      <p class="sub">You are in. Your chat can take you from here: your first namespace, your first book and your first file.</p>
+      <p><a id="first-steps" class="btn big primary next" href="/">Go on with your chat</a>
+        <a id="open-archive" class="btn big" href="/">Open the archive</a></p>
     </div>
 
     <div id="step-rejected" hidden>
       <h2>The custodian answered</h2>
       <p class="sub" id="reject-reason"></p>
+      <p class="sub">You can correct it and ask again with the same identity. You need an invite link that still works.</p>
+      <button type="button" class="primary next resend">Send the request again</button>
     </div>
   </section>
 

@@ -25,7 +25,7 @@ import re
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
-from . import archivist
+from . import archivist, first_steps
 from .blob_ledger import BlobLedger
 from .books import BookService
 from .session import JoinError, _call
@@ -85,6 +85,8 @@ _STAR_MARKER_PATH = "/lists/starred/list.yobj"
 # and nobody links it. Exempt the same way: the ytype AND the path.
 CLEANUP_DONE_YTYPE = "/ytypes/key_cleanup_done/"
 _CLEANUP_DONE_PATH_RE = re.compile(r"/cleanup/done/[A-Za-z0-9-]{1,128}\.yobj")
+# KEPT VERSIONS (readingroom/keep.py): a private version, its fingerprint and its project's making record, in a home's
+# library. Private bookkeeping of one person's own work, never intake. Exempt the same way: the ytype AND its path.
 _HEX2 = r"[0-9a-f]{2}"
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 ENTITY_LAYOUT = {
@@ -138,10 +140,13 @@ class WaitingTargets(JoinError):
 
 
 def graph_exempt_kind(path: str, ytype: Optional[str]) -> Optional[str]:
-    """"conversation", "entity", "star", "cleanup", or None. Each needs the declared ytype AND the path that ytype lives at."""
+    """"conversation", "entity", "star", "cleanup", "version", or None. Each needs the declared ytype AND the path that ytype lives at."""
     from .conversation import _PATH_RE
+    from .keep_records import PATHS as VERSION_PATHS
     if not isinstance(path, str) or not isinstance(ytype, str):
         return None
+    if ytype in VERSION_PATHS and VERSION_PATHS[ytype].fullmatch(path):
+        return "version"
     if ytype == CONVERSATION_YTYPE and _PATH_RE.fullmatch(path):
         return "conversation"
     if ytype == CLEANUP_DONE_YTYPE and _CLEANUP_DONE_PATH_RE.fullmatch(path):
@@ -814,6 +819,17 @@ class StagingService:
                 derivatives = [kuri]
             self._blobs(archive, book).add(kuri, len(data), derivatives)
         return {"kuri": kuri, "ypath": ypath_for(book, kuri), "size": len(data), "derivative_kuris": derivatives}
+
+    def put_file(self, archive: str, book: str, f, size: int, observe=None) -> dict:
+        """`put_blob` for an open file of any size, a chunk at a time and never whole in memory. `observe(bytes)` sees each
+        chunk as it is read, for a hash of the caller's own."""
+        from content.files import ypath_for
+        with self.stage_lock(archive, book):
+            kl, _ = self._kl(archive, book)
+            put = _call(kl.put_stream, f, size_hint=size, in_flight=SEAL_IN_FLIGHT, observe=observe)
+            self._blobs(archive, book).add(put["kuri"], int(put["size"]), list(put["derivative_kuris"]))
+        return {"kuri": put["kuri"], "ypath": ypath_for(book, put["kuri"]), "size": int(put["size"]),
+                "derivative_kuris": list(put["derivative_kuris"])}
 
     # The same two steps for a GROUP. One at a time, an importer's record costs ~10 round trips (each folder on its
     # path listed again, the root read again, two writes, the record read back), seconds each: days for 100,000
@@ -1832,6 +1848,21 @@ class StagingService:
                 self._save(archive, book, kl)
             return removed
 
+    def refuse_app_staged(self, archive: str, book: str) -> None:
+        """Under the stage lock: refuse a push from anywhere but the app's own request while an app has changes staged in this book."""
+        if self.app_owned_check is None:
+            return
+        try:
+            theirs = self.app_owned_check(archive, book)
+        except OSError as e:
+            raise JoinError(f"could not check whether an app staged changes here ({e}); nothing was pushed")
+        if theirs:
+            raise JoinError(
+                f"an app staged changes in this book ({', '.join(theirs[:5])}"
+                f"{' …' if len(theirs) > 5 else ''}); an app can still change them while you read, so they are "
+                "pushed only from that app's own push request (Services → the request), which pins exactly "
+                "what you read. Cancel that request or unstage them first. Nothing was pushed.")
+
     def approve(self, archive: str, book: str, message: Optional[str] = None,
                 expect_paths: Optional[list] = None, expect_identity: Optional[str] = None,
                 expect_actions: Optional[list] = None, confirm_unlinked: Optional[list] = None,
@@ -1864,17 +1895,8 @@ class StagingService:
         try:
             # UNDER THE STAGE LOCK: checked earlier, an app's write could slip in between the check and the lock, and a
             # caller that sends no paths (the review page) would push it unseen
-            if expect_actions is None and self.app_owned_check is not None:
-                try:
-                    theirs = self.app_owned_check(archive, book)
-                except OSError as e:
-                    raise JoinError(f"could not check whether an app staged changes here ({e}); nothing was pushed")
-                if theirs:
-                    raise JoinError(
-                        f"an app staged changes in this book ({', '.join(theirs[:5])}"
-                        f"{' …' if len(theirs) > 5 else ''}); an app can still change them while you read, so they are "
-                        "pushed only from that app's own push request (Services → the request), which pins exactly "
-                        "what you read. Cancel that request or unstage them first. Nothing was pushed.")
+            if expect_actions is None:
+                self.refuse_app_staged(archive, book)
             for check in self.batch_checks:
                 check(archive, book)
             return self._approve_locked(archive, book, message, expect_paths, expect_actions,
@@ -2055,6 +2077,9 @@ class StagingService:
             with contextlib.suppress(Exception):      # a note for `head`, never worth a landed push
                 self.books.note_push(archive, book, out["commit_kuri"], out["origin_root"], view.get("seq"),
                                      view.get("from_root_kuri"))
+            with contextlib.suppress(Exception):      # and one for the person's first steps
+                first_steps.note_push(self.books.join, archive, self.books.coords(archive, book).get("label"), book,
+                                      out["commit_kuri"], _now())
         return out
 
     def current_record(self, archive: str, book: str, path: str, kuri: Optional[str] = None) -> dict:

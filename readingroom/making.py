@@ -94,9 +94,17 @@ def _text(value: Any, what: str, limit: int, required: bool = True) -> str:
     return s
 
 
+def _slug(title: str) -> str:
+    """A title in letters that make no path (夜の電車, இரவு) still names a project."""
+    try:
+        return ML.slug(title)
+    except JoinError:
+        return "project"
+
+
 def record_path(m: dict) -> str:
     d, hm, tail = m["id"].split("-")
-    return f"{ROOT}/{d[:4]}/{d[4:6]}/{d[6:]}/{hm}-{ML.slug(m['title'])}-{tail}.yobj"
+    return f"{ROOT}/{d[:4]}/{d[4:6]}/{d[6:]}/{hm}-{_slug(m['title'])}-{tail}.yobj"
 
 
 def _files_of(rec: dict) -> list:
@@ -227,7 +235,6 @@ class MakingService:
     # ---------------------------------------------------------------- start, list, end
     def start(self, title: str, folder: str, *, for_sale: bool = False) -> dict:
         title = _text(title, "what you are making", 120)
-        ML.slug(title)                               # the saved record needs a name: refuse now, not at the end
         folder, at = self._folder(folder), _now()
         with self._lock:
             for m in self._all():
@@ -755,7 +762,7 @@ class MakingService:
                               "yobj": uri, "yobj_label": u["work"].get("title") or uri})
         return {"ytype": YTYPE, "ytype_label": doc["label"], "ytype_version": doc["$version"],
                 "ytype_uri": f"https://yettagam.net/ytypes/{TYPE_NAME}/{doc['$version']}/{TYPE_NAME}.ytype", "uuid": m["uuid"],
-                "name": ML.slug(m["title"]), "label": m["title"], "description": f"What went into “{m['title']}”", "graph": graph,
+                "name": _slug(m["title"]), "label": m["title"], "description": f"What went into “{m['title']}”", "graph": graph,
                 "making_id": m["id"], "title": m["title"], "started_at": m["started_at"], "saved_at": _iso(_now()),
                 "for_sale": m["for_sale"], "uses": uses,
                 # the file and its digest would name a work that was only looked at: those stay on this computer

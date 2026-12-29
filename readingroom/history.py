@@ -365,6 +365,20 @@ class HistoryService:
             return {"known": False, "commit": commit, "why": "the commit that wrote it is not verifiably signed"}
         return {"known": True, "signer": signer, "commit": commit}
 
+    def written_under(self, archive: str, book: str, prefix: str) -> list:
+        """Every write in this book's history to a path that starts with `prefix`, oldest first, from the ancestry index:
+        `{path, kuri, change, commit, signer, verified, staged}`. `staged`: the commit says how many staged changes it was
+        made from, so it is its signer's own word; one without that (a merge) may carry what somebody else wrote."""
+        key, _head = self.index(archive, book)
+        store, _kl = self._store(archive, book)
+        with contextlib.closing(self._db()) as con:
+            rows = con.execute("SELECT d.path, d.doc_kuri, d.change, a.kuri, a.signer, a.verified FROM anc_docs d JOIN anc a "
+                               "ON a.book=d.book AND a.idx=d.idx WHERE d.book=? AND d.path>=? AND d.path<? ORDER BY d.idx",
+                               (key, prefix, prefix + "\U0010ffff")).fetchall()
+            staged = {c: bool(self._commit(store, c, con=con).get("actions_count")) for c in {r[3] for r in rows}}
+        return [{"path": p, "kuri": k, "change": ch, "commit": c, "signer": s, "verified": bool(v), "staged": staged[c]}
+                for p, k, ch, c, s, v in rows]
+
     def version_at(self, archive: str, book: str, path: str, uuid: str, commit: str) -> dict:
         """The record with `uuid` AS COMMIT `commit` WROTE IT at `path`. The commit must be in THIS book's history
         (the ancestry index: a commit of another book or of a branch the head does not descend from is refused),

@@ -229,7 +229,11 @@
         if (current !== want) return;
         reach.textContent = '';
         var pc = p.ok ? p.j : null;
-        if (!pc || !pc.known) { reach.appendChild(chip('reachability unknown', 'warn')); reach.title = (pc && pc.note) || (p.j && p.j.error) || ''; return; }
+        if (!pc || !pc.known) {
+          reach.textContent = 'could not check whether others can write to you';
+          reach.title = (pc && pc.note) || (p.j && p.j.error) || '';
+          return;
+        }
         if (pc.set) {
           reach.appendChild(document.createTextNode('principal book on '));
           reach.appendChild(window.chainText.channel(pc.channel));
@@ -529,7 +533,13 @@
       return b;
     }
     if (!bk.has_key) asks.appendChild(ask('grant_read', 'ask read'));
-    if (!writer) asks.appendChild(ask('grant_write', 'ask write'));
+    // what a person seldom needs folds away: the room often cannot tell that they may already write, so a button beside
+    // every book read as something still to do
+    var more = document.createElement('details'); more.className = 'row-more';
+    var moreHead = document.createElement('summary');
+    moreHead.className = 'note'; moreHead.textContent = 'more';
+    more.appendChild(moreHead);
+    if (!writer) more.appendChild(ask('grant_write', 'ask write'));
     // ASK TO DEPLOY — a CODE book only, and only while nothing is running from it. A second deploy over
     // a live service is a REDEPLOY, which is a different act with a different blast radius, so it is not
     // reachable by the control that means "there is nothing here yet". The room FILES; the custodian
@@ -553,8 +563,9 @@
       why.textContent = bk.project_uuid
         ? 'deploy needs this book’s channel — it is not recorded here'
         : 'deploy needs this book’s project — ask your custodian to share it';
-      asks.appendChild(why);
+      more.appendChild(why);
     }
+    if (more.children.length > 1) asks.appendChild(more);
     asks.appendChild(askNote);
     tr.appendChild(td(asks));
     var anchorCell = td(bk.held === false ? '—' : window.busy.node('reading…'));
@@ -634,6 +645,10 @@
   // principal book; this unwraps it into the room's keyring. Tried once per load when a held book still
   // reads `no key`, so a granted seat turns into `key held` without a CLI step; the outcome is said in the
   // holdings note rather than silently changing a chip.
+  function showDifferentKeys(books) {
+    window.rrGrantWords.showDifferent($('different-key-note'), books, true);
+    window.rrKeySwitch.show($('different-key-rows'), current, books, function () { loadBooks(false); });
+  }
   var collecting = false;
   function collectKeys() {
     if (collecting) return Promise.resolve();
@@ -643,7 +658,7 @@
       .then(function (r) {
         collecting = false;
         if (current !== want || !r.ok) return;
-        window.rrGrantWords.showDifferent($('different-key-note'), r.j.different_key);
+        showDifferentKeys(r.j.different_key);
         var got = (r.j.collected || []).length, errs = Object.keys(r.j.errors || {});
         if (got) { say('holdings', 'collected ' + got + ' key(s) your custodian sealed to you', 'ok'); loadBooks(false); }
         else if (errs.length) say('holdings', 'a delivered key did not unwrap: ' + errs.map(function (b) { return b.slice(0, 8) + ' — ' + r.j.errors[b]; }).join('; '), true);
@@ -751,9 +766,9 @@
       }
       var h = r.j;
       offeredApexes = (h.offered && h.offered.apexes) || [];
-      $('holdings-note').textContent = h.note || '';
+      $('holdings-note').textContent = '';          // `h.note` explains the grouping by project, which this page no longer has
       if (current === want) window.rrGrantWords.show($('v1-grants-note'), h.v1_for_born_native);
-      if (current === want) window.rrGrantWords.showDifferent($('different-key-note'), h.different_key);
+      if (current === want) showDifferentKeys(h.different_key);
       if (window.rrYourFolder && $('your-folder')) window.rrYourFolder.render($('your-folder'), h.your_folder);
       // any held book without its key → one collection attempt (a re-render after it, never a loop)
       if (tryCollect !== false) {
@@ -775,8 +790,10 @@
       }
       if (bn.source === 'records' && bn.note) {
         var src = document.createElement('p'); src.className = 'note';
-        src.textContent = 'The chain could not be read here, so books are placed only where a record names their namespace, ' +
-                          'and seats are not shown: ' + bn.note;
+        // said ONCE for the whole list; the groups and rows below do not repeat it
+        src.id = 'chain-unread';
+        src.textContent = 'These books are listed from what your custodian sent you, so one may be missing. Your seat ' +
+                          'on each is not shown: ' + bn.note + '.';
         host.appendChild(src);
       }
       // THE HOME LISTS THE NAMESPACES YOU ARE SEATED IN, starred first (design: namespaces-and-services §1, §3). A
@@ -784,7 +801,7 @@
       // (`/n/…`) is the working view. A star is a record in your principal book (staged, not pushed).
       // WHICH FOLDERS YOU ARE SEATED ON is the chain's to say: not asked, or not to the end, is unknown, never "none"
       var sd = bn.seated || {};
-      if (sd.known === false) {
+      if (sd.known === false && !(bn.source === 'records' && bn.note)) {
         var su = document.createElement('p'); su.className = 'note'; su.id = 'seated-unknown';
         su.textContent = 'This page could not look up all the folders your address is seated on, so some may be missing' +
                          (sd.why && sd.why !== bn.note ? ': ' + sd.why : '') + '.';
@@ -835,9 +852,12 @@
         var al = document.createElement('a'); al.className = 'hash';
         al.href = '/n/' + encodeURIComponent(current) + u.path.split('/').map(encodeURIComponent).join('/') + (u.path === '/design' ? '/' : '');
         al.textContent = 'open the namespace →';
-        host.appendChild(group('seat not confirmed · ' + u.path,
-                               u.invited_as ? 'an invite named this namespace (as ' + u.invited_as + '); the chain was not asked' :
-                                              'you hold books recorded here; the chain was not read',
+        // nobody asked the chain (`records`): the line above says so, and nothing here is in doubt. When the chain WAS
+        // read and did not say you hold a seat, that is this group's own news.
+        var unasked = bn.source === 'records' && !!bn.note;
+        host.appendChild(group((unasked ? 'namespace · ' : 'seat not confirmed · ') + u.path,
+                               u.invited_as ? 'an invite named this namespace (as ' + u.invited_as + ')' :
+                                              (unasked ? '' : 'the chain could not be read for the books here'),
                                u.books || [], function (bk) { return bk.why || ''; }, [], [al]));
       });
       if ((bn.other || []).length) {
@@ -845,8 +865,11 @@
                                bn.other, function (bk) { return bk.why || ''; }));
       }
       if ((bn.unread || []).length) {
-        host.appendChild(group('not placed', 'the chain was not read for these and no record names their namespace',
-                               bn.unread, function (bk) { return bk.why || ''; }));
+        host.appendChild(group('namespace not known', 'no record says which namespace these books are in',
+                               bn.unread, function (bk) {
+                                 if (bk.why === 'its channel is not known') return bk.why;      // a missing record, not the chain
+                                 return bk.why && bk.why !== bn.note ? 'the chain could not be read for this book: ' + bk.why : '';
+                               }));
       }
       // what was SHARED with you and is not held: shown apart, so the listing never implies possession
       var off = h.offered || {};

@@ -1,0 +1,72 @@
+{
+  "id": "first-steps",
+  "version": 1,
+  "title": "First steps in your archive",
+  "about": "You have joined. Your chat takes you from here: a place for your things, your first books, your first file. The steps marked optional can wait or be skipped.",
+  "conversations": [
+    {
+      "id": "check",
+      "title": "See where you stand",
+      "why": "Your chat checks that you are fully in before anything is made.",
+      "needs": [],
+      "done_when": "You know what you can open, and nothing is stopping you from adding to the archive.",
+      "prompt": "I have just joined the archive \"{archive}\". Check that I am ready to use it.\n\nLook at whether my join is finished, which books I can open, which namespaces there are, and whether my balance is enough to send requests. If something is missing, say what it is in plain words and how to put it right. If my balance is low, show me the top-up request and ask me before you send it.\n\nThen tell me in a few lines where I stand, and what we do next. Do not make or send anything else."
+    },
+    {
+      "id": "namespace",
+      "title": "Make your first namespace",
+      "why": "A namespace is a place for books, such as one for a project. Every book lives in one.",
+      "needs": ["check"],
+      "done_when": "The namespace is there, or you chose one that already exists.",
+      "prompt": "Help me choose the first namespace for my things in \"{archive}\".\n\nLook at the namespaces that exist first, and use one of those if it fits. Otherwise ask me what I want to keep here, and suggest one short name.\n\nBefore anything is sent, show me the request in a small table: its name, its settings, what it is for, which archive it goes to and who sends it. Two settings are my choice, so explain each in one line and say what you suggest: whether it is sealed, and whether I manage it. Then ask me if you should send exactly that. Accepting this prompt was not that yes.\n\nAfter my yes, send it once. The custodian approves it. If I am the custodian here, tell me to approve it in the Inbox of my custodian console. Then read the answer back and tell me what was made. If there is no answer yet, say so and stop; we will come back to it."
+    },
+    {
+      "id": "first-books",
+      "title": "Make your first books",
+      "why": "A data book holds files. A code book holds code, with its history.",
+      "needs": ["namespace"],
+      "done_when": "You have at least one book you can add to, and its key is open.",
+      "prompt": "Help me make my first books in \"{archive}\", in the namespace we chose.\n\nAsk me if I have files to keep, code to keep, or both. Suggest a data book for files and a code book for code, each with a short name. One book is enough to begin with.\n\nShow me each request in a small table before it is sent: the book's name, its kind, its namespace and what it is for. Ask me if you should send exactly that, and send them one at a time. The custodian approves each one. If I am the custodian here, tell me to approve it in the Inbox of my custodian console.\n\nWhen a book is made, show me the key you would collect and ask me before you open it. Then check that I can write in the book, and show it to me."
+    },
+    {
+      "id": "first-file",
+      "title": "Add your first file",
+      "why": "This is the point of it all: something of yours, kept in your archive.",
+      "needs": ["first-books"],
+      "done_when": "Your file is in the book, and you have opened it from there.",
+      "prompt": "Help me put my first file in \"{archive}\".\n\nAsk me which file, and suggest the folder it goes in, with one line on why. Show me the target card for the book and wait for my yes. Then prepare the file, show me everything that would be added, and ask me again before you push it.\n\nAfter the push, read it back from the archive, open it in the panel so I can see it, and tell me where it is."
+    },
+    {
+      "id": "service",
+      "title": "Run a service from your code (optional)",
+      "why": "An archive can also run small programs, from the code in one of its code books.",
+      "needs": ["first-books"],
+      "done_when": "The service runs and you know how to reach it, or you decided not to run one.",
+      "prompt": "Help me run a service from a code book in \"{archive}\".\n\nFirst find out if this archive can run services for its people, and tell me if it cannot. Ask me what the service should do. If I have no code yet, suggest a very small one so that we can see it work, and show me its files before they go anywhere.\n\nIf the code is not in a code book yet, put it there with me: show me the target card and all that would be added, and wait for my yes. Then show me the deploy request in a small table: the book it comes from, the service's name, where it runs, what it may reach, who can open it and what it may cost. Ask me if you should send exactly that. The custodian approves it. If I am the custodian here, tell me to approve it in the Inbox of my custodian console.\n\nWhen it is done, check that it answers and tell me how to reach it. If it failed, tell me why in plain words."
+    },
+    {
+      "id": "another-computer",
+      "title": "Add another of your computers (optional)",
+      "why": "Each computer has its own keys, so you can stop one without stopping the others.",
+      "needs": ["check"],
+      "done_when": "The other computer has joined. For later, choose Skip.",
+      "prompt": "Explain how I add another of my computers to \"{archive}\", one step at a time, and wait for me after each.\n\nThe steps are mine to do. If I am the custodian here, in my custodian console I open my own page under People, choose Add a machine and copy the link. If somebody else is the custodian, I ask them for that link. On the other computer I open the Reading Room, choose Join an archive and paste the link. It makes keys of its own and shows me words, and I write those down on paper. Then I confirm the new computer in the Reading Room on this one, under Me, and the custodian approves it in the Inbox.\n\nNever ask me for the link or for the words, and do not repeat them if I paste them. When I say it is done, check that the archive lists the new computer."
+    },
+    {
+      "id": "invite-person",
+      "title": "Invite someone else (optional)",
+      "why": "You choose who comes in, and what each person may open.",
+      "needs": ["check"],
+      "done_when": "The person has joined and can open what you want them to. For later, choose Skip.",
+      "prompt": "Explain how somebody else joins \"{archive}\", one step at a time, and wait for me after each.\n\nIf I am the custodian here, in my custodian console I open People, choose Add person, then Make their invite, and send them the link myself. They paste it in the Reading Room on their own computer. Then I approve them in the console's Inbox. If somebody else is the custodian, help me write them a short message that asks for the invite.\n\nAsk me what this person should be able to read and to change, and suggest the least that lets them do it. Joining does not open any book by itself, so show me how I give them access after they are in.\n\nNever ask me for the invite link, and do not repeat it if I paste it."
+    },
+    {
+      "id": "more",
+      "title": "Plan the rest of your namespaces (optional)",
+      "why": "When you have more to keep, or more people, it is easier to design the whole tree at once.",
+      "needs": ["namespace"],
+      "done_when": "You started the wizard \"Set up my namespaces\", or decided that one namespace is enough for now.",
+      "prompt": "Help me decide if \"{archive}\" needs more than the namespace I have.\n\nAsk me what else I want to keep here in the next year and who else will use it. If one namespace is enough, say so.\n\nIf I need more, open /wizards/{archive} and show me the wizard \"Set up my namespaces\". It designs the whole tree with me and sends it to the custodian as one request. Do not design it here."
+    }
+  ]
+}

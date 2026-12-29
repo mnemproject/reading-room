@@ -21,7 +21,9 @@ pending for that book. The tool reads the key; Claude never does.
   pushing, and filing requests to the custodian.
 - `.claude/skills/path-authority/` answers "will this folder layout scale?" and approves a path (date shard or ID
   shard) before anything is filed there, for paths agents propose and paths features make by themselves.
-- A checkout may also hold skills for one project of one deployment; the download carries only the two above.
+- `.claude/skills/keep-this/` keeps versions of what the person makes in their mnembyte home's private library
+  (`ops/keep.py`, docs/keep-this.md) and gets one back. Keeping stages; the push is a separate yes.
+- A checkout may also hold skills for one project of one deployment; the download carries only the three above.
 
 ## Setup
 
@@ -66,6 +68,12 @@ When you mention a file or record in a book, open it through the running room in
 quoting a path: `$R/browse/<archive>/<book>?folder=<dir>/&select=<path>&open=1` (or `/metarium/<genesis>/<channel>/<path>`)
 with `mcp__Claude_Browser__preview_start {url}` / `navigate`. It renders by type: markdown (Rendered | Raw), media in
 its player, a `conversation` or other content-less record as a reading. See the skill, "Show it in the panel".
+
+## Open the custodian console for decisions
+
+A standing rule: when a decision waits in the custodian console and the person is that archive's custodian, open that page in
+the browser panel and bring it to the front. They decide there; you never choose Approve or Reject, and never type a code.
+See the skill, "What can be done, and who decides".
 
 ## The conversation record
 

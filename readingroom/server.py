@@ -530,6 +530,10 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     app.state.books = book_svc
     browse_svc = BrowseService(book_svc)
     staging_svc = StagingService(book_svc)
+    from .key_switch import KeySwitch
+    from .key_switch_api import mount_key_switch
+    app.state.key_switch = KeySwitch(browse_svc)
+    mount_key_switch(app, app.state.key_switch, staging_svc.stage_lock)
     from .code import CodeService
     from .code_api import mount_code
     code_svc = CodeService(book_svc, browse_svc)
@@ -789,6 +793,24 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .making import MakingService
     from .making_api import mount_making
     mount_making(app, MakingService(cfg.resolved_data_dir, app.state.share_links, drafts_svc._off_limits))
+    # KEEP THIS (docs/keep-this.md): versions of a project in the private library of the person's mnembyte home
+    from .keep import KeepService
+    from .keep_api import mount_keep
+
+    def _library_balance(archive: str, book: str) -> tuple:
+        """What the key that signs there has. A home has no request book, so its library's own way to the chain is asked."""
+        _address, have, why = app.state.topup._balance(archive)
+        if have is None and _address:
+            from .nft_mint_api import RelayNftStorage, _on_relay
+            try:
+                kl, _signer = book_svc.worktree(archive, book)
+                mb = kl.origin_stack.mnembook
+                have = RelayNftStorage(mb).free_balance(_address) if _on_relay(mb) else int(mb.free_balance(_address))
+            except Exception as e:  # noqa: BLE001 — unread is said, never 0
+                why = f"it could not be read ({type(e).__name__})"
+        return have, why
+    mount_keep(app, KeepService(cfg.resolved_data_dir, app.state.making, balance=(cfg.extra or {}).get("keep_balance") or _library_balance,
+                                refused=(cfg.extra or {}).get("keep_refused")))
     # FEEDS AND STORES FOR VISITORS (§11h): GET-only pages over T6 listings and T9 prices; the publish choice stages
     from .feeds import PublishChoiceService, VisitorService
     from .feeds_api import mount_feeds
@@ -866,11 +888,16 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .starters_api import mount_starters
     mount_starters(app, lambda: getattr(app.state, "room_env", None), lambda: join_svc.deployments())
     # THE AGENT WIZARD (readingroom/wizards.py): conversations whose prompts the person accepts; the room calls no model
+    from . import first_steps
     from .wizards import WizardService, real_archive_name
     from .wizards_api import mount_wizards
     app.state.wizards = WizardService(os.path.join(cfg.resolved_data_dir, "wizards"), join_svc.active_identity,
-                                      real_name=lambda archive: real_archive_name(join_svc, archive))
+                                      real_name=lambda archive: real_archive_name(join_svc, archive),
+                                      seen=lambda archive: first_steps.seen(book_svc, archive))
     mount_wizards(app, app.state.wizards)
+    ns_svc.attach_writes(lambda archive, *seat: first_steps.note_seat(join_svc, archive, *seat))
+    first_steps.mount_first_steps(app, book_svc, app.state.wizards, lambda: app.state.metarium.chains(), mail=first_steps.Mail(
+        first_steps.mail_reader(join_svc, mailbox_svc, browse_svc.collect_keys, ns_svc), join_svc.active_identity))
     # THE ROOM PAGE (lists plan, L2): the principal book as lists; derived lists reuse home's reads
     from .room import RoomService
     from .room_api import mount_room

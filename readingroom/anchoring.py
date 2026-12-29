@@ -24,6 +24,7 @@ anchor, and the bar is the one place that says so.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -67,6 +68,8 @@ class Lane:
         self.committing = 0                 # how many actions the in-flight commit carries (0 = none)
         self.committing_window: Optional[int] = None    # …and WHICH window, so `status` can tell an
                                                         # anchor in progress from one nothing is doing
+        self.keyed_at = 0                   # `Anchoring._forgotten` when it was built: another count now means the
+                                            # book's key was switched, and this lane would seal with the old one
         self.last: Optional[dict] = None    # {at, ok, actions, root, commit_kuri, error}
         self._guard = threading.Lock()
 
@@ -227,6 +230,7 @@ class Anchoring:
         self.books = books
         self._now = now or time.time      # injectable: a test moves the clock instead of waiting out 18s
         self._lanes: dict = {}
+        self._forgotten: dict = {}       # (archive, identity, book) -> how often its lanes were forgotten
         self._guard = threading.Lock()
         # after a window lands, its rows are stamped on the index with the commit that landed them —
         # the stamp the custodian console reads to show who filed a request (readingroom/filing_stamp.py)
@@ -262,11 +266,57 @@ class Anchoring:
                     lane.window.close()
                 except Exception:               # noqa: BLE001 — nothing acked is lost: it is on disk
                     pass
-            lane = self._build(archive, identity, book, int(channel))
-            lane.door_fp = fp
-            with self._guard:
-                self._lanes[key] = lane
+            while True:
+                with self._guard:
+                    before = self._forgotten.get(key[:3], 0)
+                lane = self._build(archive, identity, book, int(channel))
+                lane.door_fp, lane.keyed_at = fp, before
+                with self._guard:
+                    if self._forgotten.get(key[:3], 0) == before:
+                        self._lanes[key] = lane
+                        break
+                lane.window.close()              # the book's key was switched while this was built: build with the new one
         return lane
+
+    def open_lane(self, archive: str, book: str, channel: int) -> Optional[Lane]:
+        """The lane this book has open now, or None. Never builds one."""
+        with self._guard:
+            return self._lanes.get((archive, self.books.join.active_identity(archive), book, int(channel)))
+
+    def no_filing(self, archive: str, book: str):
+        """The lock every filing into this book records under (`_recorded_under_it`). Held while the book's key is
+        switched, so a filing is sealed and counted before the switch looks, or refused after it."""
+        return self.books._build_lock(("filing", archive, book))   # noqa: SLF001 — the room's own per-key lock
+
+    def forget(self, archive: str, identity: Optional[str], book: str) -> None:
+        """Close this book's lanes, built with a key that is no longer the book's; the next filing builds one again.
+        What a lane accepted is on disk. A lane being built meanwhile is not kept (`lane`)."""
+        with self._guard:
+            self._forgotten[(archive, identity, book)] = self._forgotten.get((archive, identity, book), 0) + 1
+            gone = [self._lanes.pop(k) for k in list(self._lanes) if k[:3] == (archive, identity, book)]
+        for lane in gone:
+            try:
+                lane.window.close()
+            except Exception:                   # noqa: BLE001 — nothing acked is lost: it is on disk
+                pass
+
+    def _recorded_under_it(self, lane: Lane) -> None:
+        """Every way to record into the lane's window takes the book's filing lock, and refuses once the
+        book's lanes were forgotten after this one was built (even one a door change had already dropped): whoever took it
+        before the switch would seal with the old key."""
+        def under(record):
+            def recorded(*a, **k):
+                as_filer = self.books.join.acting(lane.archive, lane.identity) if lane.identity else contextlib.nullcontext()
+                with as_filer, self.no_filing(lane.archive, lane.book):
+                    with self._guard:
+                        now = self._forgotten.get((lane.archive, lane.identity, lane.book), 0)
+                    if now != lane.keyed_at:
+                        raise JoinError("this book's key was switched while this was being filed; nothing was filed. "
+                                        "Try again")
+                    return record(*a, **k)
+            return recorded
+        for name in ("record_add", "record_many", "record_delete", "record_media"):
+            setattr(lane.window, name, under(getattr(lane.window, name)))
 
     def _build(self, archive: str, identity: Optional[str], book: str, channel: int) -> Lane:
         from bootstrap.kilai_window import KilaiWindow
@@ -293,6 +343,7 @@ class Anchoring:
                     extension=callable(getattr(signer, "sign_payload", None)),
                     source=str(getattr(signer, "source", "") or ""))
         lane_of["lane"] = lane
+        self._recorded_under_it(lane)
         # every commit goes through the Lane: the timer fires `window.commit`, `commit_due` and `flush`
         # call it too, so rebinding it here is what makes ALL of them visible to the bar
         window.commit = lane.commit

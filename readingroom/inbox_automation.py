@@ -703,7 +703,7 @@ class InboxAutomation:
     # ------------------------------------------------------------ the room's run
 
     def _apply_one(self, box: dict) -> dict:
-        out = self.mailbox.apply(box["archive"], collect=self.collect)
+        out = self.mailbox.apply(box["archive"], collect=self.collect, told=None)
         return {"new": out.get("new"), "effects": out.get("effects") or [], "unread": out.get("unread")}
 
     def _note_run(self, rows: list, at: Optional[str] = None) -> None:

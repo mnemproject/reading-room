@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Kept versions{% endblock %}
+{% block content %}
+<div id="kp" data-archive="{{ archive }}" data-project="{{ project }}">
+{% if project %}
+<p class="mono note"><a href="/keep">← all your projects</a></p>
+<h1 id="kp-title">Loading…</h1>
+<p class="sub" id="kp-about"></p>
+{% else %}
+<h1>Kept versions</h1>
+<p class="sub">Every version you kept of what you make, in your own private library. <a href="/">← home</a></p>
+{% endif %}
+<p id="kp-note" class="dr-note" role="status"></p>
+<section id="kp-waiting" hidden aria-labelledby="kp-waiting-h"><h2 id="kp-waiting-h">Not on the chain yet</h2><div id="kp-batch"></div></section>
+{% if project %}
+<div id="kp-strange"></div>
+<section aria-labelledby="kp-versions-h"><h2 id="kp-versions-h">Versions</h2><ol id="kp-versions" class="kp-grid" reversed></ol></section>
+<section aria-labelledby="kp-space-h"><h2 id="kp-space-h">What uses the space</h2><p id="kp-space"></p>
+  <table id="kp-largest" class="kp-table"><thead><tr><th scope="col">File</th><th scope="col">Different copies</th><th scope="col">Size, all copies</th></tr></thead><tbody></tbody></table></section>
+{% else %}
+<h2>Your projects</h2>
+<div id="kp-list"><p class="note">Loading…</p></div>
+{% endif %}
+</div>
+<link rel="stylesheet" href="{{ static('drafts.css') }}">
+<style>
+#kp h2 { margin-top: 28px; } #kp-batch img { margin: 12px 0; }
+#kp { overflow-wrap: anywhere; }
+.kp-grid { list-style: none; padding: 0; display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr)); }
+.kp-one { box-shadow: var(--edge); background: var(--bg-surface); padding: 12px 14px; min-width: 0; }
+.kp-one h3 { margin: 0; font-size: 15px; } .kp-one p { margin: 4px 0; } .kp-one summary { cursor: pointer; padding: 6px 0; }
+.kp-one img, .kp-one video { width: 100%; max-height: 220px; object-fit: contain; display: block; margin: 8px 0; background: var(--bg); }
+.kp-one audio { width: 100%; margin: 8px 0; } .kp-one ul { margin: 0; padding-left: 18px; max-height: 220px; overflow: auto; }
+.kp-dim { color: var(--ink-muted); font-size: 12.5px; } .kp-bad { color: var(--warn); font-weight: 600; }
+.kp-table { border-collapse: collapse; width: 100%; } .kp-table th, .kp-table td { text-align: left; padding: 6px 10px 6px 0; font-size: 13px; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script src="{{ static('draftkit.js') }}"></script>
+<script src="{{ static('keep.js') }}"></script>
+{% endblock %}

@@ -611,6 +611,8 @@ how the people whose work went in are credited. Details: `docs/making-record.md`
 
 ## Propose the path before you archive anything
 
+("Keep this" about a project they are making, with a mnembyte home connected, is the `keep-this` skill: its paths are fixed.)
+
 When the person says "save this to the archive", "archive it", "keep this" or similar, choosing where it goes
 is your job. That is the archivist's original work. Propose a folder path that someone browsing years
 from now would look in, sharded by date where the material is dated (`/recordings/2026/11/17/river-walk/`).
@@ -1088,6 +1090,10 @@ an acknowledgement.
   (`POST …/collect-keys`) and it shows `on` once mnemdrive has its key. `POST …/requests` takes an optional
   `identity` (the form sends the one it read): an ask named for one identity is refused (409) when the room now
   acts as another.
+- **A different key for a book they already have** (`different_key` in the holdings): the held key stays. `GET …/books/<book>/key-check`
+  tries both keys on the book's files and says which one opens it (`opens`); it changes nothing. Only on the person's word,
+  and only when it says `delivered`, `POST …/books/<book>/use-delivered-key` switches to the custodian's. The keyring as it
+  was is kept beside the new one. The home page has both as buttons.
 
 ### `ops/drive-link.py` — the whole path from the terminal
 
@@ -1207,6 +1213,13 @@ With `D=$R/api/archives/<archive>/namespace-designs` (every POST needs the `Orig
 Nothing here is signed by an agent: it stages, shows and asks; the person signs in the room and the custodian approves
 in the console.
 
+**Open the console for them.** When something waits for a decision in the custodian console and the person you work with
+is that archive's custodian, open it in the app's browser panel at that very page (the Inbox, or the request itself),
+bring the panel to the front, and say in one line what they are deciding. Do it as soon as a request you filed is on the
+chain; do not only give a link. Where there is no browser panel, give the link. Opening it is all you do: never choose
+Approve or Reject, never type a password or a code. If it asks them to sign in, say so and wait. When the custodian is
+somebody else, say who has to approve and open nothing.
+
 ## Who works which inbox
 
 - **The person's own room inbox** can be worked by an agent (a Claude app scheduled task, Claude Code `/loop`; Codex or
@@ -1279,7 +1292,16 @@ twice is refused, with the earlier request named.
 A wizard is an ordered list of conversations, each with a prompt. The person reads the list at `$R/wizards/<a>` and
 accepts, edits or skips each prompt; you work on the accepted one. The room calls no model. Use this when the person
 says "work on my next wizard prompt", or wants to do a whole task a wizard covers (`GET $R/api/archives/<a>/wizards`
-lists them; the first is `setup-namespaces`, "Set up my namespaces").
+lists them: `first-steps`, "First steps in your archive", and `setup-namespaces`, "Set up my namespaces").
+
+**When somebody has just joined, take over from the join page.** As soon as their keys are unwrapped (`GET $R/api/join/<a>/state`
+says `done`), say so, start `first-steps` (starting accepts nothing), open `$R/wizards/<a>` in the panel, and offer the first
+prompt. Go on prompt by prompt: a namespace, books, the first file. Then name the optional ones in one line each: a service from
+their code, another of their computers, somebody else, a larger tree. They may skip any, or do one by hand; what the room sees
+done is ticked, there and on the local Archivist's page. Adding a computer or a person is theirs to do in the custodian console:
+explain it step by step when they ask, and never ask for the invite link. Before each request, show it the same way every time:
+what is done so far, a small table of exactly what would be sent, what is their choice and what you suggest, what happens after
+their yes, and one question.
 
 **Only the person accepts.** Never call `accept`, `edit`, `skip`, `reopen` or `take-back`, and never click those buttons
 in the browser pane, even when the person says yes in chat: open the page and ask them to click. If they want other

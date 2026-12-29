@@ -659,6 +659,7 @@ class JoinService:
         # another process and its first touch of a legacy workspace migrates too.
         self._migrate_lock = threading.RLock()
         self._lock_depth = 0
+        self._poll_guard, self._poll_locks = threading.Lock(), {}      # one lock for each identity's folder (`poll`)
         self._challenge_lock = threading.Lock()
         self._challenges: dict = {}         # nonce -> (archive, expires, address, text): extension sign-ins
         self._word_fail_lock = threading.Lock()
@@ -2828,6 +2829,35 @@ class JoinService:
         return {"archive": dep, "held": bool(idents), "active": active, "identities": rows,
                 "set_aside": len(set_aside), "permalink_host": permalink_host(dep)}
 
+    def unfinished(self) -> list:
+        """The joins that were sent from this room and are not finished: waiting for the custodian (`waiting`), accepted with
+        the keys still to unwrap (`register`), or answered with anything else (`rejected`). Every page asks, so that a person
+        who left the join page is led back to it. Read from the request, its answer and the keyring alone: the full `state`
+        opens the identity's keys, which no page load needs. One that does not read is left out: the join screen says why."""
+        from content.keyring import KeyRing
+        out = []
+        for dep in self.deployments():
+            try:
+                idents = self.identities(dep)
+            except Exception:  # noqa: BLE001 — one unreadable archive never hides the others
+                continue
+            for i in idents:
+                try:
+                    with self.acting(dep, i):
+                        if self._read(dep, "intake-receipt.json") is None:        # nothing was sent from here
+                            continue
+                        answer = self._read(dep, "join-response.json") or {}
+                        status, ring = answer.get("status"), self.keyring_path(dep)
+                        if answer.get("restored_from_words"):
+                            continue
+                        step = ("waiting" if status in (None, "pending") else "rejected" if status != "accepted" else
+                                "done" if os.path.exists(ring) and KeyRing.load(ring).book_uuids() else "register")
+                except Exception:  # noqa: BLE001 — nor does one unreadable identity
+                    continue
+                if step != "done":
+                    out.append({"archive": dep, "identity": i, "label": i.split("--")[0], "step": step})
+        return out
+
     def _listed(self, dep: str) -> bool:
         """An archive is listed when it holds an identity — or when its workspace could not be moved
         into one, so the page can show WHY (`state` reads `misconfigured`) instead of the archive
@@ -3531,7 +3561,8 @@ class JoinService:
             signed = (disco0, self._extension_signed_packet(dep, disco0))
         # UNDER THE IDENTITY LOCK, like `set_aside`: "Send request" and "Set aside" racing on one identity must
         # never move its folder while the packet is being built and posted from it
-        with self._identity_lock(dep):
+        # and never while a poll for the same identity is filing the answer to the request this one replaces
+        with self._answer_lock(dep), self._identity_lock(dep):
             jr = self._load()
             d = self.workspace(dep)
             # no outbound fetch for a workspace with no identity (and no packet without keys)
@@ -3560,6 +3591,7 @@ class JoinService:
                 disco = self._discover_checked(jr, dep, intake_url, deployment)
                 with self._machine_sending(disco):
                     receipt = dict(_call(jr.post_packet, d, intake_url, disco, invite=invite))
+            self._forget_old_answer(dep)
             if pending:
                 receipt["backup_pending"] = True
                 receipt["warning"] = (
@@ -3740,6 +3772,31 @@ class JoinService:
         return receipt
 
     def poll(self, dep: str) -> dict:
+        """One at a time for each identity: the join page and the line on every other page both ask, and an answer that is being
+        filed by one must not be read half done by the other. Not the room's own lock, which a slow intake would hold."""
+        with self._answer_lock(dep):
+            return self._poll(dep)
+
+    def _answer_lock(self, dep: str) -> threading.Lock:
+        with self._poll_guard:
+            return self._poll_locks.setdefault(self.workspace(dep), threading.Lock())
+
+    def _forget_old_answer(self, dep: str) -> None:
+        """A request sent again starts over at the intake, so an answer to the earlier one (a refusal, a question) goes from
+        here too: it would stand in front of the new request for good. An acceptance is final and stays."""
+        from content import operator_vault as ov
+        old = self._read(dep, "join-response.json")
+        if old is None or old.get("status") == "accepted":
+            return
+        folder = self.workspace(dep)
+        places, seat = [os.path.join(folder, "join-response.json")], self._seat(folder)
+        if seat is not None:
+            places.append(os.path.join(ov.state_dir(seat["vault"], dep, seat["identity"]), "join-response.json"))
+        for p in places:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(p)
+
+    def _poll(self, dep: str) -> dict:
         jr = self._load()
         d = self.workspace(dep)
         if not os.path.exists(os.path.join(d, "intake-receipt.json")):

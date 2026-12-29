@@ -1,0 +1,128 @@
+{
+  "$role": "type-definition",
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "definition": {},
+  "description": "One private moment of a project: its files, a render, its making record. Never served.",
+  "final": false,
+  "inherits_from": [
+    "/ytypes/release/"
+  ],
+  "kind": "concrete",
+  "label": "Project version",
+  "name": "project_version",
+  "schema": {
+    "properties": {
+      "files": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "hash": {
+              "pattern": "^blake3:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "kuri": {
+              "type": "string"
+            },
+            "mime_type": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "size": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "path",
+            "kuri",
+            "hash",
+            "size"
+          ],
+          "type": "object"
+        },
+        "maxItems": 2000,
+        "type": "array"
+      },
+      "making": {
+        "type": "string"
+      },
+      "new_bytes": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "number": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "project_id": {
+        "pattern": "^[0-9]{8}-[0-9]{4}-[0-9a-f]{6}$",
+        "type": "string"
+      },
+      "published": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "pattern": "^[a-z2-7]{16}$",
+              "type": "string"
+            },
+            "uri": {
+              "pattern": "^metarium://",
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel",
+            "uri"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "render": {
+        "additionalProperties": false,
+        "properties": {
+          "hash": {
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "kuri": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "size": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kuri",
+          "hash",
+          "size",
+          "mime_type"
+        ],
+        "type": "object"
+      },
+      "saved_at": {
+        "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$",
+        "type": "string"
+      },
+      "tool": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "number",
+      "saved_at",
+      "files"
+    ],
+    "type": "object"
+  },
+  "singleton": false
+}

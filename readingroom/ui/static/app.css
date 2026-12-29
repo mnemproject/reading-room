@@ -547,6 +547,7 @@ button[aria-busy="true"] { display: inline-flex; align-items: center; gap: 6px; 
 .holding-group table { margin-top: 2px; }
 .holding-head .head-asks { margin-left: auto; display: inline-flex; gap: 6px; align-items: baseline; }
 .holding-head .head-asks button, .row-asks button { padding: 0 8px; line-height: 20px; font-size: 11.5px; }
+.row-asks .row-more { margin: 0; }
 .row-asks { display: inline-flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
 #you .chip { margin-left: 4px; }
 #offered { margin-top: 18px; }
@@ -1058,6 +1059,17 @@ button.held[aria-checked="true"], button.held.selected {
 .who-option .who-detail { display: block; margin-top: 2px; }
 .will-happen { max-width: 720px; padding: 10px 12px; border-left: 3px solid var(--ink-faint); color: var(--ink-muted); }
 .will-happen.chosen { border-left-color: var(--accent); color: var(--ink); background: var(--accent-wash); }
+/* a finished part of the join: one line, and the way to choose again */
+.join-done { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; max-width: 720px; margin: 0;
+  padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.join-done[hidden], .restore-line[hidden] { display: none; }
+.join-done .tick { color: var(--ok, var(--accent)); font-weight: 700; }
+.join-done .join-as { margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: var(--ink); overflow-wrap: anywhere; flex: 1 1 0; min-width: 0; }
+.join-done button { margin-left: auto; }
+/* the one thing to do now */
+#wizard .next { font-size: 15px; padding: 12px 22px; justify-content: center; }
+#wizard .next.huge { font-size: 18px; padding: 18px 36px; }
+#steps h2 { font-size: 18px; margin-top: 22px; }
 .join-as { display: inline-block; padding: 6px 10px; margin: 14px 0 4px; border-radius: 6px;
   background: var(--accent-wash); color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .who-list.sub-list { margin-left: 28px; }
@@ -1226,6 +1238,13 @@ button.linkish:hover { background: none; color: var(--accent-hover); }
 .agent-banner { display: flex; gap: 12px; align-items: center; justify-content: center; padding: 6px 12px;
   background: var(--copper); color: #fff; font-size: 13px; font-weight: 600; }
 .agent-banner a { color: #fff; text-decoration: underline; font-weight: 400; }
+/* the way back to a join that is not finished (way_back.js) */
+.unfinished-row { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; font-size: 14px;
+  background: var(--accent); color: #fff; }
+.unfinished-row + .unfinished-row { border-top: 1px solid rgba(255, 255, 255, .3); }
+.unfinished-row a { background: #fff; color: var(--accent); font-weight: 600; padding: 6px 12px; text-decoration: none; }
+.unfinished-row a:hover { text-decoration: underline; }
+.unfinished-row button { margin-left: auto; background: none; box-shadow: none; font-size: 13px; color: #fff; text-decoration: underline; }
 .id-pop .env-row { width: 100%; text-align: left; border: 0; background: none; font: inherit; color: inherit;
   padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; }
 .id-pop .env-state { font-size: 11px; color: var(--ink-muted); }

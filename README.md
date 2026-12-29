@@ -71,11 +71,12 @@ see [docs/config.md](docs/config.md) for the full contract and the cloud story.
 
 ## With Claude Code
 
-Open this folder in Claude Code and it picks up [CLAUDE.md](CLAUDE.md) and two skills:
+Open this folder in Claude Code and it picks up [CLAUDE.md](CLAUDE.md) and three skills:
 [`reading-room`](.claude/skills/reading-room/SKILL.md), which covers starting the room, browsing,
-uploading, pushing and filing requests through its local API, and
+uploading, pushing and filing requests through its local API,
 [`path-authority`](.claude/skills/path-authority/SKILL.md), which approves a folder layout before
-anything is filed there. Ask in plain words, for example "start the reading room" or "save ~/my-inbox
+anything is filed there, and [`keep-this`](.claude/skills/keep-this/SKILL.md), which keeps versions of
+what you make. Ask in plain words, for example "start the reading room" or "save ~/my-inbox
 to the archive". Claude stages the
 files and shows you the batch. It pushes, signed by your key, only when you say so. Your keys stay in
 the browser and the vault; Claude never handles them.

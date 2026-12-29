@@ -3,7 +3,7 @@
 {% block content %}
 <h1>Reading Room</h1>
 <p class="sub">Your archives, your books by namespace, and the asks you've filed.
-<a href="/join">Join an archive →</a> · <a href="/drafts">Drafts →</a> · <a href="/making">Making →</a> · <a href="/services">Services →</a></p>
+<a href="/join">Join an archive →</a> · <a href="/drafts">Drafts →</a> · <a href="/making">Making →</a> · <a href="/keep">Kept versions →</a> · <a href="/services">Services →</a></p>
 
 <div id="archives"></div>
 <!-- ON THIS MACHINE: archives the operator vault holds and this room does not yet — the person's own archive
@@ -48,6 +48,7 @@
   <p class="note mono warn" id="v1-grants-note" hidden></p>
   <!-- held keys that are not the ones the custodian delivered -->
   <p class="note mono warn" id="different-key-note" hidden></p>
+  <div id="different-key-rows" hidden></div>
   <div id="holdings"></div>
   </div>
   <!-- books your custodian shared that this identity does not hold yet -->
@@ -205,6 +206,7 @@
 <script src="{{ static('services.js') }}"></script>
 <script src="{{ static('your_folder.js') }}"></script>
 <script src="{{ static('grant_words.js') }}"></script>
+<script src="{{ static('key_switch.js') }}"></script>
 <script src="{{ static('machine_mail.js') }}"></script>
 <script src="{{ static('home.js') }}"></script>
 {% endblock %}

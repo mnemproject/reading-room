@@ -1,0 +1,42 @@
+{
+  "$schema": "https://yettagam.net/ytype/1.0.1/schema.json",
+  "$version": "1.0.0",
+  "$role": "type-definition",
+  "name": "version_print",
+  "label": "Version fingerprint",
+  "description": "What one private version was when it was kept: a blake3 fingerprint over its files, render, note, tool and making record (docs/keep-this.md). Written in the same commit as the version, by the same machine. A version is read back only when this record and the version agree and both were signed by a machine of the home.",
+  "kind": "concrete",
+  "final": false,
+  "singleton": false,
+  "inherits_from": [
+    "/ytypes/base/"
+  ],
+  "definition": {},
+  "schema": {
+    "type": "object",
+    "required": [
+      "project_id",
+      "number",
+      "fingerprint",
+      "at"
+    ],
+    "properties": {
+      "project_id": {
+        "type": "string",
+        "pattern": "^[0-9]{8}-[0-9]{4}-[0-9a-f]{6}$"
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "fingerprint": {
+        "type": "string",
+        "pattern": "^blake3:[0-9a-f]{64}$"
+      },
+      "at": {
+        "type": "string",
+        "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$"
+      }
+    }
+  }
+}

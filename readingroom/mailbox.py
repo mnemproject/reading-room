@@ -557,6 +557,7 @@ class MailboxService:
             listing: list = state.get("listing") or []
             # a walk from before every page was read may have saved a part as the whole: it is made once more
             walked_root = state.get("walked_root") if state.get("every_page") else None
+            before = (state.get("listing"), state.get("walked_root"))
         failed: list = []
         named_namespace = False
         if force or root is None or root != walked_root or not listing:
@@ -587,13 +588,21 @@ class MailboxService:
         items.sort(key=lambda s: (str(s.get("at") or ""), str(s.get("path") or "")), reverse=True)
         with lock:
             state = self._load(archive)          # re-read: a mark_read may have landed during the I/O
-            state["cache"] = cache
-            state["listing"] = listing
+            # and so may another reader's whole walk (the home, the inbox processor, the first steps). Nothing here says which
+            # of the two looked last: what it opened is kept, and its listing and root stand. If this one saw more, the root
+            # has moved since that one, and the next read walks again
+            newer = {k: v for k, v in (state.get("cache") or {}).items() if isinstance(v, dict) and v.get("_v") == SUMMARY_VERSION}
+            state["cache"] = {**cache, **newer}
+            overtaken = (state.get("listing"), state.get("walked_root")) != before
+            if not overtaken:
+                state["listing"] = listing
             # remember the root ONLY for a COMPLETE walk. Stamping a truncated one hides every envelope
             # it missed until the root happens to move again, so a reply lost to a momentary index blip
             # would never reach a polling inbox.
-            if root is not None and not failed:
+            if root is not None and not failed and not overtaken:
                 state["walked_root"], state["every_page"] = root, True
+            elif failed and not overtaken:
+                state["walked_root"] = None      # the listing saved above is a part: an older root must not vouch for it
             self._save(archive, state)
             seen = set(state.get("seen") or [])
         if named_namespace and self.on_namespace_reply is not None:
@@ -611,7 +620,7 @@ class MailboxService:
 
     # ---------------------------------------------------------------- apply (the machine's read)
 
-    def apply(self, archive: str, collect: Optional[Callable[[str], dict]] = None) -> dict:
+    def apply(self, archive: str, collect: Optional[Callable[[str], dict]] = None, *, told: Optional[bool] = True) -> dict:
         """READ THE MAIL AS THE ROOM, not as the operator. Correspondence is for two readers: the human,
         who marks envelopes read at their own pace (`seen`), and the room itself, which must ACT on what
         arrived — a fulfilment reply names a new project's books (the holdings group them), a curated share
@@ -624,7 +633,12 @@ class MailboxService:
         unread count for mail they never saw. Idempotent — a second call with nothing new applies nothing.
 
         `collect` is the key-collection seam (`BrowseService.collect_keys`): a grants leaf is not an
-        envelope in any lane, but it moves the same root, so a root change is what triggers a collection."""
+        envelope in any lane, but it moves the same root, so a root change is what triggers a collection.
+
+        `told=False` is for a caller that shows nobody the answer: its `new` and `effects` are also kept, and the next caller
+        that shows them (`told=True`) gets them with its own, once. `told=None` reports its own run only and leaves what is
+        kept alone (the inbox processor's timer, which shows a count of its own). Of two calls at the same time, the one that
+        ends first has what both found."""
         box = self.inbox(archive)
         pb = self.principal(archive)
         lock = self.books._build_lock(("mailbox", archive, pb["book"]))   # the inbox's own lock
@@ -666,15 +680,28 @@ class MailboxService:
                                 "v1_for_born_native": list(collected.get("v1_for_born_native") or [])})
         with lock:
             state = self._load(archive)          # re-read: a mark_read may have landed meanwhile
-            state["applied"] = sorted(applied | {s["kuri"] for s in new})
+            by_now = set(state.get("applied") or [])         # another apply may have ended meanwhile, and said these
+            new = [s for s in new if s["kuri"] not in by_now]
+            effects = [e for e in effects if e.get("from") not in by_now]
+            state["applied"] = sorted(applied | by_now | {s["kuri"] for s in new})
             if root and not collected.get("error"):      # a collection that failed is tried again at the next apply
                 state["applied_root"] = root
             if collected and not collected.get("error"):
                 state["keys_unchecked"] = (True if collected.get("unchecked") else
                                            time.time() + KEYS_RETRY_SECONDS if collected.get("retry") else False)
             state["applied_at"] = _now()
+            count = len(new)
+            if told is not None:
+                kept = state.pop("untold", None)
+                kept = kept if isinstance(kept, dict) else {}
+                was = kept["new"] if type(kept.get("new")) is int else 0
+                every = [e for e in (kept["effects"] if isinstance(kept.get("effects"), list) else []) if isinstance(e, dict)] + effects
+                if told:
+                    count, effects = was + count, every
+                elif was + count or every:
+                    state["untold"] = {"new": was + count, "effects": every}
             self._save(archive, state)
-        return {"new": len(new), "effects": effects, "applied": len(state["applied"]),
+        return {"new": count, "effects": effects, "applied": len(state["applied"]),
                 "root": root, "root_moved": root_moved, "collected": collected,
                 # the human's view rides along so one call serves the badge too — and is untouched by it
                 "unread": box.get("unread"), "changed": box.get("changed"), "count": box.get("count")}
@@ -707,7 +734,8 @@ class MailboxService:
         """The operator has LOOKED at the inbox at this root — the 'changed' flag clears until it moves."""
         pb = self.principal(archive)
         root = self.books.head(archive, pb["book"]).get("root_kuri")
-        state = self._load(archive)
-        state["seen_root"] = root
-        self._save(archive, state)
+        with self.books._build_lock(("mailbox", archive, pb["book"])):
+            state = self._load(archive)
+            state["seen_root"] = root
+            self._save(archive, state)
         return {"seen_root": root}

@@ -1410,8 +1410,12 @@ class BookService:
                 return MnembookClient(dial_substrate(door["rpc"], read_timeout=NAMESPACE_READ_TIMEOUT)), None
             except Exception as exc:  # noqa: BLE001 — an unreachable node is a reason, never an empty tree
                 return None, f"could not dial the chain at {door['rpc']}: {type(exc).__name__}: {exc}"
-        return None, ("this archive's chain door is the relay, which serves no namespace reads — choose the rpc "
-                      "door in Settings to read the tree from the chain")
+        if door.get("rpc") and not door.get("rpc_private"):
+            return None, ("this room reaches the chain through the relay, which cannot answer this; choose the rpc door "
+                          "in Settings to read it from the chain")
+        # a private node's address dials nothing from outside its network: say that, not "choose rpc", which would fail
+        return None, ("this archive's chain answers only on its own network, and this room reaches it through the relay, "
+                      "which cannot say who has a seat where")
 
     def namespace_book_states(self, archive: str, channels=()) -> dict:
         """`{namespace channel: {"children": {"/children/<ch>.yobj": record}, "lifecycle": record | None}}` — the
@@ -1862,6 +1866,14 @@ class BookService:
         with self._locks_guard:
             for key in [k for k in self._worktrees if k[:2] == (archive, ident)]:
                 del self._worktrees[key]
+
+    def forget_book(self, archive: str, book: str) -> None:
+        """Drop what was built with the key this identity held for `book` (its worktree and its write lane), so the next
+        read or write is built with the one in the keyring now."""
+        ident = self._ident(archive)
+        with self._locks_guard:
+            self._worktrees.pop((archive, ident, book), None)
+        self.anchoring.forget(archive, ident, book)
 
     def _fresh_dep_dir(self, archive: str, prefix: str) -> str:
         """The CLI's own shape: a throwaway dep_dir per call — one sqlite per invocation, so
