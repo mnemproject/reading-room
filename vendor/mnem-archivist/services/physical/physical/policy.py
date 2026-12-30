@@ -165,6 +165,9 @@ NON_DELEGABLE_KINDS = ("revoke_address", "add_validator", "decommission", "decom
                        # approve it. mnem-core's REQUEST_KINDS is imported here, so a pin move that left it out of
                        # this tuple would put it in decision_policy's x:enum (delegable): it is in both tuples.
                        "decline_machine_deposit",
+                       # invite_address (request 1.26.0): an invite for another person's address. A human custodian approves
+                       # every one, always: no standing rule, and no narrow rule in the autoapprover either.
+                       "invite_address",
                        # design_namespaces (contract v1, 2026-12-22): one request that makes, moves, seats and retires
                        # many namespaces and books. A seat on a namespace governs everything below it, so the custodian
                        # approves every one, with the whole plan in front of them. In mnem-core's REQUEST_KINDS
@@ -280,9 +283,12 @@ _DIR_ADDRESS_YTYPE = "/ytypes/address/"
 def requester_holder_kind(directory_records: Any, requester: Any) -> str:
     """"person" or "agent" for `requester`, from the directory's records (`content.directory_machine.
     directory_records(book, addresses=[requester])`), INJECTED. FAIL-CLOSED: the answer is "person" ONLY when the
-    directory positively lists the address as a person's — a 1.x actant leaf naming it, an ACTIVE 2.0 address
-    entry, the `person` of a machine/agent record, or an ACTIVE machine of a person — and NO agent_identity record
-    (of any status: an address that was ever an agent's stays one) claims it. Everything else is "agent": no
+    directory positively lists the address as a person's — a 1.x actant leaf naming it, a 2.0 address entry naming
+    its person, the `person` of a machine/agent record, or an ACTIVE machine of a person — and NO agent_identity
+    record (of any status: an address that was ever an agent's stays one) claims it, and no machine lists it only as
+    retired. THIS IS WHO, NOT WHETHER THEY ARE ACTIVE: a 2.0 entry carries no `status` (the person's identity
+    document does), so a revoked person is still "person" here, and a caller MUST also check the standing
+    (`custodian_toolbox.placement.read_requester_directory` reads both). Everything else is "agent": no
     directory (`None`), records that are not a list, an address nothing lists, an ambiguous one, a retired
     machine, or a comparison that cannot be made. "agent" is the capped answer — an agent is never placed by the
     actant rule (`actant_placement_refusal`; plan Q2). PURE."""
@@ -300,7 +306,7 @@ def requester_holder_kind(directory_records: Any, requester: Any) -> str:
         except Exception:  # noqa: BLE001
             return False
 
-    person = agent = False
+    person = agent = live = retired = False
     for r in directory_records:
         if not isinstance(r, dict):
             continue
@@ -311,13 +317,14 @@ def requester_holder_kind(directory_records: Any, requester: Any) -> str:
             if same(r.get("person")):
                 person = True
         elif y == _DIR_MACHINE_YTYPE:
-            if r.get("status") == "active":
-                try:
-                    from content.directory_machine import machine_addresses_of  # noqa: PLC0415
-                    if any(same(a) for a in machine_addresses_of(r, active_only=True)):
-                        person = True
-                except Exception:  # noqa: BLE001 — unread is never "a person"
-                    pass
+            try:
+                from content.directory_machine import machine_addresses_of  # noqa: PLC0415
+                if r.get("status") == "active" and any(same(a) for a in machine_addresses_of(r, active_only=True)):
+                    person = live = True
+                elif any(same(a) for a in machine_addresses_of(r)):
+                    retired = True
+            except Exception:  # noqa: BLE001 — unread is never "a person"
+                pass
             if same(r.get("person")):
                 person = True
         elif y == _DIR_ACTANT_YTYPE:
@@ -325,9 +332,10 @@ def requester_holder_kind(directory_records: Any, requester: Any) -> str:
             if any(same(a) for a in [r.get("address"), *others]):
                 person = True
         elif y == _DIR_ADDRESS_YTYPE:
-            if same(r.get("address")) and r.get("status") == "active":
+            if same(r.get("address")) and (r.get("status") == "active" if "status" in r else
+                                           bool(r.get("person") or r.get("actant"))):
                 person = True
-    return "person" if person and not agent else "agent"
+    return "person" if person and not agent and (live or not retired) else "agent"
 
 
 def agent_directory_standing(directory_records: Any, address: Any, person_standing: Any) -> str:
@@ -393,6 +401,24 @@ def is_listed_agent(directory_records: Any, address: Any) -> bool:
             return False
 
     return any(isinstance(r, dict) and r.get("ytype") == _DIR_AGENT_YTYPE and claims(r) for r in directory_records)
+
+
+def directory_names(directory_records: Any, address: Any) -> bool:
+    """True when ANY record in `directory_records` names `address`, whatever its status: an address entry, a 1.x
+    actant leaf, a machine (active or retired, its addresses or its person) or an agent (its address or its person).
+    Compared by public key. For telling "the directory says nothing of it" from "it is there, but not as someone
+    active". PURE."""
+    from content.directory_machine import address_key, machine_addresses_of  # noqa: PLC0415
+    want = address_key(address)
+    for r in directory_records or ():
+        if not isinstance(r, dict):
+            continue
+        others = r.get("addresses") if r.get("ytype") == _DIR_ACTANT_YTYPE else None
+        named = [r.get("address"), r.get("person"), *(others if isinstance(others, list) else []),
+                 *(machine_addresses_of(r) if r.get("ytype") == _DIR_MACHINE_YTYPE else [])]
+        if any(isinstance(a, str) and address_key(a) == want for a in named):
+            return True
+    return False
 
 
 class ChainUnreadable(Exception):

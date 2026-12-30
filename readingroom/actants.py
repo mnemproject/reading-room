@@ -247,9 +247,9 @@ class ActantService:
 
     # ------------------------------------------------------------------ what arrived (the mailbox)
 
-    def _responses(self, archive: str) -> list:
-        """Every reply in the principal book's correspondence lane, opened: `[(item, text)]`. Empty when the
-        mailbox cannot be read."""
+    def _responses(self, archive: str, starts: tuple = ("Machine invite ", "Your invite for one more machine")) -> list:
+        """Every reply in the principal book's correspondence lane that begins with one of `starts`, opened:
+        `[(item, text)]`. Empty when the mailbox cannot be read."""
         if self.mailbox is None:
             return []
         try:
@@ -261,7 +261,7 @@ class ActantService:
             if s.get("kind") != "response":
                 continue
             prev = str(s.get("preview") or "")
-            if not (prev.startswith("Machine invite ") or prev.startswith("Your invite for one more machine")):
+            if not prev.startswith(starts):
                 continue
             try:
                 item = self.mailbox.open_item(archive, s.get("lane") or "correspondence", s.get("kuri"), s.get("path"))

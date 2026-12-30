@@ -1,0 +1,262 @@
+{
+  "about": "What a person can do next with their archive: read on the page, and picked up by the AI coding tool they use. `state`: works (built, tested in the tests or on a real archive), guided (the parts exist; the chat puts them together with you), idea (not built: the chat designs it with you first). `when`: facts the page knows, any of which puts the scenario under Suggested; none: it is only listed.",
+  "groups": [
+    {
+      "id": "organise",
+      "name": "Organise"
+    },
+    {
+      "id": "build",
+      "name": "Build"
+    },
+    {
+      "id": "protect",
+      "name": "Protect"
+    },
+    {
+      "id": "run",
+      "name": "Run"
+    },
+    {
+      "id": "spend",
+      "name": "Spend less"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "namespaces",
+      "group": "organise",
+      "state": "guided",
+      "when": [
+        "no-namespace"
+      ],
+      "title": "Design your namespaces",
+      "what": "A namespace is a place in your archive with its own people and its own books, like a department. Learn how they work, then design yours with your chat.",
+      "good_to_know": [
+        "Name them after things that last (a family, a studio, a subject), not after a tool or a year.",
+        "Start with two or three. A new one is easy to add, and a name is hard to change.",
+        "Give people access to a namespace, not to one book at a time.",
+        "Keep private things in a namespace of their own. Do not count on folders to hide them."
+      ],
+      "asks_you": "You approve each namespace in your console.",
+      "prompt": "Teach me namespaces, then design mine with me. Ask what I keep, who should see it and who should add to it, one question at a time. Then show a small tree: each namespace, what goes in it, who can read and who can write, with the reason. Point out anything that would be hard to change later. Read skills/mnem-project and skills/mnem-chain-acl first. File nothing until I say yes to the tree."
+    },
+    {
+      "id": "bring-files",
+      "group": "organise",
+      "state": "works",
+      "when": [
+        "no-first-file"
+      ],
+      "title": "Bring in a folder, a disk or your photos",
+      "what": "Sort old files in a draft on this computer first, then save the ones you want. Nothing is stored until you say so.",
+      "good_to_know": [
+        "Your originals stay where they are.",
+        "Good dates and folder names now save years of searching later."
+      ],
+      "asks_you": "You see every batch before it is saved, and you sign it.",
+      "prompt": "Help me bring files into my archive with my Reading Room. Ask where they are and what they are. Load them into a draft, propose folders that will still make sense in twenty years, and tell me about duplicates and files with no date. Use the reading-room skill in my Reading Room's folder. Save nothing until I have seen the batch and said yes."
+    },
+    {
+      "id": "bring-service",
+      "group": "build",
+      "state": "guided",
+      "when": [],
+      "title": "Bring a web service you already have",
+      "what": "Its code goes into a code book, its data into data books, and it runs in your own project. Every change to it is then on your archive's record.",
+      "good_to_know": [
+        "The old service keeps running until you are happy with the new one.",
+        "Data moves in small, checked parts. Passwords and keys never go into a book."
+      ],
+      "asks_you": "You approve the books, the code that goes in, and the deployment. Running it can cost money.",
+      "prompt": "I have a web service that I want to move into my archive. Ask me where its code and data are, then read the code. Write a plan: what goes into a code book, which data goes into data books and how it is laid out, what must change in the code, what it will cost to run, and how we go back if it fails. Look for passwords and keys in the code before anything is stored. Read skills/mnem-application-creator, skills/mnem-app-data-modeling, skills/mnem-kilai and skills/mnem-cloudrun-deploy. Keep the old service running until I say otherwise."
+    },
+    {
+      "id": "new-service",
+      "group": "build",
+      "state": "guided",
+      "when": [
+        "no-service"
+      ],
+      "title": "Design a new web service with your chat",
+      "what": "Describe what you want. Your chat designs it, writes it in a code book, and asks you to approve putting it online. What it stores goes into data books that you own.",
+      "good_to_know": [
+        "Small ideas are good first ones: a guest book, a family calendar, a page for one project.",
+        "You can change it later in the same way, and see every version."
+      ],
+      "asks_you": "You approve the plan, the code and the deployment. Running it can cost money.",
+      "prompt": "Design a web service with me and put it in my archive. Ask what it is for, who uses it and what it must remember. Show a short plan with the screens, the data books and the cost, and wait for my yes. Then build it in a local folder with tests, let me try it here, and only then prepare the code book and the deployment for my approval. Read skills/mnem-application-creator, skills/mnem-app-data-modeling and skills/mnem-kilai, and start from apps/starter-fastapi if it fits."
+    },
+    {
+      "id": "local-services",
+      "group": "build",
+      "state": "idea",
+      "when": [],
+      "title": "Run services on this computer for your home or office",
+      "what": "Run a service from your archive on this computer, and let other computers on your network use it.",
+      "good_to_know": [
+        "Today the Archivist can open the archive's own doors to your network. Other services are not covered yet.",
+        "It works only while this computer is on."
+      ],
+      "asks_you": "You decide what is opened, and to which network.",
+      "prompt": "I want to run a service from my archive on this computer and let other computers on my network use it. Read skills/mnem-arann about `arann up` and `arann door`, and tell me plainly what works today and what we would have to build. Then design the rest with me: which service, who may reach it, how they sign in, and what happens when this computer sleeps. Open nothing to the network until I say yes, and never to the internet."
+    },
+    {
+      "id": "backup-plan",
+      "group": "protect",
+      "state": "guided",
+      "when": [],
+      "title": "Make a backup plan, and test it",
+      "what": "Choose how many copies you keep, where they are and how old they may be. Then restore one for practice, because a backup nobody has restored is only a hope.",
+      "good_to_know": [
+        "Aim for three copies: Google, a disk with you, and a disk somewhere else.",
+        "Your recovery words and each disk's passphrase belong on paper. Without them a copy may not open.",
+        "The practice restore checks that a copy is whole and can be read. Bringing a whole archive back from disks alone has not been proven yet."
+      ],
+      "asks_you": "You connect the disks, and you alone handle your recovery words.",
+      "prompt": "Make a backup plan with me. First look at what is copied today: the chain node's disk snapshots, encrypted backups, copies on hard drives. Say what I would lose if my Google project, this computer or one disk were gone tomorrow. Then propose a simple plan with dates, set up what I agree to, and run a practice restore that touches nothing live. Say plainly which parts of a full restore are not proven. Read skills/mnem-selfhost, skills/mnem-arann and skills/mnem-restore. Never ask me for my recovery words."
+    },
+    {
+      "id": "disk-copy",
+      "group": "protect",
+      "state": "works",
+      "when": [
+        "no-disk-copy"
+      ],
+      "title": "Keep the whole archive on a hard drive",
+      "what": "A complete, encrypted copy on a disk you hold, so that your files and records do not depend on Google alone.",
+      "good_to_know": [
+        "Setting up a disk erases it, so start with an empty one.",
+        "Bring it up to date now and then, and keep it somewhere else.",
+        "Write the disk's passphrase on paper. If this computer is lost too, the disk cannot be opened without it."
+      ],
+      "asks_you": "You run the step that erases the disk yourself.",
+      "prompt": "Help me keep a full copy of my archive on a hard drive. Read skills/mnem-selfhost about copies on hard drives, then skills/mnem-accession. Show me which disks are connected, help me pick an empty one, and explain what will be erased before I run that step myself. Have me write the disk's passphrase on paper. Then make the copy, check it, and tell me how to label and store the disk and when to update it."
+    },
+    {
+      "id": "security-check",
+      "group": "protect",
+      "state": "guided",
+      "when": [],
+      "title": "Check how safe your archive is",
+      "what": "Who can open what, which keys are where, what faces the internet, and what to fix first.",
+      "good_to_know": [
+        "Whoever controls your Google account controls much of your archive. Two-step sign-in matters most."
+      ],
+      "asks_you": "It only looks. You decide on every change.",
+      "prompt": "Review the security of my archive, and change nothing. Look at who has access to each namespace and book, the permissions in my Google project, what can be reached from the internet, how old the secrets are (names and dates only, never their values), whether updates are waiting, and whether backups were tested. Then give me a short list, the most important first, each with what could go wrong and how to fix it. Read skills/mnem-selfhost and skills/mnem-arann. Never open, print or copy a key or my recovery words."
+    },
+    {
+      "id": "change-keys",
+      "group": "protect",
+      "state": "idea",
+      "when": [],
+      "title": "Change your custodian or sudo key",
+      "what": "For when a key may have been seen by somebody else, or when somebody new takes over. These keys control the whole archive, so this is slow and careful work.",
+      "good_to_know": [
+        "New archives in Google Cloud use one key for both. Changing only the sudo key would stop your console from letting people in, and it cannot be undone. Changing both together is not built yet.",
+        "If you think a key was seen, say so first: some things should be closed the same day."
+      ],
+      "asks_you": "You sign every step with your own words, in your own terminal.",
+      "prompt": "I want to change my archive's custodian or sudo key. Ask why first, because a key that was seen needs faster steps than a planned change. Find out which keys this archive has and what each one can do. If one key does both jobs, do not change the sudo key alone: the console could then no longer let anybody in. Say plainly what is built today and what is not. Then write a plan with a practice run on a copy, a way back for each step that has one, and a clear mark on each step that cannot be undone. Read skills/mnem-arann and skills/mnem-operator-recovery. Do nothing without my yes to that exact step, and never ask for my recovery words."
+    },
+    {
+      "id": "somebody-else",
+      "group": "protect",
+      "state": "guided",
+      "when": [],
+      "title": "Plan for when you are not there",
+      "what": "An archive should outlive the person who runs it. Decide who can take over, what they need, and where they find it.",
+      "good_to_know": [
+        "Write it for somebody who has never seen this page."
+      ],
+      "asks_you": "You choose the people, and you decide where the paper words are kept.",
+      "prompt": "Help me plan who takes over my archive if I cannot run it. Ask who, and how much they know about computers. Write a one-page letter for them: what the archive is, what it costs and who pays, where the disks and the paper words are kept (the place, never the words), and the first three things to do. Then list what is missing today for that to work. Read skills/mnem-restore and skills/mnem-operator-recovery."
+    },
+    {
+      "id": "validators",
+      "group": "run",
+      "state": "guided",
+      "when": [],
+      "title": "Run your chain on more than one computer",
+      "what": "Your chain is kept by one computer in Google Cloud. More of them can keep it going when one stops, if you choose the right number.",
+      "good_to_know": [
+        "Two or three can be worse than one: with too few, your chain stops confirming new records when any of them stops. Four is the first number that survives losing one.",
+        "Each one in the cloud costs money every month."
+      ],
+      "asks_you": "Adding or removing one is signed with your sudo key and changes how your chain works.",
+      "prompt": "Help me decide whether my chain should run on more than one computer. Explain what happens today when the only one stops, and what changes with two, three and four. Ask what I want to survive: a restart, a lost disk, or losing Google. Compare that with one validator and good backups, with the monthly cost of each. Three does not survive losing one, whatever an older note says. Read skills/mnem-arann and skills/metarium-chain-operator. Only plan until I say yes."
+    },
+    {
+      "id": "move-home",
+      "group": "run",
+      "state": "idea",
+      "when": [],
+      "title": "Move between Google Cloud and your own computer",
+      "what": "Bring your archive home, send it to the cloud, or keep a part in each.",
+      "good_to_know": [
+        "Not built yet for archives made in Google Cloud with this page. Your chat can plan it with you and say what is missing.",
+        "At home there is no monthly bill for a server, but the archive is there only while your computer and your internet are.",
+        "Moving is done with a copy first. The old place is closed last."
+      ],
+      "asks_you": "You approve the move, and closing the old place is a separate yes.",
+      "prompt": "I am thinking of moving my archive between Google Cloud and my own computer, or splitting it. Ask why, and what must keep working for other people. Compare cost, speed, safety and what happens when a computer is off. Read skills/mnem-arann about plan-move, move and retire, and tell me which directions work today and which do not. Then write the move plan with a copy first, a check, and the way back. Close nothing old until I say so."
+    },
+    {
+      "id": "pause",
+      "group": "spend",
+      "state": "works",
+      "when": [],
+      "title": "Pause it while you do not need it",
+      "what": "Stops most of the monthly cost. Your files and records are kept, and one button starts everything again.",
+      "good_to_know": [
+        "While it is paused nobody can open or add anything.",
+        "Storage, and a few small parts, still cost a little."
+      ],
+      "asks_you": "You see what stops and what it saves before you choose Pause.",
+      "prompt": "Help me decide when to pause my archive. Look at when it was last used, who depends on it and what it costs while it runs and while it is paused. Tell me what stops working, and how long it takes to come back. Read skills/mnem-selfhost. Do not pause anything until I say yes."
+    },
+    {
+      "id": "lower-bill",
+      "group": "spend",
+      "state": "guided",
+      "when": [
+        "bill-high"
+      ],
+      "title": "Understand your bill, and lower it",
+      "what": "See which part costs what, and what you could change without losing anything.",
+      "good_to_know": [
+        "The computer that keeps your chain is usually the largest part, not your files."
+      ],
+      "asks_you": "It only looks, until you agree to a change.",
+      "prompt": "Explain my archive's Google bill to me in plain words, then help me lower it. Show the largest parts and which of them grow over time. For each saving, say what I give up and whether it can be undone. Read skills/mnem-selfhost. Change nothing until I say yes, and never delete a file or a disk to save money without showing me a checked copy first."
+    },
+    {
+      "id": "files-on-drives",
+      "group": "spend",
+      "state": "idea",
+      "when": [],
+      "title": "Keep large files on your own drives",
+      "what": "As your archive grows, so does the storage bill. Large files that are rarely opened could live on your hard drives, while the archive still knows what they are and which drive holds them. When you open one, your Reading Room would ask for that drive.",
+      "good_to_know": [
+        "Copying to a drive and recording which drive has what works today. Taking the cloud copy away, and asking for a drive, are not built yet.",
+        "Keep at least two drives with the same files before a cloud copy goes."
+      ],
+      "asks_you": "Removing a cloud copy cannot be undone, so it is always a yes of its own.",
+      "prompt": "My archive's storage is growing and I want large, rarely opened files on my own hard drives. Show me which files take the most space and which are hardly opened. Read skills/mnem-accession about tapping and blob locations, and tell me what is built today and what is not. Design the rest with me: which files move, on how many drives, how each is checked every year, and how my Reading Room would ask for a drive by its name. Remove no cloud copy: that comes only after two checked drives hold the file, and only on my yes."
+    },
+    {
+      "id": "drive-station",
+      "group": "spend",
+      "state": "idea",
+      "when": [],
+      "title": "A computer with your drives, always ready",
+      "what": "A small computer at home with several drives attached. It would hand out files from its drives and put one back in the cloud when somebody far away needs it.",
+      "good_to_know": [
+        "This is an idea to design together. Copying whole books between disks and the cloud exists, and doing it on request does not."
+      ],
+      "asks_you": "You choose the computer, the drives and what it may upload.",
+      "prompt": "I want a computer at home with several hard drives that serves my archive's large files and uploads one to the cloud when it is needed. Read skills/mnem-accession and skills/mnem-arann, and say what exists. Then design it with me: the computer and drives, how it knows which drive has which file, who may ask for one, how long an uploaded file stays in the cloud, and what happens when a drive fails. Start with the smallest version we could try with one drive and one book."
+    }
+  ]
+}

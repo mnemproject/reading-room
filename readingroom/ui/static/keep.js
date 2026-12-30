@@ -26,7 +26,7 @@
           part.appendChild(el('button', { type: 'button', className: 'primary', onclick: function () {
             var f = new FormData(), go = this; go.disabled = true; f.append('batch', w.batch); note('Sending…');
             fetch(base + '/keep-push', { method: 'POST', body: f, headers: { 'X-Mnem-Target': t.j.fingerprint } }).then(function (x) {
-              return x.json().then(function (j) { note(x.ok ? j.note : j.error, !x.ok || !!j.not_heard.length); if (x.ok) { D.clear(box); $('kp-waiting').hidden = true; load(); } else go.disabled = false; });
+              return x.json().then(function (j) { note(x.ok ? j.note : j.error, !x.ok || !!j.not_heard.length); if (x.ok) { window.dispatchEvent(new Event('rr-landed')); D.clear(box); $('kp-waiting').hidden = true; load(); } else go.disabled = false; });
             }).catch(function () { note('No answer came. Look at what waits before you send it again.', true); go.disabled = false; });
           } }, ['Yes, save it to the chain']));
         });

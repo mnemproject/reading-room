@@ -59,7 +59,13 @@ class BrowseService:
             raise JoinError(f"this index does not serve {book} — it answered 421: {hint}")
         if r.status_code != 200:
             raise JoinError(f"the index refused the listing ({r.status_code}): {r.text[:200]}")
-        return r.json()
+        try:
+            page = r.json()
+        except ValueError:
+            page = None
+        if not isinstance(page, dict) or not isinstance(page.get("entries"), list):     # never taken for an empty folder
+            raise JoinError(f"the index's answer for {folder or '/'} is not a listing")
+        return page
 
     def list_all(self, archive: str, book: str, folder: str, limit: int = 500) -> list:
         """Every entry of a folder, page after page. For a caller that takes the listing as the whole folder: delivered
@@ -495,17 +501,21 @@ class BrowseService:
         waiting = todo[self.CHECK_HELD_AT_MOST:]
         return any(t[0] < 2 for t in waiting), retry or bool(waiting)
 
-    def read_bytes(self, archive: str, book: str, path: str) -> Tuple[Union[bytes, "ChunkedMedia"], str]:
+    def read_bytes(self, archive: str, book: str, path: str, leaf: str = "") -> Tuple[Union[bytes, "ChunkedMedia"], str]:
         """The bytes at a tree path — and, for a RECORD that points at media by address, the media. Under
         the preservation model the folder holds the yObj and the picture lives in the store by kuri, so a
         page that asks for "the image at /pictures/kuri.png.yobj" (an archive card's cover, a legacy link)
         gets the picture, typed by the record's own `source.mime_type`, not 2 KB of JSON. A record without
         a store-addressed source (a plain metadata record) is returned as itself. Media stored as a chunked
-        blob comes back as a `ChunkedMedia` (see `read_kuri_bytes`)."""
+        blob comes back as a `ChunkedMedia` (see `read_kuri_bytes`).
+
+        `leaf` is the path's own address, when the caller has it from a listing: then nothing walks the book's tree for it."""
         kl, _ = self.books.worktree(archive, book)
         try:
-            data = _call(self._leaf_bytes, kl, path)
+            data = _call(self._bytes_at_kuri, kl, leaf) if leaf else _call(self._leaf_bytes, kl, path)
         except JoinError:
+            if leaf:                # one exact version was asked for: a staged file at its path is another one
+                raise
             # not on the anchored tree yet — a record STAGED in this session (an archive card's cover placed
             # before the store) still has its bytes: the pending add pins the record's kuri
             from content.cascade import normalize_path

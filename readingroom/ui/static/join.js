@@ -35,13 +35,16 @@
   var whoData = null;      // /api/join/<dep>/who for the archive on screen
   var choice = null;       // {kind: 'room'|'mint'|'reuse', row}
   var linkInfo = null;     // what the pasted link resolved to (/api/join/lookup), when the archive came from a link
+  // YOUR OWN IDENTITY (own_identity.py): `@own` stands where an archive's name does, for the steps that make one, back it up
+  // and bring it back with no archive. `view` is which of the two first screens is up while no archive is chosen
+  var OWN = '@own', own = null, me = null, view = null, addingMore = false, aimed = null, changing = false, kept = null;
   var addr8 = function (a) { return a ? a.slice(0, 8) + '…' : 'no address yet'; };
   var STEP_WORDS = { mint: 'not minted yet', deposit: 'minted, join request not sent', waiting: 'waiting for the custodian',
                      register: 'accepted, keys not collected', done: 'registered', rejected: 'the custodian answered',
                      misconfigured: 'does not read' };
   function showAs() {
     var el = $('as-identity');
-    if (!el) return;
+    if (!el || dep === OWN) return;
     el.hidden = false;
     var row = whoData && (whoData.identities || []).filter(function (r) { return r.identity === ident; })[0];
     el.textContent = fresh ? 'Joining ' + dep + ' as a NEW identity — minted when you press “Mint identity” below'
@@ -102,7 +105,8 @@
           ident = r.j.identity; fresh = false;
           var u = new URL(location.href);
           u.searchParams.delete('new'); u.searchParams.delete('expect');
-          u.searchParams.set('archive', on); u.searchParams.set('identity', ident);
+          if (on !== OWN) { u.searchParams.delete('own'); u.searchParams.set('archive', on); u.searchParams.set('identity', ident); }
+          else u.searchParams.set('own', r.j.address);
           history.replaceState(null, '', u.toString());
         }
         return r;
@@ -111,7 +115,7 @@
 
   function pinUrl() {
     var u = new URL(location.href);
-    ['new', 'expect', 'restore'].forEach(function (k) { u.searchParams.delete(k); });
+    ['new', 'expect', 'restore', 'own'].forEach(function (k) { u.searchParams.delete(k); });
     u.searchParams.set('archive', dep);
     if (ident) u.searchParams.set('identity', ident); else u.searchParams.delete('identity');
     history.replaceState(null, '', u.toString());
@@ -213,7 +217,7 @@
     // the person was carried into the old backup step of a throwaway mint. Such a row is listed, tagged, and never the
     // default: Mint is, unless a link names that identity (a resumed join).
     var NEVER_SENT = { mint: 1, deposit: 1 };
-    var pre = null, defaultIsMint = false;
+    var pre = null, defaultIsMint = false, mine = null;
     rows.forEach(function (row) {
       var r = option('room', row, 'Use ' + row.identity,
                      addr8(row.address) + ' · ' + (STEP_WORDS[row.step] || row.step) +
@@ -237,22 +241,125 @@
              ' identit' + (portable.length === 1 ? 'y' : 'ies'));
       list.appendChild(sub);                            // the nested rows sit right under their parent card
       portable.forEach(function (row) {
-        option('reuse', row, row.label + ' — from ' + row.archives.join(', '),
+        var r = option('reuse', row, row.label + (row.archives.length ? ' — from ' + row.archives.join(', ') : ' — in no archive yet'),
                'same address ' + addr8(row.address) + ' on ' + dep + ' too' +
                (row.kind === 'agent' ? ' · agent (disposable, no backup by design)' :
                 row.backed_up ? ' · backed up' : ' · backup not recorded'), null, sub);
+        if (me && row.address === me.address) mine = r;
       });
     }
     var words = option('words', null, 'From my recovery words, or my encrypted backup file',
                        'brings back an identity you wrote down or saved; the room checks the chain seats it');
     if (fresh || (!w.held && !ident) || (defaultIsMint && !pre)) pre = m;
     if (params.get('restore') === '1' && !ident) pre = words;      // the switcher's “restore…” link
+    // THE ADDRESS THE PERSON SHARED IS THE ONE THAT JOINS: one thing to confirm, and the list behind a button. Also when
+    // this archive is held already, by another identity or by this one from a join that was never sent: a link pasted
+    // again must never lead to a new identity. `aimed` is the address on the screen the link was pasted into; without it,
+    // only an identity that is more than a mint made on this archive counts (NEVER PRESELECT, above).
+    var more = !!me && (!!me.own_identity || me.archives.some(function (a) { return a !== dep; }));
+    var wanted = !!me && !fresh && !ident && params.get('restore') !== '1' &&
+                 (aimed === me.address || !w.held || (more && (!!linkInfo || defaultIsMint)));
+    var here = wanted ? rows.filter(function (row) { return row.address === me.address; })[0] : null;
+    if (here) mine = document.querySelector('input[name=who][value="room:' + here.identity + '"]');
+    // “Change who joins” asked for the list: the same row stays picked, and the list is shown at once
+    var confirm = wanted && !!mine && !changing && (!here || !!NEVER_SENT[here.step]);
+    changing = false;
+    kept = wanted && !mine ? (w.in_vault || []).filter(function (v) { return v.address === me.address; })[0] || null : null;
+    $('own-again').hidden = !kept;
+    if (wanted && mine) pre = mine;
+    else if (kept) {
+      pre = null;                      // never a new identity in its place
+      $('dep-held').textContent = 'Your address ' + me.address + (kept.status === 'active'
+        ? ' is in your vault for ' + dep + ', but this room does not use it there yet.'
+        : ' was on ' + dep + ' before and was set aside. Its keys are in your vault.') +
+        (linkInfo && linkInfo.brings && linkInfo.brings.for_address && !sameKey(linkInfo.brings.for_address, me.address)
+          ? '' : ' Press “Use this address again” to go on with it, or choose another way.');
+    }
+    showConfirm(confirm);
     if (pre) { pre.checked = true; pre.dispatchEvent(new Event('change')); }
     else choose(null);
     $('who').setAttribute('data-ready', '1');
     fold();
   }
-  function choose(c) {
+  function showConfirm(on) {
+    $('who').classList.toggle('confirm', on);
+    $('who-title').hidden = on;              // the page's heading names the archive
+    $('who-other').hidden = !on;
+  }
+  $('who-other').addEventListener('click', function () { showError(''); showConfirm(false); choose(choice); });
+  $('own-again').addEventListener('click', function () {
+    if (!kept) return;
+    var fd = new FormData(), on = dep, my = gen, name = kept.identity;
+    fd.append('identity', name);
+    if (kept.status !== 'active') fd.append('allow_retired', '1');
+    showError('');
+    window.busy.wrap($('own-again'), fetch('/api/archives/' + encodeURIComponent(on) + '/identities/adopt', { method: 'POST', body: fd })
+      .then(parse), { label: 'one moment…' }).then(function (r) {
+      if (my !== gen) return;
+      if (!r.ok) return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
+      ident = r.j.identity || name; fresh = false; pinUrl();
+      return loadWho().then(refresh);
+    }).catch(function (e) { if (my === gen) showError(String(e)); });
+  });
+  // AN INVITE FOR ONE ADDRESS (archivist invite 1.5.0). The 32 key bytes of an address, as text, or null: one key has a
+  // different spelling on each network, so addresses are compared by key. The room checked the address itself already.
+  var B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  function addressKey(a) {
+    var n = BigInt(0), i, at;
+    if (typeof a !== 'string' || a.length < 46 || a.length > 50) return null;
+    for (i = 0; i < a.length; i++) {
+      at = B58.indexOf(a[i]);
+      if (at < 0) return null;
+      n = n * BigInt(58) + BigInt(at);
+    }
+    var hex = n.toString(16);                                // prefix (1 or 2 bytes) + key (32) + checksum (2)
+    return hex.length < 65 ? null : hex.slice(-68, -4).padStart(64, '0');
+  }
+  function sameKey(a, b) { var k = addressKey(a); return !!k && k === addressKey(b); }
+  var offered = null;        // how to choose the address the invite is for, when this computer holds it
+  // Is what is chosen the address the invite is for? A wallet's or a phrase's address is not known yet: the room asks
+  // again before it sends anything.
+  function forAddress(c) {
+    var brings = (linkInfo && linkInfo.brings) || {}, wanted = brings.for_address, w = whoData || {};
+    // a wallet or a phrase picked now has no address yet, whatever was on the screen before
+    var at = c ? (c.row ? c.row.address : null) : kept ? kept.address : null, fresh1 = !!c && c.kind === 'mint';
+    var other = !!wanted && (fresh1 || (!!at && !sameKey(at, wanted)));
+    $('invite-from').hidden = !brings.invited_by_name || other;
+    $('invite-from').textContent = brings.invited_by_name ? brings.invited_by_name + ' invited you.' : '';
+    $('invite-for').hidden = !other; $('invite-for-use').hidden = true; offered = null;
+    $('own-again').hidden = !kept || (!!wanted && !sameKey(kept.address, wanted));
+    $('will-happen').hidden = other;
+    $('invite-brings').classList.toggle('not-yours', other);       // what it gives is not theirs to have
+    if (!other) return;
+    var is = function (r) { return sameKey(r.address, wanted); };
+    var here = (w.identities || []).filter(is)[0], from = (w.portable || []).filter(is)[0], vault = (w.in_vault || []).filter(function (r) { return r.has_keys && is(r); })[0];
+    if (here || from) offered = function () {
+      var r = document.querySelector(here ? 'input[value="room:' + here.identity + '"]' : 'input[value="reuse:' + from.identity + '"]');
+      if (!r) return;
+      showConfirm(!here || !!NEVER_SENT_STEPS[here.step]);
+      r.checked = true; r.dispatchEvent(new Event('change')); $('go').focus();
+    };
+    else if (vault) offered = function () { kept = vault; $('own-again').click(); };
+    // one that has asked or joined already sends nothing by going on
+    var stop = !c || c.kind !== 'room' || !!NEVER_SENT_STEPS[c.row.step];
+    if (stop) $('go').disabled = true;
+    else $('will-happen').hidden = false;
+    var says = $('invite-for-text'); says.textContent = '';
+    [['Invited address: ', wanted], ['You chose: ', fresh1 ? 'a new identity, which would have a new address' : at]].forEach(function (l, i) {
+      if (i) says.appendChild(document.createElement('br'));
+      var v = document.createElement('span'); v.className = fresh1 && i ? '' : 'mono'; v.textContent = l[1];
+      says.appendChild(document.createTextNode(l[0])); says.appendChild(v);
+    });
+    $('invite-for-next').textContent = (offered
+               ? 'This computer has the invited address.' + (!here && !from && vault.status !== 'active'
+                  ? ' It was set aside or retired in this archive. Use it only if you know why.' : '')
+               : 'This computer does not have the invited address. If it is yours, open the link on the computer that has it, or bring it back here. ' +
+                 'If not, ask for an invite for your own address.');
+    if (offered) { $('invite-for-use').textContent = 'Use the invited address'; $('invite-for-use').hidden = false; }
+  }
+  $('invite-for-use').addEventListener('click', function () { showError(''); if (offered) offered(); });
+  function choose(c) { chosen(c); forAddress(c); }
+  function chosen(c) {
     var inHave = c && (c.kind === 'have' || c.kind === 'reuse');
     if (!inHave) {
       // a top-level pick outside “from another archive”: nothing nested stays picked (or highlighted)
@@ -270,7 +377,7 @@
       l.classList.toggle('selected', l.querySelector('input').checked);
     });
     $('have-list').hidden = !inHave;
-    $('reuse-extra').hidden = !(c && c.kind === 'reuse');
+    $('reuse-extra').hidden = !(c && c.kind === 'reuse') || $('who').classList.contains('confirm');
     $('restore').hidden = true;
     $('wallet-box').hidden = true;
     // a change of mind after Continue: the steps below belonged to the other choice
@@ -311,7 +418,16 @@
                          'in your browser); the room checks that ' + dep + '’s chain seats that address before anything is kept.';
       go.textContent = 'Continue — bring back my identity';
     } else {
-      will.textContent = 'No new keys: ' + c.row.label + '’s keys join ' + dep + ', so your address ' + c.row.address +
+      if ($('who').classList.contains('confirm')) {
+        will.textContent = 'You join ' + dep + ' as ' + c.row.label + ', with your address ' + c.row.address + '.' +
+                           (c.row.archives.length ? ' It is the same address you have in ' + c.row.archives.join(', ') +
+                            ', so people can see you are one person.' : '');
+        go.textContent = 'Join as ' + c.row.label;
+        return;
+      }
+      $('reuse-ok-row').hidden = !c.row.archives.length;       // an address in no archive yet joins nothing together
+      will.textContent = !c.row.archives.length ? 'No new keys: you join ' + dep + ' as ' + c.row.label + ', with your address ' +
+                         c.row.address + '.' : 'No new keys: ' + c.row.label + '’s keys join ' + dep + ', so your address ' + c.row.address +
                          ' is the same on ' + c.row.archives.join(', ') + ' and ' + dep + '. Anyone who reads both chains ' +
                          'sees one person, and that cannot be undone.';
       go.textContent = 'Continue as ' + c.row.label + ' (same address)';
@@ -366,7 +482,7 @@
       f.words.focus();
       return null;
     }
-    if (!$('reuse-ok').checked) return showError('tick “I understand: the SAME address on both archives” first');
+    if (c.row.archives.length && !$('who').classList.contains('confirm') && !$('reuse-ok').checked) return showError('tick “I understand: the SAME address on both archives” first');
     var fd = new FormData();
     fd.append('from_archive', c.row.from_archive);
     fd.append('identity', c.row.identity);
@@ -380,7 +496,11 @@
         if (res.ok) notice('Your identity ' + res.j.identity + ' was added on ' + on + '. Choose it there to go on with it.');
         return;
       }
-      if (!res.ok) return showError(res.j.error || res.j.detail || ('HTTP ' + res.status));
+      if (!res.ok) {
+        // the only thing the confirm screen can still need: another name, when this one is taken in the archive
+        if (/label/.test(res.j.error || '')) $('reuse-extra').hidden = false;
+        return showError(res.j.error || res.j.detail || ('HTTP ' + res.status));
+      }
       ident = res.j.identity; fresh = false; pinUrl();
       return loadWho().then(refresh);
     });
@@ -499,7 +619,7 @@
     var paper = $('words-paper'); if (paper) paper.textContent = '';
     if (page1 && paper && shown.paper) {
       var d = new Date(), pad = function (x) { return (x < 10 ? '0' : '') + x; };
-      [['Identity', shown.paper.label], ['Archive', shown.paper.archive], ['Address', shown.paper.address],
+      [['Identity', shown.paper.label], ['Archive', shown.paper.archive === OWN ? '' : shown.paper.archive], ['Address', shown.paper.address],
        ['Date', d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())]].forEach(function (kv) {
         if (!kv[1]) return;
         var row = document.createElement('div'); row.textContent = kv[0] + ': ' + kv[1]; paper.appendChild(row);
@@ -593,11 +713,32 @@
   var stepNow = null, askTimer = null, asking = false, askError = null;
   var ASK_EVERY = 15000;
   function unfinished() { return stepNow === 'waiting' || stepNow === 'register'; }
+  // the page's own heading (set up, or join another), which the server chose; an archive's name once one is chosen
+  var SETUP = $('join-title').textContent;
   function fold() {
+    var onOwn = dep === OWN, making = onOwn && fresh, first = !dep && view === 'first', addr = (!dep || onOwn) && !making && view === 'address';
+    $('own-first').hidden = !first; $('own-address').hidden = !addr;
+    $('join-title').textContent = dep && !onOwn ? 'Join ' + dep : making && addingMore ? 'Add another address' : SETUP;
+    $('own-intro').hidden = !(first || addr || making); $('own-wallet-line').hidden = !first;
+    $('own-back').hidden = !making;
+    $('mint-title').textContent = making ? 'Make your identity' : 'Mint the new identity';
+    $('mint-go').textContent = making ? 'Make my identity' : 'Mint identity';
+    $('mint-sub').hidden = making;
+    $('pick-title').textContent = addr ? 'The link they send you' : '1 · Which archive';
+    $('link-label').textContent = addr ? 'Invite link' : 'Archive link';
+    $('new-identity-second').hidden = addr;
+    // the backup panel is one, and shows where the identity is: on the address screen, or beside an archive's step
+    var parts = $('backup-parts'), at = onOwn ? $('own-backup') : $('steps');
+    if (parts.parentNode !== at) at.insertBefore(parts, at === $('steps') ? $('step-deposit') : null);
+    if (onOwn) {
+      $('join-intro').hidden = $('restore-line').hidden = $('done-archive').hidden = $('who').hidden = $('done-who').hidden = true;
+      $('pick-archive').hidden = making;
+      return;
+    }
     var where = !dep || $('who').getAttribute('data-ready') !== '1' ? 'archive' : $('steps').hidden ? 'who' : 'step';
-    $('join-intro').hidden = where !== 'archive';
-    $('restore-line').hidden = where !== 'archive';
-    $('pick-archive').hidden = where !== 'archive';
+    $('join-intro').hidden = where !== 'archive' || first || addr;
+    $('restore-line').hidden = where !== 'archive' || addr;
+    $('pick-archive').hidden = where !== 'archive' || first;
     $('done-archive').hidden = where === 'archive';
     $('done-archive-name').textContent = dep || '';
     $('who').hidden = where !== 'who';
@@ -676,18 +817,20 @@
         }
         if (!ident && s.identity) ident = s.identity;   // pin the seat this wizard is working on
         showAs();
-        $('steps').hidden = false;
+        $('steps').hidden = dep === OWN;        // no archive: only the backup panel shows, on the address screen
         ['mint', 'deposit', 'waiting', 'register', 'done', 'rejected'].forEach(function (k) {
           $('step-' + k).hidden = (s.step !== k);
         });
         resending(false);
         // nothing can be sent before this backup (the room refuses it), so sending is not offered beside it
-        if (s.born_native && s.backup_pending) $('step-deposit').hidden = true;
+        if ((s.born_native || s.one_phrase) && s.backup_pending) $('step-deposit').hidden = true;
         showSeat(s.step === 'waiting');
-        setStep(s.step);
+        setStep(dep === OWN ? null : s.step);
+        if (dep === OWN) $('own-todo').hidden = !s.backup_pending || (me && me.backed_up);
         // the standing reminder rides ALONGSIDE the step, never instead of it
         var notice = $('backup-notice');
         pendingNow = !!(s.minted && s.backup_pending);
+        if (dep === OWN && me && me.backed_up && !shown) pendingNow = false;       // the same keys are backed up in an archive: done
         if (pendingNow) again = false;               // the gate itself is open again: the ordinary panel shows
         var extra = again && !!s.minted;             // “another backup file” for an identity already backed up
         if (notice) notice.hidden = !(pendingNow || extra);
@@ -698,20 +841,26 @@
           : 'This identity is backed up.';
         // A WALLET IDENTITY has no recovery words here (the wallet holds its chain key): its backup is the file alone
         var wallet = s.signer === 'extension';
-        if (wallet && backupWay() !== 'file') {
+        // one phrase: the words alone do not bring it back, so its backup is the file alone too
+        var single = !!s.one_phrase && !extra;
+        $('one-phrase-line').hidden = !single;
+        if ((wallet || single) && backupWay() !== 'file') {
           var fr = document.querySelector('input[name=backup-way][value=file]');
           if (fr) { fr.checked = true; fr.dispatchEvent(new Event('change')); }
         }
-        $('backup-ways').hidden = $('backup-ways-line').hidden = extra || wallet;
+        $('backup-ways').hidden = $('backup-ways-line').hidden = extra || wallet || single;
         $('wallet-backup-line').hidden = !wallet;
+        $('file-what').textContent = wallet ? 'A file holding this identity’s encryption key'
+                                            : 'One file with everything needed to bring this identity back';
         $('backup-title').textContent = extra ? 'Save an encrypted backup file'
-                                      : wallet ? 'Back up your encryption key' : 'Back up your new identity';
+                                      : wallet ? 'Back up your encryption key'
+                                      : single ? 'Back up this identity' : 'Back up your new identity';
         $('backup-again-cancel').hidden = !extra;
         if (extra) renderWords();
         bornNative = !!s.born_native; walletNow = s.signer === 'extension';
         var again2 = $('pq-warning-again');
         if (again2) { again2.textContent = s.pq_warning || ''; again2.hidden = !s.pq_warning; }
-        if (s.minted && s.backup_pending) {
+        if (pendingNow) {
           wordsN = s.backup_words_n || null;
           renderWords();
           renderChecks(shown && shown.positions.length ? shown.positions : pickPositions(wordsN, dep + '/' + ident));
@@ -818,9 +967,16 @@
   // the custodian's preview at the intake. One plain line per grant. Pure, so it is tested under node; the DOM is
   // built with textContent only, since every word came from the intake.
   function bringsLines(brings) {
-    var ACCESS = { write: 'write', read: 'read' };
+    var ACCESS = { write: 'read and write', read: 'read' };
+    // A NAMESPACE SEAT, by the chain's own rule (pallet-metarium `is_namespace_governor`, runtime 108): an actant writes to
+    // that namespace's channel, and manages the seats of every channel below it (it may seat itself there too), but
+    // writes to none of them until it is seated. A listener reads that one channel; nothing below comes with it.
+    var SEAT = { actant: 'read and write here, and you manage who has access to everything under it', listener: 'read' };
     var out = [];
     if (!brings || typeof brings !== 'object') return out;
+    (Array.isArray(brings.namespaces) ? brings.namespaces : []).forEach(function (n) {
+      if (n && typeof n.path === 'string' && n.path && SEAT[n.seat]) out.push(n.path + ': ' + SEAT[n.seat]);
+    });
     (Array.isArray(brings.projects) ? brings.projects : []).forEach(function (p) {
       if (p && typeof p.project_id === 'string' && p.project_id) {
         out.push('project ' + p.project_id + (typeof p.role === 'string' && p.role ? ' as ' + p.role : ''));
@@ -829,7 +985,7 @@
     (Array.isArray(brings.books) ? brings.books : []).forEach(function (b) {
       if (!b || typeof b.label !== 'string' || !b.label || !ACCESS[b.access]) return;
       var ch = typeof b.channel === 'number' && b.channel > 0 ? ' (channel ' + b.channel + ')' : '';
-      out.push(b.label + ch + ' — ' + ACCESS[b.access]);
+      out.push(b.label + ch + ': ' + ACCESS[b.access]);
     });
     return out;
   }
@@ -839,15 +995,26 @@
     if (!box) return;
     box.textContent = '';
     var lines = bringsLines(brings);
-    box.hidden = !lines.length;
-    if (!lines.length) return;
-    var head = document.createElement('p'); head.className = 'sub'; head.textContent = 'This invite brings:';
+    box.hidden = !lines.length && !linkInfo;
+    if (!lines.length) {
+      // nothing published is said as that, never guessed
+      if (linkInfo) {
+        var none = document.createElement('p'); none.className = 'sub';
+        none.textContent = brings && (brings.namespaces_unreadable || brings.unreadable)
+          ? 'This invite gives access that this room could not read. Ask the custodian what it is before you join.'
+          : 'This room could not see what access this link gives. The custodian decides that.';
+        box.appendChild(none);
+      }
+      return;
+    }
+    var head = document.createElement('p'); head.className = 'sub'; head.textContent = 'This invite gives you:';
     box.appendChild(head);
     var ul = document.createElement('ul');
     lines.forEach(function (l) { var li = document.createElement('li'); li.textContent = l; ul.appendChild(li); });
     box.appendChild(ul);
     var after = document.createElement('p'); after.className = 'note';
-    after.textContent = 'Your custodian still approves the request; once they do, these come with it.';
+    after.textContent = (brings.namespaces_unreadable || brings.unreadable ? 'Part of this invite could not be read, so this list may not be complete. ' : '') +
+      'You get this when the custodian accepts your request.';
     box.appendChild(after);
   }
 
@@ -956,6 +1123,7 @@
           if (!r.ok) { showError(r.j.error || r.j.detail || ('HTTP ' + r.status)); }
           // a mint made a new identity: list it in section 2, selected, before its steps are shown. The words are shown
           // whether or not that list can be read
+          else if (d0 === OWN) return ownMade(r.j.address);
           else { return path === '/mint' ? loadWho().catch(function () {}).then(refresh) : refresh(); }
         })
         .catch(function (err) { done(); if (d0 === dep && g0 === gen) showError(String(err)); });
@@ -979,6 +1147,8 @@
     again = false;            // a backup-file panel opened for one identity never opens itself for the next
     var wr = document.querySelector('input[name=backup-way][value=words]');   // the next identity starts on the words
     if (wr && !wr.checked) { wr.checked = true; wr.dispatchEvent(new Event('change')); }
+    view = null; aimed = null; changing = false; kept = null; $('own-again').hidden = true; showConfirm(false); $('own-todo').hidden = true;
+    $('backup-notice').hidden = $('backup-again').hidden = true;
     $('dep').value = '';
     $('deposit-form').reset(); namedByLink = ''; resending(false);       // another archive's link, name or token never rides along
     clearNotes();
@@ -986,6 +1156,8 @@
     $('dep-name').textContent = ''; $('dep-host').textContent = ''; $('dep-held').textContent = '';
     $('will-happen').textContent = '';
     showBrings(null);
+    $('invite-from').hidden = $('invite-for').hidden = true; offered = null;
+    $('will-happen').hidden = false; $('invite-brings').classList.remove('not-yours');
     $('invite-ready').hidden = true;
     $('reuse-extra').hidden = true; $('reuse-ok').checked = false;
     $('have-list').hidden = true; $('have-list').textContent = ''; $('restore').hidden = true;
@@ -1003,9 +1175,137 @@
       b.classList.toggle('selected', on);
     });
   }
+  // ---------------------------------------------------------------- 0 · your identity, then your address
+  function loadOwn(want) {
+    return fetch('/api/own').then(parse).then(function (r) {
+      if (!r.ok) throw new Error(r.j.error || r.j.detail || ('HTTP ' + r.status));
+      own = r.j;
+      var pick = want || (me && me.address) || own.default;
+      me = own.identities.filter(function (x) { return x.address === pick; })[0] || null;
+      return own;
+    });
+  }
+  // every archive's list waits for this once, so the identity already chosen is the one it offers to confirm
+  var asked = params.get('own');
+  var ownReady = loadOwn(asked && asked !== 'new' ? asked : null).catch(function (e) { showError(e.message); });
+  function ownStart() {
+    var my = gen;
+    return ownReady.then(function () {
+      if (my !== gen) return;
+      if (asked === 'new') { addingMore = true; return makeOwn(); }
+      return me ? showAddress() : showFirst();
+    });
+  }
+  function showFirst() {
+    var list = $('own-list');
+    resetView(); view = 'first'; list.textContent = '';
+    ((own && own.identities) || []).forEach(function (row) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 'held own-pick'; b.setAttribute('data-address', row.address);
+      var t = document.createElement('strong'); t.textContent = row.label; b.appendChild(t);
+      [row.address, row.archives.length ? 'In ' + row.archives.join(', ') : 'In no archive yet'].forEach(function (x) {
+        var n = document.createElement('span'); n.className = 'note mono own-full'; n.textContent = x; b.appendChild(n);
+      });
+      b.addEventListener('click', function () { showError(''); window.busy.wrap(b, useOwn(row.address), { label: 'one moment…' }).catch(function (e) { showError(e.message); }); });
+      list.appendChild(b);
+    });
+    ((own && own.in_vault) || []).forEach(function (row) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 'held own-pick'; b.setAttribute('data-address', row.address);
+      var t = document.createElement('strong'); t.textContent = row.label; b.appendChild(t);
+      [row.address, 'Kept in your vault, not used in this room yet'].forEach(function (x) {
+        var n = document.createElement('span'); n.className = 'note mono own-full'; n.textContent = x; b.appendChild(n);
+      });
+      b.addEventListener('click', function () {
+        showError('');
+        var fd = new FormData(); fd.append('identity', row.identity);
+        window.busy.wrap(b, fetch('/api/own/take-back', { method: 'POST', body: fd }).then(parse).then(function (r) {
+          if (!r.ok) throw new Error(r.j.error || r.j.detail || ('HTTP ' + r.status));
+          return useOwn(row.address);
+        }), { label: 'one moment…' }).catch(function (e) { showError(e.message); });
+      });
+      list.appendChild(b);
+    });
+    $('own-have').hidden = !list.childNodes.length;
+    fold();
+  }
+  // chosen here, it is the one new archives use, and the page opens on it from now on
+  function useOwn(address) {
+    var fd = new FormData(), my = gen; fd.append('address', address);
+    return fetch('/api/own/use', { method: 'POST', body: fd }).then(parse).then(function (r) {
+      if (!r.ok) throw new Error(r.j.error || r.j.detail || ('HTTP ' + r.status));
+      return loadOwn(address);
+    }).then(function () { if (my === gen) return showAddress(); });
+  }
+  function ownUrl(value) {
+    var u = new URL(location.href);
+    ['archive', 'identity', 'new', 'expect', 'restore', 'own'].forEach(function (k) { u.searchParams.delete(k); });
+    if (value) u.searchParams.set('own', value);
+    history.replaceState(null, '', u.toString());
+  }
+  function makeOwn() {
+    resetView(); view = 'address'; dep = OWN; fresh = true; expect = String((own && own.own_count) || 0);
+    return refresh();
+  }
+  // an address added from Settings does not take the place of the one new archives use: that is picked there
+  function ownMade(address) {
+    var chosen = !addingMore;
+    addingMore = false;
+    var keep = !chosen && own && own.default;        // the only address was the one in use without being picked: it stays so
+    var use = function (a) { var fd = new FormData(); fd.append('address', a); return fetch('/api/own/use', { method: 'POST', body: fd }); };
+    if (!own || !own.identities.length) chosen = true;
+    // asked again first: a choice made in another tab meanwhile stands
+    return (chosen ? use(address) : !keep ? Promise.resolve() :
+            fetch('/api/own').then(parse).then(function (r) { if (r.ok && !r.j.default) return use(keep); }))
+      .then(function () { return loadOwn(address); })
+      .catch(function (e) { me = { address: address, label: ident.split('--')[0], archives: [], own_identity: ident }; showError(e.message); })
+      .then(function () { return showAddress(true); });
+  }
+  // `kept`: just made, so its words are in this page and nothing may be cleared
+  function showAddress(kept) {
+    if (!me) return showFirst();
+    if (!kept) resetView();
+    view = 'address';
+    $('own-addr').textContent = me.address;
+    $('own-who').textContent = me.label + (me.archives.length ? ', in ' + me.archives.join(', ') : '') + '.';
+    $('own-copied').textContent = ''; $('own-share-box').hidden = true; $('own-share').setAttribute('aria-expanded', 'false');
+    $('own-todo').hidden = !!me.backed_up;
+    var elsewhere = !me.backed_up && !me.own_identity && me.sources && me.sources[0], go = $('own-todo-link');
+    go.hidden = !elsewhere;
+    if (elsewhere) go.href = '/join?archive=' + encodeURIComponent(elsewhere[0]) + '&identity=' + encodeURIComponent(elsewhere[1]);
+    ownUrl(own && own.default === me.address ? null : me.address);
+    if (!me.own_identity) { fold(); return null; }
+    dep = OWN; ident = me.own_identity; fresh = false;
+    return refresh();
+  }
+  function copy(text, said) {
+    var done = function () { $('own-copied').textContent = said; };
+    var byHand = function () { $('own-copied').textContent = 'Your browser did not allow the copy. Select it and copy it.'; };
+    if (!navigator.clipboard) return byHand();
+    navigator.clipboard.writeText(text).then(done, byHand);
+  }
+  $('own-copy').addEventListener('click', function () { copy(me.address, 'Address copied.'); });
+  $('own-copy-message').addEventListener('click', function () { copy($('own-message').value, 'Message copied.'); });
+  $('own-share').addEventListener('click', function () {
+    var box = $('own-share-box'), b = $('own-share'), on = me.address;
+    if (!box.hidden) { box.hidden = true; b.setAttribute('aria-expanded', 'false'); return; }
+    var fd = new FormData(); fd.append('address', on);
+    showError('');
+    window.busy.wrap(b, fetch('/api/own/share', { method: 'POST', body: fd }).then(parse), { label: 'one moment…' }).then(function (r) {
+      if (!me || me.address !== on) return;
+      if (!r.ok) return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
+      $('own-message').value = r.j.message; $('own-qr').src = r.j.qr;
+      box.hidden = false; b.setAttribute('aria-expanded', 'true');
+    }).catch(function (e) { showError(String(e)); });
+  });
+  $('own-make').addEventListener('click', function () { addingMore = false; makeOwn(); });
+  $('own-back').addEventListener('click', function () { if (minting) return; if (addingMore) { location.href = '/settings'; return; } if (me) showAddress(); else showFirst(); });
+  $('own-other').addEventListener('click', function () { if (mayLeaveWords()) { ownUrl(null); showFirst(); } });
+  $('own-wallet').addEventListener('click', function () { resetView(); $('link').focus(); });
   function loadWho() {
     var my = gen;
-    return fetch('/api/join/' + encodeURIComponent(dep) + '/who').then(parse).then(function (r) {
+    return Promise.all([fetch('/api/join/' + encodeURIComponent(dep) + '/who').then(parse), ownReady]).then(function (both) {
+      var r = both[0];
       if (my !== gen) return;
       if (!r.ok) { showError(r.j.error || r.j.detail || ('HTTP ' + r.status)); return; }
       if (r.j.permalink_host) $('dep-host').textContent = '· permalinks https://' + r.j.permalink_host + '/…';
@@ -1061,11 +1361,15 @@
   // one Load, whoever starts it: the button, or a fragment link the person confirmed. Not a `.click()` on the
   // button, which does nothing while an earlier lookup still holds it disabled (that link would be dropped)
   function loadLink(link) {
+    if (!mayLeaveWords()) return;         // the address screen has the link box beside words that are shown once
+    var from = view, shared = from === 'address' && me ? me.address : null;
     resetView();
+    aimed = shared;
+    if (from === 'address') { view = from; fold(); }       // a link that does not answer is said beside the address it was pasted under
     if (!link) { linkError('Paste the archive\'s link first' + ($('held-list') ? ', or open an archive already on this computer.' : '.')); return; }
     // the URL named another archive (a resumed join): this link is a different choice
     var u = new URL(location.href);
-    ['archive', 'identity', 'new', 'expect', 'restore'].forEach(function (k) { u.searchParams.delete(k); });
+    ['archive', 'identity', 'new', 'expect', 'restore', 'own'].forEach(function (k) { u.searchParams.delete(k); });
     history.replaceState(null, '', u.toString());
     var my = gen;
     window.busy.wrap($('load'), fromLink(link), { label: 'asking the intake…' })
@@ -1093,7 +1397,8 @@
   Array.prototype.forEach.call(document.querySelectorAll('button.held'), function (b) {
     b.addEventListener('click', function () {
       var u = new URL(location.href);
-      ['identity', 'new', 'expect', 'restore'].forEach(function (k) { u.searchParams.delete(k); });
+      if (!mayLeaveWords()) return;
+      ['identity', 'new', 'expect', 'restore', 'own'].forEach(function (k) { u.searchParams.delete(k); });
       u.searchParams.set('archive', b.getAttribute('data-dep'));
       history.replaceState(null, '', u.toString());
       pickHeld(b.getAttribute('data-dep'));
@@ -1149,7 +1454,7 @@
       if (pw.length < window.mnemKeyfile.MIN_PASSWORD) {
         return showError('use a password of at least ' + window.mnemKeyfile.MIN_PASSWORD + ' characters');
       }
-      var suggested = 'mnem-' + dep + '-identity.backup.json', here = place(), moved = 'the page moved to another identity — nothing was saved';
+      var suggested = 'mnem-' + (dep === OWN ? 'my' : dep) + '-identity.backup.json', here = place(), moved = 'the page moved to another identity — nothing was saved';
       var confirmAt = '/api/join/' + encodeURIComponent(dep) + '/confirm-file' + who(), gate = pendingNow;
       var picking = window.showSaveFilePicker
         ? window.showSaveFilePicker({ suggestedName: suggested, types: [{ description: 'mnem identity backup',
@@ -1294,8 +1599,7 @@
     function resolveArchive() {
       var raw = form.intake_url.value.trim();
       if (!raw) {
-        if (dep) return Promise.resolve({ dep: dep, link: '' });
-        return Promise.reject(new Error('paste the archive\'s intake URL (no invite needed), or pick an archive this room holds'));
+        return Promise.resolve({ dep: dep || OWN, link: '' });      // no archive at all: the identity comes back on its own
       }
       var alias = ($('restore-alias') && $('restore-alias').value.trim()) || '';
       if (resolved && resolved.raw === raw && resolved.alias === alias) return Promise.resolve(resolved);
@@ -1325,16 +1629,49 @@
         return resolved;
       });
     }
-    function send(join, button) {
-      var here = place();
-      var p = resolveArchive().then(function (res) {
+    // ONE PHRASE: opened only by the answer that the words alone are not enough, and closed again by anything typed or chosen
+    // after it, so the statement is always about the words that were refused
+    function closeOnePhrase() {
+      $('unchecked-pair').hidden = true;
+      $('one-phrase').hidden = $('one-phrase-say').hidden = true;
+      $('one-phrase-open').hidden = false; $('one-phrase-open').setAttribute('aria-expanded', 'false');
+      $('one-phrase-ok').checked = false; $('one-phrase-go').disabled = true;
+    }
+    // what the open question is about: leaving a field after the answer came is no change, other words are
+    var asked = null;
+    function typed() { return JSON.stringify([door(), form.words.value, form.pq_words.value, form.intake_url.value, form.label.value]); }
+    function changed() { if (typed() !== asked) closeOnePhrase(); }
+    form.addEventListener('input', changed);
+    form.addEventListener('change', changed);
+    var CHANGED = 'You changed something while this room was checking. Press Restore again. Nothing was changed.';
+    $('one-phrase-open').addEventListener('click', function () {
+      $('one-phrase-say').hidden = false; this.hidden = true;
+      $('one-phrase-12').hidden = form.words.value.trim().split(/\s+/).length !== 12; $('one-phrase-ok').focus();
+    });
+    $('one-phrase-ok').addEventListener('change', function () { $('one-phrase-go').disabled = !this.checked; });
+    $('one-phrase-go').addEventListener('click', function () {
+      if (!$('one-phrase-ok').checked) return;
+      showError(''); notice(''); send(false, $('one-phrase-go'), true);
+    });
+    $('unchecked-pair-stop').addEventListener('click', function () { closeOnePhrase(); $('restore-open').focus(); });
+    $('unchecked-pair-go').addEventListener('click', function () {
+      showError(''); notice(''); send(pairJoin, $('unchecked-pair-go'), false, true);
+    });
+    var pairJoin = false;          // whether the request that was asked about was a join request
+    function send(join, button, never, pair) {
+      var here = place(), was = typed();
+      // said with no archive: the identity comes back on its own, and joins one once it has its new backup
+      var p = (never ? Promise.resolve({ dep: OWN, link: '' }) : resolveArchive()).then(function (res) {
         return keysToSend().then(function (keys) {
+          if ((never || pair) && typed() !== asked) throw new Error(CHANGED);    // the yes was for what was on the screen then
           var fd = new FormData();
           Object.keys(keys).forEach(function (k) { fd.append(k, keys[k]); });
           if (res.link) fd.append('intake_url', res.link);
           if (res.link && res.intake) fd.append('deployment', res.intake);     // the intake's own name, so an alias still restores
           if (form.label.value.trim()) fd.append('label', form.label.value.trim());
           if (join) fd.append('join', '1');
+          if (pair) fd.append('pair_ok', 'yes');
+          if (never) fd.append('never_second', 'never-had-one');
           if (fromPackage() && session.pkg) fd.append('package', session.pkg.fingerprint);     // the PUBLIC fingerprint: marks the package used
           return fetch('/api/join/' + encodeURIComponent(res.dep) + '/restore', { method: 'POST', body: fd }).then(parse)
             .then(function (r) { r.dep = res.dep; r.link = res.link; return r; });
@@ -1351,6 +1688,20 @@
             return;
           }
           if (!r.ok) {
+            if (r.j.unchecked_pair || r.j.second_phrase_needed) {
+              if (typed() !== was) return showError(CHANGED);
+              asked = was;
+            }
+            if (r.j.unchecked_pair) {
+              closeOnePhrase(); pairJoin = join; $('restore-unseated').hidden = true;
+              $('unchecked-pair').hidden = false; $('unchecked-pair-title').focus();
+              return;
+            }
+            if (r.j.second_phrase_needed) {
+              closeOnePhrase(); $('one-phrase').hidden = false;       // it says what the refusal says, and what to do
+              $('one-phrase-why').hidden = !r.j.unseated; $('one-phrase-link').hidden = !!r.j.unseated; $('one-phrase-title').focus();
+              return;
+            }
             if (r.j.unseated) {
               $('restore-unseated-msg').textContent = r.j.error;
               $('restore-unseated').hidden = false;
@@ -1358,12 +1709,20 @@
             }
             return showError(r.j.error || r.j.detail || ('HTTP ' + r.status));
           }
+          if (r.dep === OWN) {
+            form.reset(); forgetPackage(); syncDoor(); resolved = null; closeOnePhrase();
+            $('restore').hidden = true; if (open) open.setAttribute('aria-expanded', 'false');
+            // said once the address screen is up: painting it clears what was said before
+            var say = function () { if (dep === OWN || !dep) notice([r.j.copies_note, r.j.package_note].filter(Boolean).join(' ')); };
+            return useOwn(r.j.address).then(say, function (e) { say(); throw e; });
+          }
           // the archive the restore was for becomes the one on screen
           dep = r.dep; $('dep').value = dep; $('dep-name').textContent = dep; markHeld(dep);
           var dl = document.querySelector('#deposit-form [name=intake_url]');
           if (r.link && dl && !dl.value) dl.value = r.link;      // an unseated restore goes on to the deposit
           if (r.j.package_note) notice(r.j.package_note);       // the identity IS restored; the room could not mark the package used (neutral, and nothing else clears it)
           if (r.j.pq_words_missing && r.j.note) notice(r.j.note);   // N5: account words alone — what stays closed, and why
+          if (r.j.copies_note) notice([r.j.copies_note, r.j.package_note].filter(Boolean).join(' '));   // a wrong copy set aside, or kept
           window.rrGrantWords.add($('join-notice'), r.j.keyring && r.j.keyring.v1_for_born_native);
           form.reset();
           forgetPackage();
@@ -1376,7 +1735,7 @@
         }).catch(function (e) { if (here()) showError(e && e.message ? e.message : String(e)); });
     }
     form.addEventListener('submit', function (e) {
-      e.preventDefault(); showError(''); notice(''); $('restore-unseated').hidden = true;
+      e.preventDefault(); showError(''); notice(''); $('restore-unseated').hidden = true; closeOnePhrase();
       send(false, btn);
     });
     $('restore-join').addEventListener('click', function () { showError(''); notice(''); send(true, $('restore-join')); });
@@ -1459,6 +1818,7 @@
     history.replaceState(null, '', u.toString());
     $('link').value = ''; $('alias-row').hidden = true;
     resetView();
+    if (me) showAddress();
     $('link').focus();
   });
   $('change-who').addEventListener('click', function () {
@@ -1469,6 +1829,7 @@
     gen += 1;
     ident = null; fresh = false; again = false; pinUrl(); notice('');
     $('steps').hidden = true; $('as-identity').hidden = true; setStep(null);
+    changing = true;
     window.busy.wrap($('change-who'), loadWho(), { label: 'reading…' })       // where each identity stands now
       .catch(function (e) { showError(String(e)); });
   });
@@ -1505,9 +1866,9 @@
   if (!takeHash() && params.get('archive')) {
     pickHeld(params.get('archive'), { identity: ident, fresh: fresh });
   } else if (params.get('restore') === '1' && window.rrOpenRestore) {
-    window.rrOpenRestore();          // the switcher's “restore…” link, with no archive named: restore comes first
+    showFirst(); window.rrOpenRestore();          // the switcher's “restore…” link, with no archive named: restore comes first
   } else if (!$('link').value) {
-    $('link').focus({ preventScroll: true });      // a plain visit: ready to paste
+    ownStart();                      // a plain visit: your identity, or your address once there is one
   }
   press('register', '/register', 'unwrapping…');
 

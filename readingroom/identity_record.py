@@ -29,10 +29,11 @@ from typing import Any, Optional
 
 from content.directory_identity import IDENTITY_YTYPE, PRINCIPAL_IDENTITY_PATH
 
+from . import vault_copy
 from .session import JoinError
 
 CACHE_NAME = "directory-identity.json"
-VAULT_NAME = "directory-identity.json"
+VAULT_NAME = vault_copy.DIRECTORY
 
 NOTE_MISSING = "your custodian has not filed a directory record yet"
 NOTE_NEITHER = NOTE_MISSING + " (no /identity.json and no /actant.yobj in your principal book)"
@@ -130,47 +131,27 @@ class IdentityRecordCache:
             return None
         return c if isinstance(c, dict) else None
 
-    def _write(self, archive: str, cache: dict) -> dict:
-        from content.keyring import atomic_write_text
-        atomic_write_text(self._path(archive), json.dumps(cache, indent=2), mode=0o600)
-        self._mirror(archive, cache)
-        return cache
+    def _write(self, archive: str, cache: dict, live: Any, prior: dict) -> dict:
+        """Keep what was read at `live`, here and in the operator vault, beside the whoami of this seat; a record that is gone or was
+        refused takes the vault's copy with it. vault_copy.py says when that is allowed; when it is not, the last copy stands."""
+        record = cache.get("identity") if cache.get("available") else None
+        if vault_copy.keep(self.books, archive, live, self._path(archive), cache, vault_copy.DIRECTORY, record):
+            return cache
+        return self._unsure(prior, cache["source"])
 
-    def _mirror(self, archive: str, cache: dict) -> None:
-        """Give mnem operator the same record: a GOOD document is copied into the operator vault, beside the
-        whoami of the vault identity with this address, as `directory-identity.json` (0600); a record that is
-        gone or refused takes the vault's copy with it. Best effort and never a reason the room's read fails;
-        nothing happens when the vault has no folder for this deployment (the room never creates the vault's
-        folders) or does not hold this seat."""
-        try:
-            from content import operator_vault as ov
-            from content.keyring import atomic_write_text
-            join = self.books.join
-            root = join._vault_root()
-            if not os.path.isdir(ov.deployment_dir(root, archive)):
-                return
-            mine = join.address(archive)
-            try:
-                name = ov.identity_for_address(root, archive, mine) if mine else None
-            except ov.VaultError:
-                name = None
-            if not name:
-                return
-            path = os.path.join(ov.identity_dir(root, archive, name), VAULT_NAME)
-            doc = cache.get("identity")
-            if isinstance(doc, dict) and cache.get("available"):
-                atomic_write_text(path, json.dumps(
-                    {"record": doc, "source": cache.get("source"), "root_kuri": cache.get("root_kuri"),
-                     "fetched_at": cache.get("fetched_at")}, indent=2), mode=0o600)
-            elif not cache.get("available") and os.path.exists(path):
-                os.remove(path)
-        except Exception:  # noqa: BLE001 — the vault's copy is a convenience; the room's own cache is written
-            pass
+    @staticmethod
+    def _unsure(prior: dict, source: dict) -> dict:
+        return dict(prior, source=prior.get("source") or source, available=bool(prior.get("identity")), stale=True,
+                    note="your principal book says something else now, and that could not be confirmed as the latest — "
+                         "showing the last copy")
 
-    def current(self, archive: str) -> dict:
+    def current(self, archive: str, *, now: bool = False, waits: bool = False, look: Any = None) -> dict:
         """The identity document, refreshed when the principal book's root has moved since the last read.
         Always a dict: `{available, identity?, summary?, source, root_kuri, fetched_at, stale?, note?, error?}`.
-        `available` is False with no `error` when the leaf is simply not there (an older seat)."""
+        `available` is False with no `error` when the leaf is simply not there (an older seat).
+
+        `now`: the person waits for a change, so the index is asked now. `waits`: they do, and it was just asked. `look`: one
+        live answer shared by several copies (`vault_copy.asked_once`). What the room remembers never writes: a version other than the copy's is asked about first."""
         books = self.books
         prior = self.cached(archive) or {}
         pb = books.principal_book(archive)
@@ -179,14 +160,39 @@ class IdentityRecordCache:
                         note="no principal book known for this identity yet — the directory record lives there")
         source = {"book": pb["book"], "channel": pb.get("channel"), "path": PRINCIPAL_IDENTITY_PATH}
         try:
-            live_root = (books.head(archive, pb["book"]) or {}).get("root_kuri")
-        except Exception:  # noqa: BLE001 — an unreachable index leaves the cache as it was, marked stale
-            live_root = None
-        if not live_root:
+            seen = books.seen_root(archive, pb["book"], now=now)    # what the room remembers says only whether to look
+        except Exception:  # noqa: BLE001 — an unreachable index leaves the copy as it was, marked stale
+            seen = None
+        if not seen:
             return dict(prior, source=prior.get("source") or source, available=bool(prior.get("identity")),
                         stale=True, note="the principal book's root could not be read — showing the last copy")
-        if prior.get("root_kuri") == live_root and prior.get("source") == source:
-            return dict(prior, stale=False)
+
+        def same(root: str) -> bool:
+            return prior.get("root_kuri") == root and prior.get("source") == source
+
+        def lost() -> bool:
+            return bool(prior.get("available")) and vault_copy.lost(books, archive, vault_copy.DIRECTORY)
+
+        def shown(unsure: bool) -> dict:
+            return self._unsure(prior, source) if unsure else dict(prior, stale=False)
+        if same(seen) and not lost():
+            return shown(False)
+        held = None if now or waits else vault_copy.held(books, self._path(archive), seen)
+        if held is not None:
+            return shown(not same(held))
+        live = look() if look else vault_copy.read_live(books, archive, pb["book"])
+        if live is None or live.book != pb["book"]:             # no answer, or the active identity changed meanwhile
+            vault_copy.hold(books, self._path(archive), (seen,))
+            return shown(not same(seen))
+        live_root = live.root
+        # whatever comes of it: this version is not asked about on every page (after a push of this room `seen` is ahead of the index)
+        vault_copy.hold(books, self._path(archive), (seen, live_root))
+        if getattr(books, "asker", None):
+            books.asker.note_read(archive, pb["book"], live_root)
+        if same(live_root):
+            if lost():
+                self._write(archive, prior, live, prior)            # the vault lost its copy: it gets it back
+            return shown(False)
 
         cache: dict[str, Any] = {"source": source, "root_kuri": live_root, "fetched_at": _now()}
         try:
@@ -203,7 +209,7 @@ class IdentityRecordCache:
             raw = None
         if raw is None:
             cache.update(available=False, identity=None, summary=None, note=NOTE_MISSING)
-            return self._write(archive, cache)
+            return self._write(archive, cache, live, prior)
         try:
             doc = json.loads(raw)
         except (ValueError, TypeError):
@@ -211,9 +217,9 @@ class IdentityRecordCache:
         problem = self._mismatch(archive, doc)
         if problem:
             cache.update(available=False, identity=None, summary=None, error=problem)
-            return self._write(archive, cache)
+            return self._write(archive, cache, live, prior)
         cache.update(available=True, identity=doc, summary=summary(doc, self.books.join.address(archive)))
-        return self._write(archive, cache)
+        return self._write(archive, cache, live, prior)
 
     def _mismatch(self, archive: str, doc: Any) -> Optional[str]:
         """Why this document cannot be this identity's, or None."""
@@ -252,8 +258,9 @@ def records(books: Any, archive: str) -> dict:
     `/whoami.yobj` (read live), the YIP-0034 `/identity.json`, the 1.x `/actant.yobj`, and which record to show.
     What the join page's "Registered" step and `mnem whoami` print."""
     from .actant import ActantCache
-    actant = ActantCache(books).current(archive)
-    directory = IdentityRecordCache(books).current(archive)
+    look = vault_copy.asked_once(books, archive)
+    actant = ActantCache(books).current(archive, now=True, look=look)         # the page waits for the custodian to file it
+    directory = IdentityRecordCache(books).current(archive, waits=True, look=look)        # read by the same question
     try:
         live = books.live_whoami(archive)
     except Exception:  # noqa: BLE001 — an unreadable whoami is reported as absent, never a 500

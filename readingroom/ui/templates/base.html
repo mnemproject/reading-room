@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Reading Room{% endblock %} · mnem</title>
+  <link rel="icon" href="{{ static('favicon.svg') }}" type="image/svg+xml">
   <link rel="stylesheet" href="{{ static('tokens.css') }}">
   <link rel="stylesheet" href="{{ static('app.css') }}">
 </head>
@@ -15,10 +16,13 @@
     <!-- environments.js: "you" + every agent environment; choosing one starts its room and opens it -->
     <button id="env-switch" class="spine-item env-switch" type="button" aria-haspopup="menu">Environments</button>
     <span id="identity-switch" class="spine-item" hidden></span>
-    <span id="identity-panel" class="spine-item" hidden></span>
-    <span id="chain-panel" class="spine-item">chain · …</span>
+    <!-- chain.js: what the room last read of the chain; pressing one reads it now -->
+    <button id="identity-panel" class="spine-item spine-read" type="button" hidden></button>
+    <button id="chain-panel" class="spine-item spine-read" type="button">chain · …</button>
+    {% block update_panel %}
     <!-- updates.js: the build answering (version · line), an offer, a version that failed here, Check now -->
     <span id="update-panel" class="spine-item update-panel" role="status" aria-live="polite" hidden></span>
+    {% endblock %}
     {% endif %}
   </div>
   {% if agent and not permalink_view %}
@@ -45,7 +49,12 @@
     <span id="env-reminder" class="env-reminder" role="status" hidden></span>
     <a class="report-issue" href="https://github.com/mnemproject/reading-room/issues/new/choose"
        target="_blank" rel="noopener noreferrer" title="Opens GitHub in a new tab. Nothing is sent until you submit it there.">Report an issue</a>
+    <!-- the mnem logo: the word made from one rope, the same drawing as on mnem.com. The page points at the
+         drawing in static/mnem.svg, so it takes the bar's own colour and the page stays small. -->
+    <a class="mnem-logo" href="https://mnem.com/" target="_blank" rel="noopener noreferrer" aria-label="mnem"
+       title="mnem.com, opens in a new tab"><svg viewBox="-1 9 366.8 104" aria-hidden="true"><use href="{{ static('mnem.svg') }}#mnem"/></svg></a>
   </div>
+  <script src="{{ static('awake.js') }}"></script>
   <script src="{{ static('busy.js') }}"></script>
   <script src="{{ static('seal.js') }}"></script>
   <script src="{{ static('chain.js') }}"></script>

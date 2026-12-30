@@ -79,6 +79,8 @@ _PATH_UNINDEXED = ("kuri", "size", "posted_at",
 
 # Datastore caps the entities in one mutation call (500); stay under it with room to spare.
 _DELETE_CHUNK = 250
+# …and the keys in one lookup call (1000).
+_LOOKUP_CHUNK = 1000
 
 _EMPTY_HEADS = {"serving_commit_kuri": None, "serving_root_kuri": None,
                 "anchored_commit_kuri": None, "anchored_root_kuri": None,
@@ -105,6 +107,10 @@ class DatastoreClient(Protocol):
         built-in single-property index), so an unfiltered, unsorted property is pure cost."""
         ...
     def fetch(self, kind: str, name: str, *, ancestor: Ancestor = None) -> Optional[dict]: ...
+    def fetch_many(self, kind: str, names: Iterable[str]) -> dict[str, dict]:
+        """`fetch` for many ROOT entities (no ancestor), as few lookups as Datastore allows: `{name: props}`,
+        a name with no entity left out."""
+        ...
     def query(self, kind: str, *, equals: Mapping[str, str], ancestor: Ancestor = None) -> list[dict]: ...
     def query_page(self, kind: str, *, equals: Mapping[str, str], limit: int,
                    after: Optional[str] = None, order: str = "path", descending: bool = False,
@@ -230,6 +236,10 @@ class InMemoryDatastore:
         # entity: indexing decides queryability, never what is stored.
         p = self._e.get((ancestor, kind, name))
         return dict(p) if p is not None else None
+
+    def fetch_many(self, kind, names) -> dict[str, dict]:
+        got = {n: self.fetch(kind, n) for n in names}
+        return {n: p for n, p in got.items() if p is not None}
 
     def query(self, kind, *, equals, ancestor=None) -> list[dict]:
         return [dict(p) for _, p in self._match(kind, equals, ancestor)]
@@ -562,6 +572,10 @@ class DatastoreRepository:
     def root_kuri(self, book_uuid: str) -> Optional[str]:
         e = self.client.fetch(_BOOK_KIND, book_uuid)   # the entity-group root itself
         return e["root_kuri"] if e else None
+
+    def root_kuris(self, book_uuids):
+        got = self.client.fetch_many(_BOOK_KIND, dict.fromkeys(str(b) for b in book_uuids))
+        return {b: e["root_kuri"] for b, e in got.items() if e.get("root_kuri") is not None}
 
     def set_root(self, book_uuid: str, root_kuri: str) -> None:
         self.client.upsert(_BOOK_KIND, book_uuid, {"book_uuid": book_uuid, "root_kuri": root_kuri})
@@ -912,6 +926,13 @@ class GoogleDatastoreClient:
     def fetch(self, kind, name, *, ancestor=None) -> Optional[dict]:
         e = self._ds.get(self._key(kind, name, ancestor))
         return dict(e) if e is not None else None
+
+    def fetch_many(self, kind, names) -> dict[str, dict]:
+        keys, out = [self._key(kind, n, None) for n in names], {}
+        for i in range(0, len(keys), _LOOKUP_CHUNK):
+            # `get_multi` repeats what Datastore deferred, and leaves a missing key out
+            out.update((e.key.name, dict(e)) for e in self._ds.get_multi(keys[i:i + _LOOKUP_CHUNK]))
+        return out
 
     def query(self, kind, *, equals, ancestor=None) -> list[dict]:
         return [dict(e) for e in self._query(kind, equals, ancestor).fetch()]

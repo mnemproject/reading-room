@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<h2>Your addresses</h2>
+<p class="sub">One address for every archive is the normal way. You can have more. New archives use the one you pick here;
+archives you are already in do not change.</p>
+<div id="addresses" class="own-list" role="radiogroup" aria-label="which address new archives use" aria-live="polite"></div>
+<p><a id="add-address" class="btn" href="/join?own=new">Add another address</a></p>
+<section id="in-vault" hidden>
+  <h2>Kept in your vault</h2>
+  <p class="sub">These are yours, but this room does not use them yet.</p>
+  <div id="in-vault-list" class="own-list"></div>
+</section>
+<section id="staying" hidden>
+  <h2>Used in one archive only</h2>
+  <p class="sub">These keep their archive and their access. They cannot join another archive from here.</p>
+  <ul id="staying-list" class="mono"></ul>
+</section>
+<p id="settings-error" class="mono" role="alert" style="color: var(--danger)" hidden></p>
+{% endblock %}
+{% block scripts %}<script src="{{ static('settings.js') }}"></script>{% endblock %}

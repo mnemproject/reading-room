@@ -209,5 +209,6 @@ PROBLEMS = {
     "conflict": "Something else was saved there at the same moment. Nothing of yours was saved, and it still waits here. Press Save again.",
     "clash": "Something in your home was changed in another way since. Nothing of yours was saved, and it still waits here. Pressing Save "
              "again will not help: open the place in your Reading Room and look at what waits there.",
+    "asleep": "{why}",
     "save_failed": "It was not saved, or this Reading Room could not tell. What still waits is shown below. {why}",
 }

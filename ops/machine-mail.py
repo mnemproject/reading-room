@@ -45,11 +45,14 @@ from pathlib import Path
 
 import httpx
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _asleep import WaitForChain  # noqa: E402 - beside this script
+
 
 class Room:
     def __init__(self, url: str, archive: str | None):
         self.url = url.rstrip("/")
-        self.http = httpx.Client(timeout=httpx.Timeout(30.0, read=300.0))
+        self.http = httpx.Client(timeout=httpx.Timeout(30.0, read=300.0), transport=WaitForChain())
         if not archive:
             names = [a["name"] for a in self.call("GET", f"{self.url}/api/archives")]
             if len(names) != 1:

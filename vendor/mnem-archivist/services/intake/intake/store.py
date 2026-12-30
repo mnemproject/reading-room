@@ -48,6 +48,14 @@ class Store(Protocol):
     def get_invite_preview(self, deployment: str, invite_id: str) -> Optional[dict]: ...
     def drop_invite_preview(self, deployment: str, invite_id: str) -> None: ...
     def invite_first_use(self, deployment: str, invite_id: str) -> Optional[str]: ...   # read-only; None = unused
+    # how many times the custodian declined a join from this address (`who`: `app._who`): only ever goes up, whatever is
+    # deposited after. A count and no time, so it is never compared across two clocks
+    def note_declined(self, deployment: str, who: str) -> None: ...
+    def declines(self, deployment: str, who: str) -> int: ...
+    # what the custodian's automatic lane began and has not settled: one small object per note, so no write is over another
+    def put_lane_note(self, deployment: str, key: str, note: dict) -> None: ...
+    def lane_notes(self, deployment: str) -> dict: ...
+    def drop_lane_note(self, deployment: str, key: str) -> None: ...     # raises when it may still be there
     # ---- the restore lane (docs/intake-restore-lane-plan.md) — its own namespace beside the joins ----
     def put_restore(self, deployment: str, req: dict) -> None: ...
     def get_restore(self, deployment: str, uuid: str) -> Optional[dict]: ...
@@ -88,6 +96,8 @@ class InMemoryStore:
         self._nonces: set = set()  # (deployment, address, nonce)
         self._invites: dict = {}   # (deployment, uuid) -> invite id the join came through
         self._first_use: dict = {}  # (deployment, invite id) -> the first join's uuid
+        self._declined: dict = {}   # (deployment, who) -> when the custodian last declined a join from that address
+        self._lane_notes: dict = {}
         self._machines: dict = {}   # (deployment, uuid) -> the deposit's X-Mnem-Machine fingerprint
         self._deposits: dict = {}   # (deployment, invite id) -> {uuid, ...}: the join requests made through it
         self._previews: dict = {}   # (deployment, invite id) -> the joiner's preview of what it brings
@@ -263,6 +273,22 @@ class InMemoryStore:
     def invite_first_use(self, deployment: str, invite_id: str) -> Optional[str]:
         return self._first_use.get((deployment, invite_id))
 
+    def note_declined(self, deployment: str, who: str) -> None:
+        with self._lock:
+            self._declined[(deployment, who)] = self._declined.get((deployment, who), 0) + 1
+
+    def declines(self, deployment: str, who: str) -> int:
+        return self._declined.get((deployment, who), 0)
+
+    def put_lane_note(self, deployment: str, key: str, note: dict) -> None:
+        self._lane_notes[(deployment, key)] = dict(note)
+
+    def lane_notes(self, deployment: str) -> dict:
+        return {k: dict(n) for (dep, k), n in self._lane_notes.items() if dep == deployment}
+
+    def drop_lane_note(self, deployment: str, key: str) -> None:
+        self._lane_notes.pop((deployment, key), None)
+
 
 class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage + a bucket)
     """Durable GCS-backed store — one JSON object per artifact, so any Cloud Run instance serves any
@@ -273,6 +299,8 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
         <prefix>/<deployment>/invites/<uuid>.json -> {"invite_id"}  (which invite the join came through)
         <prefix>/<deployment>/invite-uses/<invite_id>.json -> {"uuid"}  (the invite's first join)
         <prefix>/<deployment>/invite-previews/<invite_id>.json -> the joiner's preview of what it brings
+        <prefix>/<deployment>/lane-notes/<key>.json -> what the automatic lane began and has not settled
+        <prefix>/<deployment>/joins-declined/<who>.json -> how many joins from that address the custodian declined
     """
 
     def __init__(self, bucket: str, *, prefix: str = "intake", client=None) -> None:
@@ -577,6 +605,40 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
             if blob.exists():
                 blob.delete()
         except Exception as exc:  # noqa: BLE001 — a concurrent withdraw got there first: it is gone either way
+            if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
+                raise
+
+    def note_declined(self, deployment: str, who: str) -> None:
+        """One more. Written only over the count that was read, so two declines at once are two. Raises when it is not kept."""
+        for _ in range(8):
+            kept, gen = self._read_gen(deployment, "joins-declined", who)
+            try:
+                self._blob(deployment, "joins-declined", f"{who}.json").upload_from_string(
+                    json.dumps({"count": (0 if kept is None else int(kept["count"])) + 1}), content_type="application/json",
+                    if_generation_match=gen)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ != "PreconditionFailed":
+                    raise
+        raise RuntimeError("the decline could not be counted: others were written at the same time")
+
+    def declines(self, deployment: str, who: str) -> int:
+        kept = self._read(self._blob(deployment, "joins-declined", f"{who}.json"))
+        return 0 if kept is None else int(kept["count"])
+
+    def put_lane_note(self, deployment: str, key: str, note: dict) -> None:
+        self._blob(deployment, "lane-notes", f"{key}.json").upload_from_string(json.dumps(note), content_type="application/json")
+
+    def lane_notes(self, deployment: str) -> dict:
+        prefix, out = f"{self._prefix}/{deployment}/lane-notes/", {}
+        for blob in self._bucket.list_blobs(prefix=prefix):
+            out[blob.name[len(prefix):-len(".json")]] = json.loads(blob.download_as_bytes())
+        return out
+
+    def drop_lane_note(self, deployment: str, key: str) -> None:
+        try:
+            self._blob(deployment, "lane-notes", f"{key}.json").delete()
+        except Exception as exc:  # noqa: BLE001 — already gone is the goal
             if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
                 raise
 

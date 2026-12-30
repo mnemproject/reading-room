@@ -1,0 +1,123 @@
+/* The front page (docs/plans/2026/12/29/front-page/plan-v1.md): places on the left, the open one in the middle. */
+main.front { display: grid; grid-template-columns: 236px minmax(0, 1fr); grid-template-rows: 1fr; margin: 14px; min-height: calc(100vh - 2 * var(--titlebar-h) - 28px);
+  background: var(--bg-surface); box-shadow: var(--shadow-win); }
+/* the bar at the foot of every page is fixed: the page ends above it, and so does the row of buttons that stays in view */
+body.page main.front { padding-bottom: 0; margin-bottom: 0; }
+body.page:has(> main.front) { box-sizing: border-box; padding-bottom: calc(var(--titlebar-h) + 14px); }
+/* the left side stays in view while the middle scrolls, and is never taller than what is free between the two bars: a long
+   list of places scrolls inside it, and Waiting and Settings are always whole. Its colour runs the whole height of the page */
+main.front { background: linear-gradient(to right, var(--bg-sunken) 235px, var(--line-strong) 235px 236px, var(--bg-surface) 236px); }
+.f-side { position: sticky; top: 0; align-self: start; height: calc(100vh - 2 * var(--titlebar-h) - 28px); padding: 14px 0; display: flex; flex-direction: column; min-width: 0; }
+#f-tree { flex: 0 1 auto; min-height: 62px; overflow-y: auto; }
+.f-side > :not(#f-tree) { flex: none; }
+.f-side { overflow-y: auto; }                   /* a window too low for even the shortest list */
+html { scroll-padding-bottom: 110px; }          /* what the keyboard reaches is not left behind the two bars at the foot */
+#f-pinned { max-height: 24vh; overflow-y: auto; }
+.f-label { display: block; font: 500 11px/1.4 var(--font-body); color: var(--ink-muted); padding: 0 14px; margin: 14px 0 4px; letter-spacing: .02em; }
+.f-side > label.f-label { margin-top: 0; }
+.f-archive { margin: 0 14px; font-weight: 600; min-width: 0; }
+.f-side .note { padding: 4px 14px 0; margin: 0; }
+.f-list { list-style: none; margin: 0; padding: 0; }
+.f-list a { display: flex; align-items: center; gap: 6px; padding: 6px 14px; color: var(--ink); min-width: 0; }
+.f-list a:hover { background: var(--bg-hover); text-decoration: none; }
+.f-list a[aria-current] { background: var(--accent-wash-strong); font-weight: 600; }
+.f-list a > .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-foot { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); }
+#f-tree { margin-bottom: 14px; }
+.f-update { padding: 6px 14px 0; font-size: 12px; line-height: 1.45; color: var(--ink-muted); overflow-wrap: anywhere; }
+.f-update[hidden] { display: none; }
+.f-update > * { margin: 0 0 3px; }
+.f-update .v { color: var(--ink); }
+.f-update button { padding: 3px 8px; font-size: 11.5px; margin: 2px 6px 2px 0; }
+.f-update .failed { color: var(--warn); }
+.f-update details > div { max-height: 18vh; overflow-y: auto; white-space: pre-line; padding: 4px 0; }
+.f-update summary { cursor: pointer; }
+.f-mark { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-left: 7px; }
+.f-mark[hidden] { display: none; }
+.f-count { background: var(--pending); color: var(--ink-inverse); font: 500 10.5px/17px var(--font-mono); padding: 0 6px; }
+.f-main { display: flex; flex-direction: column; min-width: 0; padding: 14px 20px 0; }
+.f-top { display: flex; align-items: center; gap: 14px; }
+.f-crumbs { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 2px 6px; font-size: 13px; }
+.f-crumbs .sep { color: var(--ink-faint); }
+.f-crumbs [aria-current] { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.f-find { position: relative; flex: 0 1 260px; }
+.f-find input { width: 100%; }
+.f-found { position: absolute; z-index: 20; right: 0; left: 0; top: calc(100% + 2px); margin: 0; padding: 0; list-style: none;
+  background: var(--bg-surface); box-shadow: var(--shadow-pop); max-height: 320px; overflow: auto; }
+.f-found li { padding: 7px 10px; cursor: pointer; }
+.f-found li[aria-selected="true"], .f-found li:hover { background: var(--accent-wash-strong); }
+.f-found .where { display: block; font-size: 11px; color: var(--ink-muted); overflow-wrap: anywhere; }
+.f-checked { display: flex; align-items: center; gap: 10px; margin: 8px 0 0; }
+.f-checked button { padding: 3px 8px; font-size: 11.5px; }
+.f-notice { margin: 8px 0 0; padding: 7px 10px; background: var(--pending-wash); color: var(--pending-strong); font-size: 12.5px; max-width: 90ch; }
+.f-body { flex: 1; padding: 14px 0 20px; min-width: 0; }
+.f-body:focus-visible { outline: none; }
+.f-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
+.f-head h1 { font-size: 17px; overflow-wrap: anywhere; }
+.f-body h2 { margin: 20px 0 2px; }
+.f-rows { list-style: none; margin: 4px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.f-rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; align-items: baseline; padding: 8px 4px;
+  border-bottom: 1px solid var(--line); }
+.f-rows > li:hover { background: var(--bg-hover); }
+.f-rows .name { font-weight: 500; overflow-wrap: anywhere; }
+.f-rows .state { font-size: 12px; color: var(--ink-muted); text-align: right; }
+.f-rows .state.unsaved { color: var(--pending); font-weight: 500; }
+.f-rows .state.no-key, .f-rows .state.gone { color: var(--warn); }
+.f-rows .more { grid-column: 1 / -1; font-size: 12px; color: var(--ink-muted); }
+.f-rows > li:has(.glyph) > .more { padding-left: 1.9em; }
+.f-rows .glyph { display: inline-block; width: 1.4em; color: var(--ink-faint); font-family: var(--font-mono); }
+.f-rows .more > .chip { margin-right: 6px; }
+.hint { font-weight: 400; font-size: 12px; color: var(--ink-muted); }
+.f-list .hint { display: block; font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.f-pin { background: none; box-shadow: none; padding: 2px 4px; color: var(--ink-faint); }
+.f-pin[aria-pressed="true"] { color: var(--accent); }
+.f-details { margin: 6px 0 0; max-width: 90ch; }
+.f-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; margin: 10px 0; font-size: 12.5px; }
+.f-details dt { color: var(--ink-muted); } .f-details dd { margin: 0; overflow-wrap: anywhere; }
+.f-ask { position: sticky; bottom: var(--titlebar-h); background: var(--bg-surface); border-top: 1px solid var(--line-strong); margin: 0 -20px; padding: 10px 20px;
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.f-ask .f-label { padding: 0; margin: 0 4px 0 0; }
+.f-only-small { display: none; }
+@media (max-width: 760px) {
+  main.front { grid-template-columns: minmax(0, 1fr); margin: 0; min-height: calc(100vh - 2 * var(--titlebar-h)); }
+  main.front { background: var(--bg-surface); }
+  body.page:has(> main.front) { padding-bottom: var(--titlebar-h); }
+  .f-only-small { display: inline-flex; }
+  .f-side { display: none; height: auto; align-self: stretch; background: var(--bg-sunken); position: fixed; inset: 0 25% var(--titlebar-h) 0; z-index: 40; overflow: auto; box-shadow: var(--shadow-win); }
+  .f-side.open { display: flex; }
+  .f-side .icon-btn { align-self: flex-end; margin: 0 8px; width: 32px; height: 32px; }
+  .f-main { padding: 10px 12px 0; } .f-ask { margin: 0 -12px; padding: 10px 12px; }
+  .f-top { flex-wrap: wrap; } .f-find { flex: 1 0 100%; } .f-list a { padding: 10px 14px; }
+}
+
+/* a book's files, and a file, in the page */
+.f-files { margin-top: 14px; }
+.f-files .f-path { font-size: 12px; color: var(--ink-muted); margin: 0 0 4px; }
+.f-file { margin-top: 10px; }
+.f-file .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.f-file img, .f-file video { max-width: 100%; max-height: 70vh; display: block; }
+.f-file audio { width: min(100%, 520px); }
+.f-file iframe { width: 100%; height: 72vh; border: 0; box-shadow: 0 0 0 1px var(--line-strong); }
+.f-file pre { margin: 0; padding: 12px; background: var(--bg-sunken); overflow: auto; max-height: 72vh; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Waiting and Settings */
+.f-set { padding: 4px 0 12px 16px; }
+.f-side .f-foot a, .f-rows .more button { white-space: nowrap; }
+.f-rows .more button { padding: 3px 8px; font-size: 11.5px; }
+.f-hand { max-width: 520px; }
+.f-field { display: block; margin: 8px 0; } .f-field > span { display: block; font-size: 12px; color: var(--ink-muted); margin-bottom: 3px; }
+.f-field input, .f-field select, .f-field textarea { width: 100%; }
+.f-tick { display: block; margin: 8px 0; }
+.f-set fieldset { border: 0; margin: 0; padding: 0; } .f-set fieldset label { display: block; padding: 4px 0; overflow-wrap: anywhere; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#f-ask-dialog { width: min(720px, 94vw); max-width: none; padding: 14px 16px; background: var(--bg-surface); }
+#f-ask-dialog p { margin: 8px 0; }
+#f-ask-full { margin: 10px 0; }
+#f-ask-text { max-height: 46vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-sunken); padding: 10px; font-size: 12px; }
+/* a room with no archive: the welcome, and the version below it */
+main.front.f-none { grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr auto; background: var(--bg-surface); }
+.f-none .f-side { display: block; position: static; order: 2; height: auto; padding: 0 6px 14px; background: none; box-shadow: none; overflow: visible; }
+.f-none .f-side > :not(#update-panel), .f-none .f-top, .f-none .f-checked { display: none; }
+.f-joining .f-find, .f-joining .f-checked, .f-joining .f-ask { display: none; }
+.f-broken .f-foot, .f-broken .f-find { display: none; }
+.f-body h1, #f-opening { overflow-wrap: anywhere; }

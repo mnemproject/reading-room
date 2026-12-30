@@ -17,6 +17,7 @@
   <a id="ns-new-namespace" class="btn secondary">New namespace</a>
   <!-- the namespace designer: draw the whole tree as folders, then send it as one request -->
   <a class="btn secondary" href="/n/{{ archive | urlencode }}/design">Design folders</a>
+  {% if can_invite_address() %}<a class="btn secondary" href="/invite/{{ archive | urlencode }}">Invite someone</a>{% endif %}
 </div>
 
 <section id="ns-desk" class="ns-desk" hidden>

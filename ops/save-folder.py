@@ -39,6 +39,9 @@ import time
 
 import httpx
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _asleep import WaitForChain  # noqa: E402 - beside this script
+
 LEDGER = ".reading-room-saved.json"
 REVIEW = ".reading-room-review.json"
 
@@ -198,7 +201,7 @@ def main(argv=None) -> int:
     # the room's own guard wants a same-origin signal on every write; this client IS the room's origin
     # write=None: a large file (a 600 MB talk) is sent while the room seals and stores it, and it can stop
     # reading for longer than any fixed write timeout; read stays bounded so a dead room still fails
-    client = httpx.Client(timeout=httpx.Timeout(30.0, read=1800.0, write=None),
+    client = httpx.Client(timeout=httpx.Timeout(30.0, read=1800.0, write=None), transport=WaitForChain(),
                           headers={"Origin": room, **({"X-Mnem-Target": a.target} if a.target else {})})
 
     if a.push:

@@ -772,6 +772,14 @@ button.copy-kuri { font-size: 10.5px; padding: 1px 6px; line-height: 15px; color
 /* the join wizard's standing backup reminder — loud, never a blocker */
 .warn-panel { border-left: 3px solid var(--pending, #b8860b); background: var(--bg-sunken, #f4f7f5); padding: 12px 16px; margin: 0 0 18px; }
 .warn-panel h2 { margin-top: 0; }
+#own-backup .warn-panel { max-width: 720px; box-sizing: border-box; }   /* as wide as the boxes above and below it */
+.one-phrase { margin-top: 18px; }
+.one-phrase h3 { margin-top: 0; }
+.one-phrase ul { margin: 0 0 14px; padding-left: 20px; }
+.one-phrase li { margin-bottom: 4px; }
+#one-phrase-say { margin-top: 16px; }
+.one-phrase-ok { display: flex; gap: 10px; align-items: flex-start; margin: 0 0 14px; }
+.one-phrase-ok input { flex: none; margin-top: 4px; }
 #package-manifest dd { unicode-bidi: isolate; }      /* free text from a package file: a right-to-left override stays inside its own row */
 /* the words to write down: FOUR columns, read across — 12 words are 4×3, 24 are 4×6 — so a row never ends
    half-full; two columns on a narrow screen (6 or 12 rows). The numbers are the list's own, wide enough for 24. */
@@ -812,8 +820,8 @@ body.page main { padding-bottom: calc(var(--titlebar-h) + 12px); }
 .anchor-bar[data-state="waiting"] { color: var(--ink-inverse); }
 .anchor-bar[data-state="waiting"] .anchor-dot { border-top-color: var(--accent-soft); }
 /* anchoring — the same arc, turning */
-.anchor-bar[data-state="anchoring"] { color: var(--ink-inverse); }
-.anchor-bar[data-state="anchoring"] .anchor-dot {
+.anchor-bar[data-state="anchoring"], .anchor-bar[data-state="waking"], .anchor-bar[data-state="asleep"] { color: var(--ink-inverse); }
+.anchor-bar[data-state="anchoring"] .anchor-dot, .anchor-bar[data-state="waking"] .anchor-dot {
   border-top-color: var(--accent-soft); animation: anchor-spin .7s linear infinite;
 }
 /* landed — filled, held for a few seconds */
@@ -827,7 +835,7 @@ body.page main { padding-bottom: calc(var(--titlebar-h) + 12px); }
 
 @keyframes anchor-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
-  .anchor-bar[data-state="anchoring"] .anchor-dot { animation: none; border-color: var(--accent-soft); }
+  .anchor-bar[data-state="anchoring"] .anchor-dot, .anchor-bar[data-state="waking"] .anchor-dot { animation: none; border-color: var(--accent-soft); }
 }
 .anchor-bar .anchor-now {
   margin-left: auto; flex: none; font-family: var(--font-mono); font-size: 11px;
@@ -846,6 +854,9 @@ body.page main { padding-bottom: calc(var(--titlebar-h) + 12px); }
 .anchor-bar .report-issue { margin-left: auto; flex: none; font-size: 11px; color: var(--ink-inverse-muted); text-decoration: none; }
 .anchor-bar .report-issue:hover, .anchor-bar .report-issue:focus-visible { color: var(--accent-soft); text-decoration: underline; }
 .anchor-bar .anchor-now:not([hidden]) ~ .report-issue { margin-left: 0; }
+/* the mnem logo, last in the bottom bar: the rope takes the bar's text colour, and --p is the ground showing between its strands */
+.anchor-bar .mnem-logo { flex: none; display: inline-flex; margin-left: 6px; color: var(--ink-inverse); --p: var(--bg-desktop); }
+.anchor-bar .mnem-logo svg { display: block; height: 16px; width: auto; }
 
 /* the review sheet: what each staged row stores, and what it changes */
 .review-content { padding: 6px 0 14px 0; }
@@ -1058,6 +1069,10 @@ button.held[aria-checked="true"], button.held.selected {
 .who-option.selected { background: var(--accent-wash-strong); box-shadow: 0 0 0 2px var(--accent); }
 .who-option .who-detail { display: block; margin-top: 2px; }
 .will-happen { max-width: 720px; padding: 10px 12px; border-left: 3px solid var(--ink-faint); color: var(--ink-muted); }
+.invite-brings.not-yours { display: none; }
+#invite-for { margin-bottom: 16px; }
+#who > #go, #who > #who-other { vertical-align: middle; margin-top: 0; margin-bottom: 0; }
+#who > #who-other { margin-left: 12px; }
 .will-happen.chosen { border-left-color: var(--accent); color: var(--ink); background: var(--accent-wash); }
 /* a finished part of the join: one line, and the way to choose again */
 .join-done { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; max-width: 720px; margin: 0;
@@ -1102,6 +1117,12 @@ button.held[aria-checked="true"], button.held.selected {
 .sign-banner[hidden] { display: none; }
 .sign-banner[data-kind="ask"] { border-color: var(--accent); }
 .sign-banner[data-kind="error"] { border-color: var(--danger); }
+/* awake.js: an act that waits while the archive's chain wakes up */
+.awake-note { position: fixed; left: 50%; transform: translateX(-50%); bottom: 48px; width: max-content; max-width: min(560px, calc(100vw - 32px));
+  z-index: 90; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px; border-radius: 8px;
+  background: var(--bg-raised); color: var(--ink); border: 1px solid var(--accent); box-shadow: var(--float); font-size: 14px; }
+.awake-note[hidden] { display: none; }
+.awake-note[data-kind="stuck"] { border-color: var(--line-strong); }
 
 /* ---- updates, in the spine -------------------------------------------------------------------
    Always says which build answers (version · line); adds a signed release to take, a new installer or
@@ -1120,7 +1141,7 @@ button.held[aria-checked="true"], button.held.selected {
 /* narrower windows: what only informs leaves, whole and in order. An update that failed, and what to do about a new
    install (.update-do), are not only information: they stay */
 @media (max-width: 1800px) {
-  .spine #chain-panel > .dim ~ .dim { display: none; }          /* the finalized height */
+  .spine #chain-panel > .dim ~ .dim:not(.age) { display: none; }          /* the finalized height */
   .spine .update-panel:has(.update-apply) .update-notes:not(.update-failed) { display: none; }
 }
 @media (max-width: 1280px) { .spine #identity-panel { display: none; } }
@@ -1234,6 +1255,8 @@ button.held[aria-checked="true"], button.held.selected {
 button.linkish { background: none; box-shadow: none; padding: 0; color: var(--accent); text-decoration: underline; }
 button.linkish:hover { background: none; color: var(--accent-hover); }
 /* AGENT ENVIRONMENTS (environments.js, docs/agent-environments.md) */
+.spine .spine-read { background: none; box-shadow: none; border: 0; padding: 0; font: inherit; cursor: pointer; }
+.spine .spine-read:hover { background: none; color: var(--ink-inverse); }
 .spine .env-switch { flex: none; background: none; box-shadow: none; border: 0; padding: 0; font: inherit; cursor: pointer; color: var(--accent-soft); }
 .agent-banner { display: flex; gap: 12px; align-items: center; justify-content: center; padding: 6px 12px;
   background: var(--copper); color: #fff; font-size: 13px; font-weight: 600; }
@@ -1248,3 +1271,20 @@ button.linkish:hover { background: none; color: var(--accent-hover); }
 .id-pop .env-row { width: 100%; text-align: left; border: 0; background: none; font: inherit; color: inherit;
   padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; }
 .id-pop .env-state { font-size: 11px; color: var(--ink-muted); }
+
+/* the setup screen: your identity, then your address (own_identity.py) */
+.own-list { display: flex; flex-direction: column; gap: 8px; max-width: 720px; margin: 6px 0 14px; }
+.own-list .who-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.own-list .who-line > .who-option { flex: 1 1 320px; }
+.own-addr { margin: 12px 0; padding: 14px; font-size: 17px; line-height: 1.5; overflow-wrap: anywhere; user-select: all;
+  background: var(--bg-surface); box-shadow: 0 0 0 1px var(--line-strong); }
+.own-full { overflow-wrap: anywhere; }
+.own-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#own-share-box { margin-top: 14px; }
+#own-share-box label { display: block; margin-bottom: 6px; font-weight: 600; }
+#own-share-box textarea { width: 100%; box-sizing: border-box; margin-bottom: 8px; }
+#own-share-box figure { margin: 14px 0 0; }
+#own-share-box img { display: block; background: #fff; }
+.own-todo { border-left-color: var(--pending); color: var(--ink); background: var(--pending-wash); }
+.restore-line h3 { display: inline; margin: 0; }
+#who.confirm #dep-held, #who.confirm #who-list, #who.confirm #have-list, #who.confirm #name-line, #who.confirm #reuse-ok-row { display: none; }

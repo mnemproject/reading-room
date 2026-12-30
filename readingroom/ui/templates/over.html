@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}What changed{% endblock %}
+{% block content %}
+<h1>What changed</h1>
+<p class="sub mono">{{ archive }} · only the books you can open · <a href="/front/{{ archive | urlencode }}">← folders</a> · <a href="/feed/{{ archive | urlencode }}">every commit</a></p>
+<div class="over-bar">
+  <button id="o-check" class="secondary">Check for changes</button>
+  <button id="o-seen" class="primary" hidden>I have seen this</button>
+  <label>Since <input id="o-since" type="date"></label>
+  <label><input id="o-cust" type="checkbox"> I look after this archive</label>
+</div>
+<p id="o-note" class="note" role="status"></p>
+<p id="o-totals"></p>
+<section id="o-custodian" hidden></section>
+<div id="o-list"></div>
+<section class="over-ask">
+  <h2>Ask your AI</h2>
+  <p>It reads the records behind the changes and tells you in plain words what each is about. Copy the request and paste it into Claude Code or Codex on this computer. It sends nothing by itself.</p>
+  <button id="o-ask" class="secondary">Copy the request</button> <span id="o-ask-said" role="status"></span>
+  <details id="o-ask-full" hidden><summary>See the full text</summary><pre id="o-ask-text" class="mono" tabindex="0"></pre></details>
+</section>
+<style>
+  .over-bar { display: flex; gap: 12px 16px; align-items: center; flex-wrap: wrap; }
+  .over-ns { margin-top: 24px; }
+  .over-ns h2 { font-size: 16px; margin: 0; padding-bottom: 6px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .over-book { padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .over-book h3 { font-size: 14px; margin: 0 0 6px; overflow-wrap: anywhere; }
+  .over-book ul { margin: 0; padding-left: 18px; }
+  .over-book li { margin: 4px 0; overflow-wrap: anywhere; }
+  .over-meta { font-size: 12px; opacity: .75; }
+  .over-ask { margin-top: 32px; }
+  .over-ask pre { white-space: pre-wrap; }
+</style>
+{% endblock %}
+{% block scripts %}
+<script>window.OVER = {archive: {{ archive | tojson }}};</script>
+<script src="{{ static('over.js') }}"></script>
+{% endblock %}

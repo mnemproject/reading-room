@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}{{ archive or 'Home' }}{% endblock %}
+{% block main_class %}front{% endblock %}
+{% block update_panel %}{# here it is at the foot of the left side #}{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ static('front.css') }}">
+<!-- LEFT: the archive, pinned places, the namespaces, Waiting, Settings. Drawn from this computer: moving asks nothing. -->
+<nav id="f-side" class="f-side" aria-label="Places">
+  <button type="button" id="f-side-close" class="icon-btn f-only-small" aria-label="Close the list of places">×</button>
+  <label class="f-label" for="f-archive">Archive</label>
+  <select id="f-archive" class="f-archive">{% if archive %}<option value="{{ archive }}">{{ archive }}</option>{% endif %}</select>
+  <p id="f-archive-note" class="note" hidden></p>
+  <div id="f-pinned-box" hidden><h2 class="f-label">Pinned</h2><ul id="f-pinned" class="f-list"></ul></div>
+  <h2 class="f-label">Namespaces</h2>
+  <ul id="f-tree" class="f-list"></ul>
+  <ul class="f-list f-foot">
+    <li><a id="f-waiting-link" href="#">Waiting <span id="f-waiting-count" class="f-count" hidden></span></a></li>
+    <li><a id="f-settings-link" href="#">Settings</a></li>
+  </ul>
+  <!-- updates.js: this room's version and its update, on this page here instead of in the bar -->
+  <div id="update-panel" class="f-update" data-place="side" hidden></div>
+</nav>
+
+<section class="f-main">
+  <!-- TOP: where you are, and a box that finds a place or a book in this archive (by name, on this computer) -->
+  <header class="f-top">
+    <button type="button" id="f-side-open" class="secondary f-only-small" aria-expanded="false" aria-controls="f-side">Places<span id="f-update-mark" class="f-mark" hidden><span class="sr-only">, there is an update</span></span></button>
+    <nav id="f-crumbs" class="f-crumbs" aria-label="Where you are">{% if archive %}<span aria-current="location">{{ archive }}</span>{% endif %}</nav>
+    <div class="f-find" role="search">
+      <input id="f-find" type="search" placeholder="Find a place or a book" aria-label="Find a place or a book" autocomplete="off"
+             role="combobox" aria-expanded="false" aria-controls="f-found" aria-autocomplete="list">
+      <ul id="f-found" class="f-found" role="listbox" aria-label="Found" hidden></ul>
+    </div>
+  </header>
+  <p class="f-checked note"><span id="f-checked" role="status"></span>
+    <button type="button" id="f-refresh" class="secondary">Refresh</button></p>
+  <div id="f-notices" aria-live="polite"></div>
+  <!-- said before any script or answer has come: on a busy computer both can take many seconds -->
+  <div id="f-body" class="f-body" tabindex="-1"><h1>{{ archive or 'Your Reading Room' }}</h1>
+    <p id="f-opening" class="note" role="status">{% if archive %}Reading what this room knows about {{ archive }}…{% else %}Looking up your archives on this computer…{% endif %}</p></div>
+  <!-- BOTTOM: requests that fit this place, copied for the person's AI. Nothing here files anything. -->
+  <footer id="f-ask" class="f-ask" hidden></footer>
+</section>
+<dialog id="f-ask-dialog" class="dialog" aria-labelledby="f-ask-title">
+  <h2 id="f-ask-title"></h2>
+  <p id="f-ask-said" role="status"></p>
+  <details id="f-ask-full"><summary>See the full text</summary><pre id="f-ask-text" class="mono" tabindex="0"></pre></details>
+  <div class="dialog-actions"><button type="button" id="f-ask-close" class="secondary">Close</button>
+    <button type="button" id="f-ask-copy" class="primary">Copy again</button></div>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script>window.FRONT = {archive: {{ archive | tojson }}, path: {{ path | tojson }}};
+if (window.FRONT.archive) window.rrArchive = window.FRONT.archive;</script>
+{% for s in ('links.js', 'services.js', 'star.js', 'seats.js', 'highlight.js', 'markdown.js', 'terminal.js', 'reading.js',
+             'mai.js', 'grant_words.js', 'key_switch.js', 'machine_mail.js', 'front_model.js', 'front.js', 'front_files.js', 'front_panels.js', 'front_ask.js') %}
+<script src="{{ static(s) }}"></script>
+{% endfor %}
+{% endblock %}

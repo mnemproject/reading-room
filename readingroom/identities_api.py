@@ -12,6 +12,7 @@ from .actant import ActantCache
 from .books import BookService
 from .identity_record import IdentityRecordCache, records, view
 from .session import JoinError, JoinService
+from .vault_copy import asked_once
 
 
 def _err(e: JoinError) -> JSONResponse:
@@ -118,8 +119,9 @@ def mount_identities(app: FastAPI, join: JoinService, books: BookService) -> Non
         YIP-0034 directory record (`/identity.json`, as `directory`) and which of the two to show (`record`:
         the identity document, else the actant copy of an older seat, else a note that neither is filed)."""
         try:
-            out = ActantCache(books).current(archive)
-            directory = IdentityRecordCache(books).current(archive)
+            look = asked_once(books, archive)
+            out = ActantCache(books).current(archive, look=look)
+            directory = IdentityRecordCache(books).current(archive, look=look)
             return dict(out, directory=directory, record=view(directory, out))
         except JoinError as e:
             return _err(e)

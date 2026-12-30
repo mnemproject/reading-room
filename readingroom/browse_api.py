@@ -119,7 +119,7 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
 
     @app.get("/media/{archive}/{book}")
     def media(archive: str, book: str, request: Request, path: str = "", kuri: str = "",
-              download: int = 0, type_hint: str = ""):
+              download: int = 0, type_hint: str = "", leaf: str = ""):
         """Unsealed bytes for the browser: content-type from the path, Range/206 for
         seeking, attachment disposition on download=1. Never an executable type inline;
         nosniff + a no-op CSP + same-origin resource policy on every response.
@@ -130,11 +130,14 @@ def mount_browse(app: FastAPI, svc: BrowseService, code=None) -> None:
         in `channel_viewer.media`, so a hinted `text/html` still ships as an octet-stream download."""
         # `kuri=` reads the media a record points at by content address (its `source.ypath` is the
         # store's object name, not a tree path); `path=` reads a tree leaf. One or the other.
+        # `leaf=` beside `path=` is that leaf's address as a listing gave it, which saves walking the tree to it.
+        if leaf and not _KURI.match(leaf):
+            return _err(JoinError("a content address is required, of the form blake3://<64 hex characters>"))
         try:
             if kuri:
                 data, ctype = svc.read_kuri_bytes(archive, book, kuri, name_hint=path)
             elif path:
-                data, ctype = svc.read_bytes(archive, book, path)
+                data, ctype = svc.read_bytes(archive, book, path, leaf)
             else:
                 return JSONResponse(status_code=400, content={"error": "path or kuri is required"})
         except JoinError as e:

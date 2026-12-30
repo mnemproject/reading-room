@@ -14,11 +14,12 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 
+from .history import LIST_YTYPE
 from .session import JoinError
 
-#: how much of a book one check looks at: listings asked for and how long that may take, sealed files tried, and the
+#: how much of a book one check looks at: folders read and how long that may take, sealed files tried, and the
 #: largest one it will fetch
-LISTINGS, SECONDS, SAMPLE, LARGEST = 1500, 90, 60, 8 * 1024 * 1024
+FOLDERS, SECONDS, SAMPLE, LARGEST = 1500, 90, 60, 8 * 1024 * 1024
 #: files fetched at most, counting those that say nothing (cleartext, too large)
 FETCHED = 4 * SAMPLE
 
@@ -81,38 +82,41 @@ class KeySwitch:
 
     # ------------------------------------------------------------------ trying them
 
-    def _files(self, archive: str, book: str) -> tuple:
-        """`(the kuris to try, in order, whether the whole book was listed)`: folder by folder from the top, every page.
-        A file listed without an address cannot be tried, so with one the book is not whole."""
+    def _files(self, kl, root) -> tuple:
+        """`(the kuris to try, in order, whether the whole book was listed)`: folder by folder from the book's root on the
+        chain, by the book's own folder records. The index is not asked: it runs minutes behind, and can lose a file."""
         unnamed = False
-        found, seen, todo, asked, until = [], {"/"}, deque(["/"]), 0, time.monotonic() + SECONDS
+        found, seen, todo, asked, until = [], {root}, deque([root] if root else []), 0, time.monotonic() + SECONDS
         while todo:
-            at, cursor, files = todo.popleft(), None, []
-            while True:
-                if asked >= LISTINGS or time.monotonic() > until:
-                    return self._spread([*found, files] if files else found), False
-                asked += 1
-                page = self.browse.list_folder(archive, book, at, cursor=cursor, limit=2000)
-                for e in page.get("entries") or []:
-                    path = str(e.get("path") or "").rstrip("/")
-                    if not path or path == at.rstrip("/"):
-                        continue
-                    if not e.get("is_folder"):
-                        if e.get("kuri"):
-                            files.append((path, e["kuri"]))
-                        else:
-                            unnamed = True
-                    elif path not in seen:
-                        seen.add(path)
-                        todo.append(path)
-                was, cursor = cursor, page.get("next_cursor")
-                if not cursor:
-                    break
-                if cursor == was:
-                    raise JoinError(f"the index gave the same page of {at} twice; nothing was changed. Try again")
+            if asked >= FOLDERS or time.monotonic() > until:
+                return self._spread(found), False
+            asked += 1
+            files = []
+            for item in self._folder(kl, todo.popleft()):
+                kuri = item.get("kuri")
+                if not kuri:
+                    unnamed = True              # without an address it cannot be looked at: the book is not whole
+                elif item.get("ytype") != LIST_YTYPE:
+                    files.append((str(item.get("yobj") or ""), kuri))
+                elif kuri not in seen:          # the same folder at two places holds the same files
+                    seen.add(kuri)
+                    todo.append(kuri)
             if files:
                 found.append(files)
         return self._spread(found), not unnamed
+
+    @staticmethod
+    def _folder(kl, kuri: str) -> list:
+        """What a folder record lists. One that cannot be read is a refusal, never an empty folder."""
+        why = "it is no folder record"
+        try:
+            folder = json.loads(bytes(kl._proxy_store().get(kuri)))
+            if isinstance(folder, dict) and folder.get("ytype") == LIST_YTYPE and isinstance(folder.get("items"), list) \
+                    and all(isinstance(i, dict) for i in folder["items"]):
+                return folder["items"]
+        except Exception as e:  # noqa: BLE001 — the type only
+            why = type(e).__name__
+        raise JoinError(f"a folder of the book could not be read ({why}); nothing was changed. Try again")
 
     @staticmethod
     def _spread(found: list) -> list:
@@ -155,7 +159,8 @@ class KeySwitch:
         except (ValueError, UnicodeDecodeError):
             return raw
 
-    def _try(self, archive: str, book: str, held: bytes, delivered: bytes) -> dict:
+    def _try(self, archive: str, book: str, held: bytes, delivered: bytes) -> tuple:
+        """`(what each key opened, the root of the book it was tried on)`."""
         from content.archiver import _context
         from content.chunked import manifest_context
         from content.crypto import DecryptionError, unseal
@@ -171,11 +176,8 @@ class KeySwitch:
                     pass
             return False
         n = {"tried": 0, "held": 0, "delivered": 0, "neither": 0, "unread": 0, "large": 0}
-        root, listed_at = self._root(archive, book), self._index_root(archive, book)
-        kuris, whole = self._files(archive, book)
-        # the index follows the chain by minutes: a listing of any other state of the book lacks what was filed since
-        n["behind"] = not listed_at == root == self._index_root(archive, book)
-        n["whole"] = whole and not n["behind"]
+        root = self._root(archive, book)
+        kuris, n["whole"] = self._files(kl, root)
         if len(kuris) > FETCHED:                # cleartext files are fetched too, and say nothing: not without end
             kuris = kuris[:FETCHED]
             cut = True
@@ -207,7 +209,7 @@ class KeySwitch:
                 n["unread"] = len(again)
         if cut and n["tried"] < SAMPLE:
             n["whole"] = False
-        return n
+        return n, root
 
     @staticmethod
     def _answer(n: dict) -> str:
@@ -224,11 +226,12 @@ class KeySwitch:
         return NEITHER if n["tried"] else NOTHING
 
     def _compare(self, archive: str, book: str) -> tuple:
+        """`(held, delivered, the answer, the root it is about)`; no root when the keys are the same."""
         held, delivered = self._held(archive, book), self._delivered(archive, book)
         if held == delivered:
-            return held, delivered, {"book": book, "opens": SAME}
-        n = self._try(archive, book, held, delivered)
-        return held, delivered, {"book": book, "opens": self._answer(n), "counts": n}
+            return held, delivered, {"book": book, "opens": SAME}, None
+        n, root = self._try(archive, book, held, delivered)
+        return held, delivered, {"book": book, "opens": self._answer(n), "counts": n}, root
 
     def check(self, archive: str, book: str) -> dict:
         """Which of the two keys opens the book: `{book, opens, counts, busy}`. Changes nothing. `busy` says what must be
@@ -281,8 +284,7 @@ class KeySwitch:
         from .books import ring_to_add_to
         changed = "the keyring or the book changed while the keys were compared; nothing was changed. Try again"
         with self._as_now(archive):
-            root = self._root(archive, book)
-            held, delivered, out = self._compare(archive, book)
+            held, delivered, out, root = self._compare(archive, book)
             if out["opens"] == UNSURE:
                 raise JoinError("the keys were compared again and this time it is not clear which one is right; the key you "
                                 "had was kept. Check the keys again")
@@ -320,13 +322,6 @@ class KeySwitch:
             self._settled(archive, book)
         return {"book": book, "switched": True, "backup": backup, "counts": out["counts"],
                 "different_key": self.books.different_keys(archive)}
-
-    def _index_root(self, archive: str, book: str):
-        """The root the index's listings are read at; None while it knows none (a new book, or one it is rebuilding)."""
-        said = self.books.head(archive, book)
-        if said.get("error"):
-            raise JoinError(f"{said['error']}; the keys were not compared. Try again")
-        return said.get("root_kuri")
 
     def _root(self, archive: str, book: str):
         kl, _ = self.books.worktree(archive, book)

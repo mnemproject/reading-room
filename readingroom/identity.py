@@ -167,6 +167,12 @@ class IdentityService:
             return (archive, None)
         return (archive, self.join.active_identity(resolved) if resolved else None)
 
+    def forget(self, archive: Optional[str] = None) -> None:
+        """The next reading for `archive` asks, however fresh the last one is."""
+        key = self._cache_key(archive)
+        self._cache.pop(key, None)
+        self._head_cache.pop(key, None)
+
     def identity(self, archive: Optional[str] = None) -> dict:
         import time
         key = self._cache_key(archive)

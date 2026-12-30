@@ -2270,6 +2270,7 @@
   function pane_note(node) { $('receipt-facts').parentNode.insertBefore(node, $('receipt-facts').nextSibling); }
   function renderReceipt(out, msg) {
     var c = out.commit || {};
+    window.dispatchEvent(new Event('rr-landed'));        // it was paid for: the bar reads the balance
     log('Stored ✓ commit seq ' + c.seq + ' · ' + shortHash(out.commit_kuri) + ' · new root ' + shortHash(out.origin_root), 'ok');
     var cj = window.chainText.jsonNode(out.commit || out); cj.id = 'commit-json'; $('commit-json').replaceWith(cj);
     var facts = $('receipt-facts'); facts.textContent = '';

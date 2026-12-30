@@ -21,6 +21,9 @@ from urllib.parse import quote
 
 import httpx
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _asleep import WaitForChain  # noqa: E402 - beside this script
+
 ASK = 3
 
 
@@ -35,7 +38,8 @@ def _size(n: int) -> str:
 class Room:
     def __init__(self, url: str, as_json: bool):
         self.url, self.json = url.rstrip("/"), as_json
-        self.c = httpx.Client(timeout=httpx.Timeout(30, read=1800, write=None), headers={"Origin": self.url}, trust_env=False)
+        self.c = httpx.Client(timeout=httpx.Timeout(30, read=1800, write=None), headers={"Origin": self.url}, trust_env=False,
+                              transport=WaitForChain())
 
     def ask(self, method: str, path: str, **kw) -> tuple:
         try:

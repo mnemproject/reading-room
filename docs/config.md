@@ -25,7 +25,7 @@ never leak into an archive's connection, including another deployment's relay be
 - `relay_url` (+ `relay_token`) → the node-less chain anchor: prepare, SIGN LOCALLY, submit
 - `rpc` → a direct node, when one is reachable
 - **which door is the operator's per-archive setting** — `chain_door: rpc | relay`
-  (`GET`/`POST /api/archives/{archive}/settings`; the *chain door* control on the home page). It
+  (`GET`/`POST /api/archives/{archive}/settings`; Settings on the front page, "How this room reaches the chain"). It
   defaults to **rpc** whenever Packet 2 names one (a public chain: the seated actant
   reads and anchors straight on the node, no bearer needed) and to **relay** otherwise (a
   VPC-internal node). The relay is bearer-gated, so a Packet 2 carrying no `relay_token` 401s every

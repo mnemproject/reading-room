@@ -27,7 +27,7 @@ from typing import Any
 
 # Reads — delegated verbatim to the wrapped repository.
 _READS = frozenset({
-    "root_kuri", "kuri_for", "paths", "children", "entries_by_ytype", "book_heads",
+    "root_kuri", "root_kuris", "kuri_for", "paths", "children", "entries_by_ytype", "book_heads",
     "public_feed", "get_api_participant", "channel_acl", "acl_channel_for_book", "acl_cursor",
     "acl_channel_count", "integrity_alarms", "quarantined_tail", "request_metrics",
     "refresh_stats", "sweep_stat", "path_facts", "book_facts", "recent", "leaf_row",

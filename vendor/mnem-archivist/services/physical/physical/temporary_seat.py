@@ -1,7 +1,8 @@
-"""`temporary_seat` — the custodian's own note, in its ledger, that it is about to take a seat on a SEALED namespace.
+"""`temporary_seat` — the custodian's own note, in its ledger, that it is about to take a seat on a namespace for the
+length of one write.
 
-The custodian may enter a sealed namespace only for the one write that lists a new book a person approved
-(`custodian_toolbox.tools.governance._write_namespace_records_seated`), and an actant of a namespace governs all that
+The custodian may enter a sealed namespace only for the one write that lists a new book a person approved, and one that
+is not sealed for a write into its own book (`custodian_toolbox.tools.governance._seated_on_namespace`); an actant of a namespace governs all that
 is beneath it. So the note is filed OPEN before the seat is asked for and CLOSED once the seat is seen to be gone. A
 run that died in between leaves an open note, and that is the ONLY thing that tells a seat left behind (ours to remove)
 from one somebody gave the custodian on purpose (never ours): the chain keeps no reason for a seat.
@@ -55,7 +56,7 @@ def build_temporary_seat(channel_id: int, address: str, status: str, *, at: str,
     rec: dict[str, Any] = {
         "ytype": TEMPORARY_SEAT_YTYPE, "ytype_label": "Temporary Seat", "name": f"ch{channel_id}",
         "label": f"Temporary seat on ch{channel_id}",
-        "description": f"the custodian's seat on sealed namespace ch{channel_id} [{status}]",
+        "description": f"the custodian's seat on namespace ch{channel_id} [{status}]",
         "uuid": temporary_seat_uuid(channel_id, address, request_uuid), "graph": [],
         "channel_id": channel_id, "address": address, "status": status, "at": at}
     if request_uuid:

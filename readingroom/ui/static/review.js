@@ -132,6 +132,7 @@
     }).catch(function (e) { cell.textContent = String((e && e.message) || e); });
   }
 
+  var shown = null;     // the paths of the rows on the sheet
   var shownAs = null;   // the identity the batch was FIRST read as — sent back with the approval
   function load() {
     var batch = $('batch');
@@ -142,6 +143,7 @@
       var advanced = $('advanced').checked;
       var tb = $('pending'); tb.textContent = '';
       if (r.j.message && !$('msg').value) $('msg').value = r.j.message;
+      shown = r.j.rows.map(function (row) { return row.path; });
       // PINNED AT THE FIRST READ: a switch in another tab must not quietly re-point this sheet — a later
       // read as another identity says so, and the approval still names the identity first reviewed, so
       // the room refuses it rather than pushing the other identity's batch
@@ -227,6 +229,8 @@
     if (!$('msg').value.trim()) { $('msg').focus(); return showError('Write a commit message first — it is saved with the commit.'); }
     var fd = new FormData(); fd.append('message', $('msg').value);
     if (unlinked) fd.append('confirm_unlinked', unlinked.join('\n'));
+    // the rows this sheet showed: anything staged since is refused, not pushed unseen
+    if (shown && shown.length) fd.append('expect_paths', shown.join('\n'));
     // the identity this sheet was read as: after a switch in another tab the room refuses, rather than
     // pushing the OTHER identity's batch with the other identity's key
     if (shownAs) fd.append('identity', shownAs);
@@ -244,6 +248,7 @@
           (r.j.conflicts && r.j.conflicts.length ? ' — ' + r.j.conflicts.join('; ') : ''));
       }
       load();
+      window.dispatchEvent(new Event('rr-landed'));      // it was paid for: the bar reads the balance
       var c = r.j.commit || {};
       $('receipt').hidden = false;
       var line = $('receipt-line'); line.textContent = '';

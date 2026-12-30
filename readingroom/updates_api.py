@@ -13,6 +13,9 @@ same process, for exactly the version the person was shown.
                                settings}: `build` is the room answering ({version, line, commit}); `failed` the
                                last update that failed here and was switched back ({version, why, at}), while it
                                is newer than what runs
+    GET  /api/updates/unfinished {unsaved: {changes, archives}, running, unread}: what an update's restart would come upon.
+                               The new front page asks it on the press of Update, and says it before it goes on. From this
+                               computer only
     POST /api/updates/check    ask `serve`'s updater to read the feed now (an install from the zip; the desktop
                                program checks from its menu): 202, then GET shows what it found
     POST /api/updates/apply    {version}: asks the desktop program to update to exactly that version (409 when
@@ -36,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import time
 
@@ -117,7 +121,53 @@ def _view(data_dir: str) -> dict:
     return {**out, "state": "current" if status.get("enabled") else "off"}
 
 
+#: every request that is not a plain read counts as work a restart would break off, except these: what pages send by themselves,
+#: and what only looks. So a new route counts without anybody thinking of it
+LOOKS = re.compile(r"^/api/updates/|^/api/signing/|/front/check/?$|/(?:poll|request-poll|preview|plan|peek|lookup|look|seen|read|resolve|records)/?$")
+
+
+class AtWork:
+    """Pure ASGI: how many requests that change something are being served now, from whichever tab or program they came."""
+
+    def __init__(self, app, here: dict) -> None:
+        self.app, self.here = app, here
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http" or scope.get("method") in ("GET", "HEAD", "OPTIONS") or LOOKS.search(scope.get("path") or ""):
+            await self.app(scope, receive, send)
+            return
+        self.here["n"] += 1                 # on the event loop only
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.here["n"] -= 1
+
+
+def unfinished(app: FastAPI, here: dict) -> dict:
+    changes = archives = 0
+    running, unread = here["n"], False
+    try:
+        names = app.state.join.deployments()
+    except Exception:  # noqa: BLE001 — what could not be read is said, never "nothing"
+        names, unread = [], True
+    for archive in names:
+        try:
+            n = sum(len(rows) for rows in app.state.front._unsaved(archive).values())          # noqa: SLF001
+            changes, archives = changes + n, archives + bool(n)
+        except Exception:  # noqa: BLE001 — as above; and the other archives are still counted
+            unread = True
+    try:
+        running += sum(1 for j in app.state.draft_jobs.list() if j["state"] == "running")
+        running += sum(1 for p in list(app.state.residents._progress.values()) if p.get("state") == "uploading")     # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        unread = True
+    return {"unsaved": {"changes": changes, "archives": archives}, "running": running, "unread": unread}
+
+
 def mount_updates(app: FastAPI, data_dir: str) -> None:
+    here = {"n": 0}
+    app.add_middleware(AtWork, here=here)
+
     def loop():
         return getattr(app.state, "update_loop", None)
 
@@ -125,6 +175,10 @@ def mount_updates(app: FastAPI, data_dir: str) -> None:
     def updates_view():
         v = view(data_dir)
         return {**v, "can_check": loop() is not None and v["state"] not in ("stale", "updating")}
+
+    @app.get("/api/updates/unfinished")
+    def updates_unfinished():
+        return unfinished(app, here)
 
     @app.post("/api/updates/check")
     def updates_check():

@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Optional
 
+from .kept_reading import DAY, stands
 from .session import JoinError
 
 PLANCKS_PER_MAI = 10**12
@@ -81,12 +82,13 @@ def top_up_supported() -> bool:
 class TopUpService:
     def __init__(self, books: Any, identity: Any,
                  relay_balance: Optional[Callable[[str, str], Optional[int]]] = None,
-                 now: Optional[Callable[[], datetime]] = None) -> None:
+                 now: Optional[Callable[[], datetime]] = None, clock: Callable[[], float] = time.time) -> None:
         self.books = books
         self.join = books.join
         self.identity = identity
         self._relay_balance = relay_balance
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._clock = clock
         self._cache: dict = {}
         self._lock = threading.Lock()
 
@@ -115,7 +117,9 @@ class TopUpService:
         settings = self.join._read(archive, "settings.json") or {}
         settings["top_up"] = top_up
         atomic_write_text(os.path.join(ws, "settings.json"), json.dumps(settings, indent=2), mode=0o600)
-        self._cache.pop(archive, None)
+        with self._lock:
+            for key in [k for k in self._cache if k[0] == archive]:
+                del self._cache[key]
 
     def set_settings(self, archive: str, *, enabled: bool, below_mai: str, fund_to_mai: str) -> dict:
         below, to = _plancks(below_mai), _plancks(fund_to_mai)
@@ -158,16 +162,23 @@ class TopUpService:
         """The top-up this identity already asked for and the custodian has not settled, if any."""
         return find_open_top_up(self.books.my_requests(archive), address, self._now())
 
-    def check(self, archive: str, *, fresh: bool = False) -> dict:
+    def check(self, archive: str, *, fresh: bool = False, kept: bool = False) -> dict:
         """What the sheet shows. `state`: unsupported | off | no_request_book | unread | ok | snoozed | open | low.
-        Only `low` carries `ask`, the exact request the person confirms. Cached a minute per archive."""
+        Only `low` carries `ask`, the exact request the person confirms. Cached a minute per archive and identity; for a page
+        that opens (`kept`) it stands as long as `kept_reading` says, and five minutes when it asks something of the person,
+        waits for the custodian or could not be read."""
+        key, now = (archive, self.join.active_identity(archive)), self._clock()
         with self._lock:
-            hit = self._cache.get(archive)
-            if hit and not fresh and time.monotonic() - hit[0] < 60:
+            hit = self._cache.get(key)
+        if hit and not fresh:
+            most = 60 if not kept else DAY if hit[1]["state"] in ("ok", "off", "snoozed", "unsupported") else 300
+            acted = getattr(getattr(self.books, "awake", None), "acted_at", {}).get(archive, 0)
+            over = hit[1]["state"] == "snoozed" and str(hit[1]["settings"]["snoozed_until"]) <= self._now().isoformat()
+            if stands(hit[0], acted, now, most) and not over:
                 return hit[1]
         out = self._check(archive)
         with self._lock:
-            self._cache[archive] = (time.monotonic(), out)
+            self._cache[key] = (now, out)
         return out
 
     def _check(self, archive: str) -> dict:

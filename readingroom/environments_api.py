@@ -21,6 +21,7 @@ from fastapi import Body, FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import environments as _environments
+from .chain_awake import ChainAsleep, asleep_response
 from .environments import DEPARTMENTS, CandidateStore, Environments, EnvironmentError_, PackageExists, slug_for
 
 
@@ -114,6 +115,8 @@ def mount_environments(app: FastAPI, envs: Environments, candidates: CandidateSt
             return r
         try:
             return _reg().act(slug, step, body)
+        except ChainAsleep as e:
+            return asleep_response(e)
         except EnvironmentError_ as e:
             return _err(e)
 

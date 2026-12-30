@@ -133,6 +133,10 @@ class sending:
 #: changes nothing the packet's two signatures cover.
 DECLARED_NAME: contextvars.ContextVar = contextvars.ContextVar("mnem_declared_full_name", default=None)
 
+#: True while the CURRENT deposit is made by an identity nobody sits at (a headless join, an agent's, a machine's). It says so in
+#: `profile.machine`, likewise unsigned: the custodian's side only ever uses it to ask a human, never to skip one.
+NOBODY_HERE: contextvars.ContextVar = contextvars.ContextVar("mnem_nobody_here", default=False)
+
 MAX_NAME = 120
 
 
@@ -151,17 +155,19 @@ def clean_name(value: Optional[str]) -> Optional[str]:
 
 
 class declaring:
-    """`with declaring(name): ...` — the join request the deposit POSTs inside carries `profile.full_name = name`."""
+    """`with declaring(name): ...` — the join request the deposit POSTs inside carries `profile.full_name = name`, and
+    `profile.machine = "headless"` when `headless`."""
 
-    def __init__(self, name: Optional[str]) -> None:
-        self.name, self._token = name, None
+    def __init__(self, name: Optional[str], *, headless: bool = False) -> None:
+        self.name, self.headless, self._tokens = name, headless, None
 
     def __enter__(self):
-        self._token = DECLARED_NAME.set(self.name)
+        self._tokens = DECLARED_NAME.set(self.name), NOBODY_HERE.set(self.headless)
         return self
 
     def __exit__(self, *exc):
-        DECLARED_NAME.reset(self._token)
+        DECLARED_NAME.reset(self._tokens[0])
+        NOBODY_HERE.reset(self._tokens[1])
         return False
 
 
@@ -184,8 +190,9 @@ def install(mod: Any) -> Any:
 
     def _http_json(method: str, url: str, body: Optional[dict] = None) -> dict:
         fp, name = CURRENT.get(), DECLARED_NAME.get()
-        if name and str(method).upper() == "POST" and isinstance(body, dict):
-            body = {**body, "profile": {**(body.get("profile") or {}), "full_name": name}}
+        said = {**({"full_name": name} if name else {}), **({"machine": "headless"} if NOBODY_HERE.get() else {})}
+        if said and str(method).upper() == "POST" and isinstance(body, dict):
+            body = {**body, "profile": {**(body.get("profile") or {}), **said}}
         if fp and str(method).upper() == "POST":
             return _post_with_header(url, body, fp)
         return orig(method, url, body)

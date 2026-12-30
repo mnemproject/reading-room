@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}{{ archive }} · Invite someone{% endblock %}
+{% block content %}
+<h1>Invite someone <span class="faint">· {{ archive }}</span></h1>
+<p class="sub">They make their own identity first and send you its address. You ask your custodian to invite that address.
+  The link comes back here, and you send it to them. Somebody already in the archive needs no link: your custodian's yes gives
+  them the access. You can ask for yourself the same way.</p>
+<p id="ia-error" class="danger" role="alert" hidden></p>
+
+<section class="card" aria-labelledby="ia-ask-h">
+  <h2 class="eyebrow" id="ia-ask-h">Ask for access</h2>
+  <p id="ia-can" class="note" role="status">Asking whether this archive can do this…</p>
+  <form id="ia-form" hidden>
+    <label class="prof-field"><span class="k">Address</span>
+      <input id="ia-address" class="mono" autocomplete="off" spellcheck="false" required></label>
+    <div class="btn-row"><button type="button" class="btn" id="ia-me">It is for me</button></div>
+    <fieldset style="border:0;padding:0;margin:12px 0"><legend class="k">Where they can go</legend>
+      <p id="ia-note" class="note" hidden></p>
+      <div id="ia-ns"></div>
+      <label class="prof-field"><span class="k">Another namespace</span><input id="ia-other" class="mono" placeholder="/team"></label>
+      <label class="prof-field"><span class="k">Access there</span>
+        <select id="ia-other-seat"><option value="listener">can read</option><option value="actant">can read and write</option></select></label>
+    </fieldset>
+    <label class="prof-field"><span class="k">Why (if you want to say)</span><input id="ia-reason" maxlength="500" autocomplete="off"></label>
+    <label class="prof-field"><span class="k">Link works for (days)</span><input type="number" id="ia-days" min="1" max="7" value="7"></label>
+    <div class="btn-row"><button type="submit" class="btn primary">Review the ask</button></div>
+  </form>
+  <div id="ia-sheet" aria-live="polite" style="margin:20px 0"></div>
+</section>
+
+<section class="card" aria-labelledby="ia-asks-h" style="margin-top:32px">
+  <h2 class="eyebrow" id="ia-asks-h">What you asked for</h2>
+  <div id="ia-asks"><p class="note">Reading…</p></div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>window.IA = {archive: {{ archive | tojson }}, token: {{ invite_token | tojson }}};</script>
+<script src="{{ static('invite_address.js') }}"></script>
+{% endblock %}

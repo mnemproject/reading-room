@@ -1,0 +1,24 @@
+{
+  "id": "over-the-chains",
+  "version": 1,
+  "title": "Over the chains: what changed",
+  "about": "An update in plain words of what changed in your archive since you last looked, one namespace at a time.",
+  "conversations": [
+    {
+      "id": "changed",
+      "title": "See what changed",
+      "why": "Your chat reads the records for you and says what each change is about.",
+      "needs": [],
+      "done_when": "You have read what changed, and said if you want it every week.",
+      "prompt": "Tell me what changed in \"{archive}\" since I last looked. Go namespace by namespace, open the records behind the main changes, and say in plain words what each is about. Give totals for repeated automatic changes. Say what you could not open. Do not send, push or change anything. Then ask if I want this every week."
+    },
+    {
+      "id": "custodian-update",
+      "title": "Write this week's custodian update (optional)",
+      "why": "For the person who looks after this archive: what changed, what waits on you, and the chain's health.",
+      "needs": [],
+      "done_when": "You have read the update. For later, or if somebody else is the custodian, choose Skip.",
+      "prompt": "Write this week's custodian update for \"{archive}\". Start with what I asked for last time and where it stands. Then go namespace by namespace: what changed and what it is about. Then list requests and joins waiting on me, new channels, books in no namespace, and the chain's health. Show it to me before anything is filed or emailed."
+    }
+  ]
+}

@@ -25,7 +25,7 @@ import re
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
-from . import archivist, first_steps
+from . import archivist, chain_awake, first_steps
 from .blob_ledger import BlobLedger
 from .books import BookService
 from .session import JoinError, _call
@@ -1883,6 +1883,11 @@ class StagingService:
         # switch would be pushed from the OTHER identity's worktree with ITS key — and `expect_paths`
         # cannot tell, since two identities can stage the same paths. A caller that names the identity
         # it reviewed under is refused when the room now acts as another; nothing is pushed.
+        # A CHAIN THAT SLEEPS IS WOKEN BEFORE ANYTHING IS CHECKED, so that every check below is about the batch, the signer and the
+        # head as they are when it is signed. From a page it is awake already (chain_awake.ACTS).
+        awake = getattr(self.books, "awake", None)
+        if awake is not None:
+            awake.need(archive)
         acting = self.books.join.active_identity(archive)
         if expect_identity and expect_identity != acting:
             now = acting or "no identity (several are here and none is chosen)"
@@ -1897,10 +1902,11 @@ class StagingService:
             # caller that sends no paths (the review page) would push it unseen
             if expect_actions is None:
                 self.refuse_app_staged(archive, book)
-            for check in self.batch_checks:
-                check(archive, book)
-            return self._approve_locked(archive, book, message, expect_paths, expect_actions,
-                                        confirm_unlinked, graph_exempt, graph_exempt_paths)
+            with chain_awake.acting():
+                for check in self.batch_checks:
+                    check(archive, book)
+                return self._approve_locked(archive, book, message, expect_paths, expect_actions,
+                                            confirm_unlinked, graph_exempt, graph_exempt_paths)
         finally:
             lock.release()
 
@@ -2014,6 +2020,7 @@ class StagingService:
                         expect_paths: Optional[list] = None, expect_actions: Optional[list] = None,
                         confirm_unlinked: Optional[list] = None, graph_exempt: Optional[str] = None,
                         graph_exempt_paths: Optional[list] = None) -> dict:
+        chain_awake.same_batch()            # what was confirmed before the chain was woken, checked where nothing can change it
         kl, signer = self._kl(archive, book)
         ops = self._kilai_ops()
         dep_dir = self._dep_dir(archive, book)

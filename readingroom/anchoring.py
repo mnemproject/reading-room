@@ -31,6 +31,7 @@ import threading
 import time
 from typing import Any, Optional
 
+from . import chain_awake
 from .session import JoinError, _call
 
 # What the bar shows after a commit lands, before it falls back to idle. Long enough to read, short
@@ -42,6 +43,8 @@ LANDED_LINGER_SECONDS = 12.0
 RETRY_DELAY_SECONDS = 20.0
 #: How often a lane that signs in a browser extension looks again for an open room page to ask.
 EXTENSION_WAIT_SECONDS = 30.0
+#: How often a lane whose archive's chain is waking looks again, and how often when it cannot wake now (its owner paused it).
+WAKING_SECONDS, ASLEEP_SECONDS = 15.0, 5 * 60.0
 
 
 class Lane:
@@ -49,7 +52,8 @@ class Lane:
 
     def __init__(self, archive: str, book: str, channel: int, window: Any, signer_address: str = "",
                  now: Optional[Any] = None, on_landed: Optional[Any] = None,
-                 identity: Optional[str] = None, extension: bool = False, source: str = ""):
+                 identity: Optional[str] = None, extension: bool = False, source: str = "",
+                 wake: Optional[Any] = None):
         self.archive, self.book, self.channel = archive, book, channel
         self.identity = identity            # the identity whose key signs this lane's anchors
         self.window = window
@@ -65,6 +69,7 @@ class Lane:
         # asked again by a timer — the bar says so, and "anchor now" asks again.
         self.extension = extension
         self.source = source
+        self._wake = wake                   # () -> chain_awake.State: wakes a chain that sleeps, and says how it is
         self.committing = 0                 # how many actions the in-flight commit carries (0 = none)
         self.committing_window: Optional[int] = None    # …and WHICH window, so `status` can tell an
                                                         # anchor in progress from one nothing is doing
@@ -97,11 +102,22 @@ class Lane:
         keys = self.window.store.list_keys(f"sessions/s{int(window_id)}/")
         # only the ACTIONS: `.committing` is written by the committer's first attempt and never removed,
         # so counting every key made a one-ask retry read "anchoring 2 filings…"
-        pending = sum(1 for k in keys if k.endswith(".action")) or 1
+        actions = sum(1 for k in keys if k.endswith(".action"))
+        if actions and self._wake is not None:
+            state = self._wake()
+            if not state.awake:             # nothing was signed; the filings are kept and the timer comes back for them
+                from .chain_awake import SLEEPS, WAKING
+                self._record({"at": self._clock(), "ok": False, "actions": actions, "root": None, "commit_kuri": None,
+                              "empty": False, "waiting": True, "asleep": "waking" if state.coming else "asleep",
+                              "error": f"{WAKING if state.coming else state.words or SLEEPS} What you filed is safe."})
+                self.rearm(window_id, delay=WAKING_SECONDS if state.coming else ASLEEP_SECONDS)
+                return {"done": False, "waiting": True, "actions": 0}
+        pending = actions or 1
         with self._guard:
             self.committing, self.committing_window = pending, int(window_id)
         try:
-            res = self._commit(window_id)
+            with chain_awake.acting():
+                res = self._commit(window_id)
         except Exception as e:              # noqa: BLE001 — the bar must SHOW a failed anchor, and the
             from .signing import SigningError
             if self.extension and isinstance(e, SigningError):
@@ -341,13 +357,28 @@ class Anchoring:
         lane = Lane(archive, book, channel, window, signer_address=address, now=self._now,
                     on_landed=self._landed_then_stamped(archive, identity, lane_of), identity=identity,
                     extension=callable(getattr(signer, "sign_payload", None)),
-                    source=str(getattr(signer, "source", "") or ""))
+                    source=str(getattr(signer, "source", "") or ""),
+                    wake=self._wake_as(archive, identity))
         lane_of["lane"] = lane
         self._recorded_under_it(lane)
         # every commit goes through the Lane: the timer fires `window.commit`, `commit_due` and `flush`
         # call it too, so rebinding it here is what makes ALL of them visible to the bar
         window.commit = lane.commit
         return lane
+
+    def _wake_as(self, archive: str, identity: Optional[str]):
+        """Wake the archive's chain, as the lane's own identity (its Packet 2 has the relay's address and token)."""
+        awake = getattr(self.books, "awake", None)
+        if awake is None:
+            return None
+
+        def wake():
+            try:
+                with self.books.join.acting(archive, identity) if identity else contextlib.nullcontext():
+                    return awake.wake(archive)
+            except Exception:  # noqa: BLE001 — whatever is wrong, the commit says so itself, and arms the timer again
+                return chain_awake.UP
+        return wake
 
     def _landed_then_stamped(self, archive: str, identity: Optional[str], lane_of: dict):
         """The lane's landing hook: close the room's own record of the window's filings, then stamp the
@@ -429,19 +460,42 @@ class Anchoring:
                                     "channel": int(ch), "windows": due})
         return out
 
-    def sweep_all(self) -> list:
+    def sweep_all(self, only: Optional[set] = None, stop: Optional[threading.Event] = None) -> list:
         """Anchor every window a previous run acked and never landed, across every archive.
 
         A local lane's trigger is a timer in THIS process: quit the room within the window and nothing
         remembers to fire it. Sweeping only when a lane happens to be re-opened would leave an operator
         who filed once and closed the app with an ask that never anchors until they happen to file
         again. So the room sweeps at start-up — and only when `owed_lanes` says there is something to
-        sweep, so the ordinary start dials nothing."""
-        results = []
+        sweep, so the ordinary start dials nothing.
+
+        `only`: the lanes to try (`lane` of a result), so that a later pass leaves the others alone: a wallet that said no is not
+        asked again, and a window that is open now is not closed early. `stop`: the room closes."""
+        results, later = [], []
+
+        def lane_of(owed: dict) -> tuple:
+            return owed["archive"], owed.get("identity"), owed["book"], owed["channel"]
         for owed in self.owed_lanes():
+            if only is not None and lane_of(owed) not in only:
+                continue
             try:
                 results.extend(self.sweep_due(owed["archive"], owed["book"], owed["channel"],
                                               identity=owed.get("identity")))
+            except chain_awake.ChainAsleep:     # its lane could not even be opened: woken after the others are done
+                later.append(owed)
+            except Exception as e:  # noqa: BLE001 — one unreachable archive must not stop the others
+                results.append({"done": False, "archive": owed["archive"], "error": str(e)})
+        wakes = {lane_of(owed): self._wake_as(owed["archive"], owed.get("identity")) for owed in later}
+        if len(wakes) > 1:                      # all of them at once, so that a slow one does not hold up the next
+            for wake in wakes.values():
+                wake()
+        for owed in later:
+            try:
+                self.books.awake.need(owed["archive"], wake=wakes[lane_of(owed)], stop=stop)
+                results.extend(self.sweep_due(owed["archive"], owed["book"], owed["channel"],
+                                              identity=owed.get("identity")))
+            except chain_awake.ChainAsleep as e:
+                results.append({"done": False, "archive": owed["archive"], "error": str(e), "asleep": True, "lane": lane_of(owed)})
             except Exception as e:  # noqa: BLE001 — one unreachable archive must not stop the others
                 results.append({"done": False, "archive": owed["archive"], "error": str(e)})
         return results
@@ -516,7 +570,7 @@ class Anchoring:
             note = f"anchoring {committing} {_filings(committing)}…"
         elif asking:
             last = max(asking, key=lambda x: x["at"])
-            state = "signature"
+            state = last.get("asleep") or "signature"
             note = last["error"]
         elif owed:
             state = "owed"

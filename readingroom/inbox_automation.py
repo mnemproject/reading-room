@@ -745,9 +745,9 @@ class InboxAutomation:
         return self.run([{"archive": archive, "identity": identity, "address": self.join.address(archive, identity)}])
 
     def due_boxes(self) -> list:
-        now = _now()
-        out = []
-        for p in self.processors():
+        out, procs = [], self.processors()
+        now = _now()            # after the read: one that never ran is due at the second it was read
+        for p in procs:
             if p.get("error") or not p.get("enabled"):
                 continue
             if p.get("next_run_at") and p["next_run_at"] <= now:

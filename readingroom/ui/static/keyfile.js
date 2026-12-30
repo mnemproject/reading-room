@@ -81,6 +81,8 @@
     else if (material.born_native) {
       return Promise.reject(new Error('this identity\'s PQ words are missing, so a file would not back it up'));
     }
+    // its person said there never was a second phrase: the file says it again wherever it is opened. Inside, so the header is as it was
+    if (material.one_phrase === true && !material.pq_mnemonic) inner.one_phrase = true;
     var plain = new TextEncoder().encode(JSON.stringify(inner));
     return deriveKey(String(password), salt, ITERATIONS).then(function (key) {
       return c.subtle.encrypt({ name: 'AES-GCM', iv: iv, additionalData: aad(header) }, key, plain);
@@ -115,6 +117,7 @@
       var inner = JSON.parse(new TextDecoder().decode(pt));
       var out = { archive: f.archive, label: f.label, address: f.address, enc_public_hex: f.enc_public_hex,
                   sr25519_mnemonic: inner.sr25519_mnemonic, enc_private_hex: inner.enc_private_hex };
+      if (inner.one_phrase === true) out.one_phrase = true;
       if (f.pq === true) {
         if (!inner.pq_mnemonic) throw new Error('the password is wrong, or the file was changed — it does not open');
         out.pq_mnemonic = inner.pq_mnemonic; out.pq = true;
@@ -141,6 +144,7 @@
     }
     var out = { words: material.sr25519_mnemonic, enc_private_hex: material.enc_private_hex };
     if (material.pq_mnemonic) out.pq_words = material.pq_mnemonic;     // both phrases: a born-native identity (N5)
+    else if (material.one_phrase === true) out.one_phrase = '1';
     return out;
   }
   function suggestedName(material) {

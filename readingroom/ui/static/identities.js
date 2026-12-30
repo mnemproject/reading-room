@@ -21,11 +21,11 @@
   }
 
   function close() { if (pop) { pop.remove(); pop = null; } }
-  // reload as the new identity, keeping the page's archive (the home page holds its selection only in
+  // reload as the new identity, keeping the page's archive (the old front page holds its selection only in
   // memory, and a bare reload with several archives lost it — and the switcher with it)
   function reloadAs(a) {
     var u = new URL(location.href);
-    if (location.pathname === '/') u.searchParams.set('archive', a);
+    if (location.pathname === '/old') u.searchParams.set('archive', a);
     location.replace(u.toString());
   }
 

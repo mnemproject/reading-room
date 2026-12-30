@@ -35,15 +35,18 @@
         (n.neither ? ' Neither key opens the other' + (n.neither === 1 ? ' one' : ' ' + n.neither) + '.' : '') +
         (n.large ? ' ' + n.large + ' large file' + (n.large === 1 ? ' was' : 's were') + ' not tried.' : '') +
         (r.busy ? ' Not yet: ' + r.busy + '.' : '');
-      case 'held': return 'Your key opens this book and your custodian\u2019s does not' + seen + '. Keep yours, and tell ' +
-        'your custodian that they sent the wrong key.';
+      case 'held': return n.whole === false
+        ? 'Your key opens files in this book and your custodian\u2019s opened none of those tried' + seen + ', but not all ' +
+          'of the book was looked through. Your key stays. Tell your custodian.'
+        : 'Your key opens this book and your custodian\u2019s does not' + seen + '. Keep yours, and tell ' +
+          'your custodian that they sent the wrong key.';
       case 'mixed': return 'Each key opens some of the files' + seen + ', so switching would close files you can read now. ' +
         'Your key stays. Tell your custodian.';
       case 'neither': return 'Neither key opens the files' + seen + '. Your key stays. Tell your custodian.';
-      case 'unsure': return (n.unread ? 'Some files could not be fetched' : n.behind ? 'The archive\u2019s index has not ' +
-        'caught up with this book yet' : 'The book is too large, or the index too slow, to look through all of it, or most ' +
-        'of its files are too large to try') + ', so it is not clear which key is right. ' +
-        'Your key stays. ' + (n.unread ? 'Try again.' : n.behind ? 'Try again in a few minutes.' : 'Ask your custodian which one is right.');
+      case 'unsure': return (n.unread ? 'Some files could not be fetched' : 'The book is too large, or the archive too slow, ' +
+        'to look through all of it, or most of its files are too large to try') + ', so it is not clear which key is right. ' +
+        'Your key stays. ' + (n.unread ? 'Try again.' : 'Try once more: a second look gets further. If it says the same, ' +
+        'ask your custodian which one is right.');
       case 'same': return 'The two keys are the same now. There is nothing to change.';
       default: return 'There is nothing sealed in this book yet to try the keys on. Your key stays. Ask your custodian ' +
         'which one is right.';

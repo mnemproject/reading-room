@@ -363,6 +363,8 @@ class MachineMail:
             raise JoinError(f"this thread has reached {MAX_TURNS} messages: ask the person before starting another")
         if to not in self._cards(archive, book):
             raise JoinError(f"{to} has no mailbox in this book yet: its card is pushed from that machine first")
+        if s.get("allow_push"):                    # pushed at once, so its chain is woken before anything is staged
+            self.staging.books.awake.first(archive)
         folder = f"/mail/{to}/{time.strftime('%Y/%m/%d', now)}"
         path, review = f"{folder}/{mid}.md.yobj", f"/review/{archive}/{book}"
         out = {"id": mid, "path": path, "pushed": False, "review": review}

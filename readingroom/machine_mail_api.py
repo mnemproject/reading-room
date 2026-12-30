@@ -21,6 +21,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import JSONResponse
 
+from .chain_awake import ChainAsleep, asleep_response
 from .inbox_automation_api import _err, _flag, _processor_of
 from .session import JoinError
 
@@ -111,6 +112,8 @@ def mount_machine_mail(app: FastAPI, svc, automation, mail_book) -> None:
     def send(archive: str, to: str = Form(""), body: str = Form(""), subject: str = Form("")):
         try:
             return svc.send(archive, to.strip(), body, subject.strip() or None)
+        except ChainAsleep as e:                    # nothing was staged: the same request may be sent again
+            return asleep_response(e)
         except JoinError as e:
             return _err(e)
 
@@ -118,6 +121,8 @@ def mount_machine_mail(app: FastAPI, svc, automation, mail_book) -> None:
     def reply(archive: str, id: str = Form(""), body: str = Form("")):      # noqa: A002 — the form's own field name
         try:
             return svc.reply(archive, id, body)
+        except ChainAsleep as e:
+            return asleep_response(e)
         except JoinError as e:
             return _err(e)
 

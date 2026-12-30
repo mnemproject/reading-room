@@ -3,8 +3,9 @@
 A **local-first web app** over a mnem archive. Run it on your machine; your identity,
 keys, and signing never leave it.
 
-- **Join**: mint an sr25519 identity (backup-gated, vault-recorded), paste an archive's
-  intake URL, wait for the custodian's seat, unwrap your keys.
+- **Join**: make an identity first (backup-gated, vault-recorded; no archive needed), send its
+  address to the archive, paste the invite link you get back, wait for the custodian's seat,
+  unwrap your keys. The same address joins every archive.
 - **Browse**: your books dropbox-style off the deployment's index; yObj metadata panes;
   inline image/video/audio/pdf preview; downloads. Kuris, addresses and channels show as
   text with the whole value on hover; the room links to no outside explorer.

@@ -9,6 +9,8 @@
   }
   // sign-in, a confirmation sheet and a sudo act's sheet (a wallet may be signing it) must not be reloaded
   var still = /^\/(soon|signin|acts)(\/|$)|^\/sudo\/[^\/]+\/[^\/]+/;
+  // Home and a deployment keep themselves current in place (front.js)
+  if (document.querySelector("[data-live]") || location.pathname === "/new") return;
   setInterval(function () {
     if (document.visibilityState === "visible" && !busy() && !still.test(location.pathname)) {
       var url = new URL(location.href);
@@ -19,17 +21,40 @@
   }, EVERY);
 })();
 
+// This page's own half of a sign-in. The session cookie also reaches every other program on 127.0.0.1 that this browser
+// visits (cookies ignore the port); this value stays in the storage of this address and port. Confirm sends both.
+(function () {
+  "use strict";
+  var NAME = "archivist-page-key";
+  window.MnemPageKey = {
+    get: function () { try { return localStorage.getItem(NAME) || ""; } catch (err) { return ""; } },
+    keep: function (v) { try { localStorage.setItem(NAME, v || ""); } catch (err) { /* then Confirm says to sign in */ } }
+  };
+  if (!document.addEventListener) return;
+  document.addEventListener("submit", function (ev) {
+    var f = ev.target;
+    if (!f || !/^\/acts\/([^\/]+\/confirm|(check|automatic-off|auto-pause-off|auto-pause-wake)\/[^\/]+|finish\/[^\/]+\/[^\/]+\/[^\/]+|check-updates)$/.test(f.getAttribute("action") || "")) return;
+    var i = f.querySelector('input[name="page_key"]');
+    if (!i) { i = document.createElement("input"); i.type = "hidden"; i.name = "page_key"; f.appendChild(i); }
+    i.value = window.MnemPageKey.get();
+  });
+})();
+
 // The header's sign-in state. The session cookie is scoped to /acts/ (so it never reaches another app on
 // 127.0.0.1), which means only pages under /acts/ are rendered knowing who is signed in; every other page
 // asks /acts/whoami, which does not count as activity for the 12-hour idle limit.
 (function () {
   "use strict";
   var inEl = document.getElementById("who-in"), outEl = document.getElementById("who-out");
-  if (!inEl || !outEl || /^\/acts\//.test(location.pathname)) return;
+  var linkOut = document.getElementById("link-out"), lookOnly = document.getElementById("look-only");
+  if (!(inEl && outEl || linkOut) || /^\/acts\//.test(location.pathname)) return;
   fetch("/acts/whoami", { credentials: "same-origin", cache: "no-store" })
     .then(function (r) { return r.ok ? r.json() : {}; })
     .then(function (j) {
-      if (!j.address) return;
+      // looking only: no session, or one this page cannot confirm with (its half was cleared from the browser)
+      if (lookOnly) lookOnly.hidden = !!((j.local || j.address) && window.MnemPageKey.get());
+      if (linkOut) linkOut.hidden = !j.local;
+      if (!j.address || !inEl || !outEl) return;
       var a = document.getElementById("who-addr");
       a.textContent = j.address.length > 14 ? j.address.slice(0, 6) + "\u2026" + j.address.slice(-6) : j.address;
       a.title = j.address;
@@ -158,7 +183,7 @@
       .then(function (res) {
         return post("/acts/signin/verify", { nonce: challenge.nonce, address: address, signature: res.signature });
       })
-      .then(function () { say("Signed in."); location.assign(back()); })
+      .then(function (j) { window.MnemPageKey.keep(j.page_key); say("Signed in."); location.assign(back()); })
       .catch(function (e) { say("Not signed in: " + ((e && e.message) || e), "error"); });
   }
 
@@ -193,7 +218,7 @@
   }
   function post(verb, fields) {
     var body = new URLSearchParams();
-    body.set("csrf", csrf);
+    body.set("csrf", csrf); body.set("page_key", window.MnemPageKey.get());
     Object.keys(fields).forEach(function (k) { body.set(k, fields[k]); });
     return fetch(base + verb, { method: "POST", body: body, credentials: "same-origin", cache: "no-store" })
       .then(function (r) {
@@ -235,17 +260,15 @@
   });
 })();
 
-// Copy buttons beside a terminal command (the Sudo tab's `arann sudo sign …`).
+// Copy buttons beside a terminal command, also in parts of a page that arrive later.
 (function () {
   "use strict";
-  Array.prototype.forEach.call(document.querySelectorAll("button[data-copy]"), function (b) {
-    b.addEventListener("click", function () {
-      var text = b.getAttribute("data-copy");
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(function () { b.textContent = "Copied"; },
-                                                 function () { b.textContent = "Select and copy"; });
-      }
-    });
+  if (!document.addEventListener) return;
+  document.addEventListener("click", function (ev) {
+    var b = ev.target && ev.target.closest && ev.target.closest("button[data-copy]");
+    if (!b || !navigator.clipboard || !navigator.clipboard.writeText) return;
+    navigator.clipboard.writeText(b.getAttribute("data-copy")).then(function () { b.textContent = "Copied"; },
+                                                                  function () { b.textContent = "Select and copy"; });
   });
 })();
 

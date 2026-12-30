@@ -15,8 +15,8 @@ def _err(e: JoinError) -> JSONResponse:
 
 def mount_home(app: FastAPI, svc: BookService, namespaces=None, room=None, offer=None) -> None:
     @app.get("/api/archives")
-    def archives():
-        return svc.archives()
+    def archives(brief: int = 0):
+        return svc.archives_brief() if brief else svc.archives()
 
     @app.get("/api/archives/{archive}/holdings")
     def holdings(archive: str):

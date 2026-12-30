@@ -31,7 +31,12 @@ from typing import Mapping, Optional
 
 FILE = "BUILD.json"
 #: the folders searched for a BUILD.json when no MNEM_BUILD_FILE is set: this package (an image), the checkout root
-_TREE = (Path(__file__).resolve().parent, Path(__file__).resolve().parents[3])
+def _folders(here: Path) -> tuple:
+    """Fewer than three folders up there is no checkout: App Engine runs the index from /workspace/content."""
+    return (here.parent, *here.parents[3:4])
+
+
+_TREE = _folders(Path(__file__).resolve())
 ENV = {"version": "MNEM_BUILD_VERSION", "commit": "MNEM_BUILD_COMMIT", "service": "MNEM_BUILD_SERVICE",
        "core_version": "MNEM_BUILD_CORE_VERSION", "core_sha256": "MNEM_BUILD_CORE_SHA256",
        "built_at": "MNEM_BUILD_BUILT_AT"}

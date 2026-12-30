@@ -529,8 +529,11 @@ def main(argv=None, *, client=None, sleep=time.sleep, clock=time.monotonic) -> i
     room_url = a.room.rstrip("/")
     if client is None:
         import httpx
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from _asleep import WaitForChain  # noqa: E402 - beside this script
         # the room's guard wants a same-origin signal on every write; this client IS the room's origin
-        client = httpx.Client(timeout=httpx.Timeout(30.0, read=300.0), headers={"Origin": room_url})
+        client = httpx.Client(timeout=httpx.Timeout(30.0, read=300.0), headers={"Origin": room_url},
+                              transport=WaitForChain())
     return run(Room(client, room_url, a.archive), a, sleep=sleep, clock=clock)
 
 

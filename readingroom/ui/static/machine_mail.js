@@ -27,12 +27,13 @@
       var t = ++turn; now = a; box.hidden = true; box.textContent = '';
       return api(base(a) + '/machine-mail').then(function (r) {
         if (!mine(a) || t !== turn) return;          // a later choice, of this archive or another, draws instead
-        if (!r.ok) { if (full) { box.appendChild(el('p', 'danger', r.j.error || 'the mailbox could not be read')); box.hidden = false; } return; }
+        if (!r.ok) { if (full) { box.appendChild(el('p', 'danger', r.j.error || 'the mailbox could not be read')); box.hidden = false; } return r; }
         if (full) mailBook(a);
         if (r.j.configured && full) mailbox(a, r.j);
         if (r.j.ask || (full && !r.j.configured && !r.j.why)) question(a, r.j);
         else if (full && r.j.why) box.appendChild(el('p', 'note', r.j.why));
         box.hidden = !box.childNodes.length;
+        return r;
       });
     }
 

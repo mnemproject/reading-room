@@ -116,7 +116,10 @@ class DirectoryProfileService:
         self.books, self.staging = books, staging
         if identity is None:
             from .identity_record import IdentityRecordCache
-            identity = IdentityRecordCache(books).current
+            records = IdentityRecordCache(books)
+
+            def identity(archive: str) -> dict:
+                return records.current(archive, now=True)           # an edit is made on the version of now, never on a remembered one
         self._identity = identity
         self._pointer = pointer or (lambda archive, handle: (None, "no reader for the actant pointer"))
         self._genesis = genesis or (lambda archive: (books.join.join_response(archive) or {}).get("genesis"))

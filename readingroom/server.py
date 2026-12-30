@@ -12,7 +12,10 @@ import os
 import re
 import sys
 import threading
+import time
+import contextlib
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qs
 from typing import Optional
 
 from fastapi import FastAPI
@@ -22,8 +25,10 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from . import BUILD, __version__
 from .sites import site_host_label
+from .kept_reading import DAY, stands
 from .metarium_api import serve_permalink
 from .permalink import host_name
+from .session import JoinError
 from .sites_api import serve_site
 from .target_api import target_refusal
 from .app_bridge import PREFIX as APP_BRIDGE_PREFIX, browser_refusal as app_bridge_browser_refusal
@@ -99,10 +104,16 @@ async def _anchor_lifespan(app: FastAPI):
     shutting down loses nothing that was acked, it only defers it to the next start."""
     svc = app.state.books
 
+    closing = threading.Event()
+
     def sweep() -> None:
         try:
-            if svc.anchoring.owed_lanes():
-                svc.anchoring.sweep_all()
+            left = None
+            while left is None or left:                 # again only for a chain that could not be woken: no timer comes back for it
+                got = svc.anchoring.sweep_all(only=left, stop=closing)
+                left = {r["lane"] for r in got if r.get("asleep") and r.get("lane")}
+                if left and closing.wait(SWEEP_AGAIN):
+                    return
         except Exception:  # noqa: BLE001 — an unreachable archive must not stop the room opening
             logging.getLogger("readingroom").exception("start-up anchor sweep failed")
 
@@ -115,12 +126,15 @@ async def _anchor_lifespan(app: FastAPI):
     finally:
         if automation is not None:
             automation.close()
+        closing.set()
         svc.anchoring.close()
         _core = getattr(app.state, "core", None)
         if _core is not None:
             _core.close()
 
 
+#: seconds between two tries to anchor what an archive is owed whose chain could not be woken
+SWEEP_AGAIN = 5 * 60.0
 _ARCHIVE_PATH_RE = re.compile(r"^/api/archives/([^/]+)/")
 
 
@@ -325,6 +339,42 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                   docs_url=None, redoc_url=None)
     app.state.config = cfg
 
+    # A CHAIN THAT MAY BE ASLEEP is woken before an act a person confirmed is let in (readingroom/chain_awake.py). Added first, so it
+    # is the innermost layer: every guard below has already let the request through.
+    from .chain_awake import (ACTS, ONE_BATCH, BatchChanged, ChainAsleep, WakeFirst, archives_of, asleep_response, batches_of,
+                              fingerprint)
+
+    def wake_first(path: str, query: bytes = b"", batch: str = "") -> object:
+        archives = archives_of(path, getattr(app.state, "draft_pushes", None), getattr(app.state, "app_pushes", None))
+        if not archives:
+            return False
+        books, joining = app.state.books, ACTS.match(path)
+        batches = batches_of(path, getattr(app.state, "draft_pushes", None))
+
+        def staged() -> str:
+            return fingerprint([(books.join.workspace(a), b) for a, b in batches]) if batches else ""
+
+        def same() -> None:
+            if batches and batch and staged() != batch:
+                raise BatchChanged()
+        same()                                  # before the chain is woken for it, too
+        # a step of joining names its identity, whose answer from the custodian has the relay's address
+        who = (parse_qs(query.decode("latin-1")).get("identity") or [""])[0].strip() if joining and joining["joining"] else ""
+        try:
+            with books.join.acting(archives[0], who) if who else contextlib.nullcontext():
+                books.awake.first(*archives)
+        except ChainAsleep as e:
+            e.batch = batch or staged()
+            # Register also saves the keys, which need no chain: when it cannot wake now, they are saved and the rest is told
+            if e.state.coming or not (joining and joining["step"] == "register"):
+                raise
+        except JoinError:
+            return False                        # an identity this room does not hold: the route refuses it
+        same()
+        return same if ONE_BATCH.match(path) else True
+
+    app.add_middleware(WakeFirst, wake=wake_first)
+
     @app.middleware("http")
     async def local_origin_only(request, call_next):
         """The join/staging routes mint identities and release packets — a hostile web page
@@ -429,8 +479,15 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             # AG2: in an AGENT'S room the three chain writes of a join (deposit, bind-principal, register) need the
             # person's confirmed click, given in the person's room (agent_registration.py): a one-time gate token
             if cfg.agent_env:
-                from .agent_registration import GATE_HEADER, consume_gate, gated_step
+                from .agent_registration import GATE_HEADER, consume_gate, gate_holds, gated_step
                 step = gated_step(request.method, request.url.path)
+                # woken before the one-time token is spent, so the same request can be sent again; never without the token
+                if step in ("bind", "register") and gate_holds(os.path.expanduser(cfg.agent_env), step, request.headers.get(GATE_HEADER)):
+                    from starlette.concurrency import run_in_threadpool
+                    try:
+                        await run_in_threadpool(wake_first, request.url.path, request.url.query.encode())
+                    except ChainAsleep as e:
+                        return asleep_response(e)
                 if step and not consume_gate(os.path.expanduser(cfg.agent_env), step, request.headers.get(GATE_HEADER)):
                     return JSONResponse(status_code=403, content={
                         "error": "a chain write by an agent needs the person's word, given in the person's room "
@@ -452,6 +509,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     env = Environment(loader=FileSystemLoader(os.path.join(_UI, "templates")),
                       autoescape=select_autoescape(["html"]))
     env.globals["static"] = static_url
+    from .address_invites import known_here
+    env.globals["can_invite_address"] = known_here      # the links stay hidden until this room can file the ask
     app.state.templates = env
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
 
@@ -500,18 +559,44 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         return {"ok": True, "version": __version__, "line": BUILD["line"], "commit": BUILD["commit"],
                 **({"room": env.room_id} if env else {})}
 
+    chain_kept: dict = {}           # what the bar last read, per archive and identity (readingroom/kept_reading.py)
+
     @app.get("/api/chain")
-    def chain_status(archive: Optional[str] = None) -> JSONResponse:
+    def chain_status(archive: Optional[str] = None, kept: int = 0, now: int = 0, quiet: int = 0) -> JSONResponse:
         """The status-bar panel: the latest block read off the archive's own node, plus the bound
         operator's identity (address + free balance). Both degrade to {available: false, error: why}
-        independently. No outside explorer is asked anything."""
-        return JSONResponse({"chain_id": cfg.chain_id,
+        independently. No outside explorer is asked anything.
+
+        `kept=1` (a page that opens) answers what was last read while that stands, and asks nothing; `now=1` (a person's
+        press, or an act that just landed) never answers from the short caches. Whether a chain sleeps changes by itself, so
+        that is looked at again after five minutes (it wakes nothing), except for the front page (`quiet=1`), which asks
+        little and shows how old it is. `read_at` says when it was read."""
+        key = identity_svc._cache_key(archive)                                   # noqa: SLF001 - the same key as its own caches
+        said = chain_kept.get(key)
+        if kept and said and said["rpc_head"].get("phase") != "waking" and stands(
+                said["read_at"], book_svc.awake.acted_at.get(archive or said["identity"].get("archive"), 0), time.time(),
+                DAY if said["read"] and (said["rpc_head"].get("via") != "relay" or (quiet and said["rpc_head"].get("phase"))) else 300):
+            return JSONResponse(said)
+        if now:
+            identity_svc.forget(archive)
+        read_at = time.time()
+        head = identity_svc.rpc_head(archive)
+        if head.get("via") == "relay" and head.get("chain"):
+            # reached through the relay: whether its chain sleeps, looked at without waking it
+            state = book_svc.awake.look(head["chain"])
+            head = {**head, "asleep": not state.awake, "phase": state.phase, "words": state.words}
+        out = {"chain_id": cfg.chain_id, "read_at": read_at,
                              # `?archive=` scopes the identity + node reading to ONE joined archive
                              # (the commit sheet's, the browse spine's); unscoped = the bound archive
                              "identity": identity_svc.identity(archive),
-                             "rpc_head": identity_svc.rpc_head(archive)})
+                             "rpc_head": head}
+        # one that failed is not shown for a day
+        out["read"] = not out["identity"].get("error") and all(x.get("available") or x.get("via") == "relay" for x in (head, out["identity"].get("balance") or head))
+        chain_kept[key] = out
+        return JSONResponse(out)
 
-    @app.get("/", response_class=HTMLResponse)
+    # the front page is `/` (front_api.py). The one before it stays here for one release, then goes
+    @app.get("/old", response_class=HTMLResponse)
     def home() -> HTMLResponse:
         return render("home.html")
 
@@ -539,6 +624,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     code_svc = CodeService(book_svc, browse_svc)
     mount_join(app, join_svc, collect=browse_svc.collect_keys, forget=book_svc.forget_identity,
                published=lambda archive: browse_svc.published_principal(archive))
+    from .own_api import mount_own
+    mount_own(app, join_svc)
     from .identities_api import mount_identities
     mount_identities(app, join_svc, book_svc)
     from .pq_status_api import mount_pq_status
@@ -695,7 +782,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     # THE ENVIRONMENT CHECK AND REMINDER (readingroom/environment_check.py): stat-only, information only, never blocks
     from .environment_check_api import mount_environment_check
     mount_environment_check(app, roots=lambda: [r for r in (cfg.archives_dir, app.state.environments.root) if r],
-                            scheduled_tasks_dir=app.state.environments.scheduled_tasks_dir)
+                            scheduled_tasks_dir=app.state.environments.scheduled_tasks_dir,
+                            joined=lambda: join_svc.has_joined())
     # the browse page asks the code service ONE question — is this book a repository — so the page
     # it renders already carries the right default view
     mount_browse(app, browse_svc, code=code_svc)
@@ -705,7 +793,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     mount_graph(app, graph_svc)
     from .feed import FeedService
     from .feed_api import mount_feed
-    mount_feed(app, FeedService(book_svc))
+    app.state.feed = FeedService(book_svc)
+    mount_feed(app, app.state.feed)
     from .card import CardService
     from .card_api import mount_card
     mount_card(app, CardService(book_svc, browse_svc, staging_svc))
@@ -763,13 +852,15 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .drafts import DraftService, Jobs
     from .drafts_api import mount_drafts
     drafts_svc = DraftService(cfg.resolved_data_dir, books=book_svc, browse=browse_svc, metarium=metarium_svc)
-    mount_drafts(app, drafts_svc, Jobs())
+    app.state.draft_jobs = Jobs()
+    mount_drafts(app, drafts_svc, app.state.draft_jobs)
     from .draft_push import DraftPushService
     from .drafts_api import mount_draft_push
-    mount_draft_push(app, DraftPushService(drafts_svc, books=book_svc, browse=browse_svc, staging=staging_svc,
-                                           metarium=metarium_svc,
-                                           exporter=(cfg.extra or {}).get("photos_exporter"),
-                                           conversation=conversation_svc))
+    app.state.draft_pushes = DraftPushService(drafts_svc, books=book_svc, browse=browse_svc, staging=staging_svc,
+                                              metarium=metarium_svc,
+                                              exporter=(cfg.extra or {}).get("photos_exporter"),
+                                              conversation=conversation_svc)
+    mount_draft_push(app, app.state.draft_pushes)
     from .residents import ResidentsService
     from .residents_api import mount_residents
     mount_residents(app, ResidentsService(book_svc, browse_svc, staging_svc))
@@ -829,6 +920,17 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     mailbox_svc = MailboxService(book_svc, browse_svc, on_namespace_reply=ns_svc.forget)
     ns_svc.attach_services(mailbox_svc.delivered_services)    # design §6 PR 3: services under their code book
     mount_mailbox(app, mailbox_svc, collect=browse_svc.collect_keys)
+    # THE NEW FRONT PAGE (docs/plans/2026/12/29/front-page/plan-v1.md), at `/`
+    from .front import FrontService
+    from .front_api import mount_front
+    app.state.front = FrontService(book_svc, browse_svc, ns_svc, room=lambda: getattr(app.state, "room", None))
+    book_svc.asker = app.state.front.asker
+    mount_front(app, app.state.front)
+    # OVER THE CHAINS: what changed since the person last looked, by namespace; the feed's commits on the front page's map
+    from .overchains import OverChains
+    from .overchains_api import mount_overchains
+    app.state.overchains = OverChains(app.state.feed, app.state.front.view, book_svc._index_client)
+    mount_overchains(app, app.state.overchains)
     from .namespace_design_reply import DesignReplies
     app.state.design_replies = DesignReplies(app.state.designs, mailbox_svc)
     # ME AND MY MACHINES (actants design §7, §13, Q12; row D): the self-invite, its cancel, the confirmation card,
@@ -848,6 +950,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                                       machine_requests=app.state.machine_requests)
     app.state.cleanup = CleanupService(book_svc, browse_svc, staging_svc, mailbox_svc, chain=_chain)
     mount_actants(app, app.state.actants, app.state.cleanup)
+    from .address_invites import AddressInvites, mount_address_invites
+    mount_address_invites(app, AddressInvites(app.state.actants))         # /invite/<a>: ask for an invite for an address
     # AUTOMATED INBOX PROCESSING: the room applies every identity's mail on its own timer when the person
     # turns it on; the agent part (tasks + the prompt) is served beside it
     from .inbox_automation import InboxAutomation
@@ -858,7 +962,6 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .machine_mail import MachineMail
     from .machine_mail_api import mount_machine_mail
     from .mail_book import MailBook
-    from .session import JoinError
     app.state.mail_book = MailBook(join_svc, book_svc, mailbox_svc)
 
     def _seated_on(archive: str, book: str) -> list:
@@ -931,6 +1034,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     from .app_pushes import Owned, PushService, PushStore
     services_svc.apphost.room_url = room_loopback_url(cfg.host, cfg.port)
     push_svc = PushService(PushStore(cfg.resolved_data_dir), Owned(cfg.resolved_data_dir), staging_svc, book_svc)
+    app.state.app_pushes = push_svc
     bridge = AppBridge(services_svc.apphost, book_svc, browse_svc, staging=staging_svc, pushes=push_svc)
 
     def _still_allowed(aid: str, archive: str, book: str):

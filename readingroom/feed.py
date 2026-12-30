@@ -27,9 +27,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import sqlite3
-from typing import Optional
+from typing import Any, Optional
 
 import threading
 import time
@@ -39,6 +40,7 @@ from .books import BookService
 from .session import JoinError, _call
 
 FIRST_WALK = 40           # a book seen for the first time: its newest commits only (each is a remote read)
+OLD_IN_A_ROW = 3          # so many commits in a row from before a date: what is below them is older too
 ROW_DOCS = 12             # documents carried per row for the media strip (the counts cover all of them)
 
 
@@ -56,6 +58,26 @@ class _Told(dict):
                 self._progress(key, value)
             except Exception:  # noqa: BLE001 — a progress report never fails the poll
                 pass
+
+
+_TIME = re.compile(r"\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)?)?")
+
+
+def when(s: Any) -> Optional[datetime]:
+    """A written time, in UTC; None when it is not one."""
+    if not isinstance(s, str) or not _TIME.fullmatch(s):
+        return None
+    try:
+        t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _low(dates: list) -> Optional[str]:
+    """The newest of the last `OLD_IN_A_ROW` dates of a walk: one old date proves nothing (a wrong clock), several in a row do."""
+    got = [when(d) for d in dates[-OLD_IN_A_ROW:]]
+    return max(got).isoformat().replace("+00:00", "Z") if len(got) == OLD_IN_A_ROW and all(got) else None
 
 
 class FeedService:
@@ -91,6 +113,15 @@ class FeedService:
             con.execute("""CREATE TABLE IF NOT EXISTS roots (
                 archive TEXT, book TEXT, root TEXT, PRIMARY KEY (archive, book))""")
             con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            # where a walk of a book's history stopped with more below it: `kuri` is the last commit it read. `bottom`: older
+            # than all that is kept. `middle`: between two kept parts, so commits are missing. `start`: nothing is below it.
+            # `head`: the newest commit could not be read. `recheck`: `fill` is walking the whole thread again. `low`: the newest
+            # date of the last `OLD_IN_A_ROW` commits read there, in the order of the thread (NULL when one has no date)
+            con.execute("""CREATE TABLE IF NOT EXISTS ends (
+                archive TEXT, book TEXT, kuri TEXT, kind TEXT, low TEXT, PRIMARY KEY (archive, book, kuri))""")
+            # the commits `fill` read below a `bottom`: a book's history, read later on
+            con.execute("""CREATE TABLE IF NOT EXISTS filled (
+                archive TEXT, book TEXT, kuri TEXT, PRIMARY KEY (archive, book, kuri))""")
             return con
         except (sqlite3.Error, OSError) as e:
             raise JoinError(f"feed cache unavailable ({type(e).__name__}) — delete "
@@ -140,6 +171,7 @@ class FeedService:
                             seen = con.execute("SELECT root FROM roots WHERE archive=? AND book=?",
                                                (scope, book)).fetchone()
                         if seen and seen[0] == root:
+                            self._head_end(scope, book, None)
                             out["books"][book] = "unchanged"   # the chain's root is the one we finished: nothing read
                             continue
                     dep_dir = self.books._fresh_dep_dir(archive, "feed-")
@@ -160,6 +192,7 @@ class FeedService:
                             store = origin.book_store(book)
                         head = _call(stable_commit_head, origin.mnembook, channel, store)
                         if not head:
+                            self._head_end(scope, book, None)
                             out["books"][book] = "no commits"
                             continue
                         with contextlib.closing(self._db()) as con:
@@ -169,6 +202,7 @@ class FeedService:
                         # the mark records the chain root read BEFORE this head: the head read after it is at least as
                         # new, so an equal root next time means nothing landed that this walk did not see
                         if mark and mark[0] == head:
+                            self._head_end(scope, book, None)
                             if root:
                                 with contextlib.closing(self._db()) as con, con:
                                     con.execute("INSERT OR REPLACE INTO roots VALUES (?,?,?)",
@@ -192,6 +226,14 @@ class FeedService:
                         out["new_rows"] += added
                     except (JoinError, sqlite3.Error) as e:
                         out["books"][book] = f"unreachable: {e}"
+                        if root:
+                            with contextlib.suppress(JoinError, sqlite3.Error):
+                                self._head_end(scope, book, "")
+                    except Exception as e:  # noqa: BLE001 - what one book's writer wrote never stops the other books
+                        out["books"][book] = f"unreachable: it could not be read ({type(e).__name__})"
+                        if root:                    # the chain says that it moved
+                            with contextlib.suppress(JoinError, sqlite3.Error):
+                                self._head_end(scope, book, "")
                     finally:
                         shutil.rmtree(dep_dir, ignore_errors=True)
             finally:
@@ -222,19 +264,144 @@ class FeedService:
                 break
             if kuri in known:
                 break                          # the high-water mark: history below is cached
+            if not isinstance(commit, dict):
+                truncated = "history truncated at an unreadable commit (not a record)"
+                break
             if first and len(rows) >= FIRST_WALK:
                 truncated = f"first look: the newest {FIRST_WALK} commits; older history is not loaded"
                 break
-            summary = commit.get("summary") or {}
-            rows.append((scope, book, channel, kuri, commit.get("seq"),
-                         commit.get("committed_at"), commit.get("signer"),
-                         summary.get("title") or commit.get("description") or "",
-                         json.dumps(commit.get("documents") or []),
-                         commit.get("size_delta_bytes")))
+            rows.append(self._row(scope, book, channel, kuri, commit))
         with contextlib.closing(self._db()) as con, con:
             con.executemany("INSERT OR IGNORE INTO commits VALUES (?,?,?,?,?,?,?,?,?,?)",
                             rows)
+            con.execute("DELETE FROM ends WHERE archive=? AND book=? AND kind='head'", (scope, book))
+            if rows and (truncated or first):
+                con.execute("INSERT OR REPLACE INTO ends VALUES (?,?,?,?,?)",
+                            (scope, book, rows[-1][3], "start" if not truncated else "bottom" if first else "middle",
+                             _low([r[5] for r in rows])))
+            elif truncated:
+                con.execute("INSERT OR REPLACE INTO ends VALUES (?,?,?,'head',NULL)", (scope, book, head))
         return len(rows), truncated
+
+    def _head_end(self, scope: str, book: str, kuri: Optional[str]) -> None:
+        """Keep that the newest commit of a book could not be read, or (None) that nothing is waiting there any more."""
+        with contextlib.closing(self._db()) as con:
+            had = con.execute("SELECT kuri FROM ends WHERE archive=? AND book=? AND kind='head'", (scope, book)).fetchall()
+            if had != ([] if kuri is None else [(kuri,)]):
+                with con:
+                    con.execute("DELETE FROM ends WHERE archive=? AND book=? AND kind='head'", (scope, book))
+                    if kuri is not None:
+                        con.execute("INSERT OR REPLACE INTO ends VALUES (?,?,?,'head',NULL)", (scope, book, kuri))
+
+    def ends(self, con: sqlite3.Connection, scope: str) -> dict:
+        """`{book: [(kuri, kind, low)]}`. A book cached before the ends were kept is judged by its numbers: unbroken from 0 it is
+        whole, unbroken from later its oldest is a `bottom`, and with a gap or a repeat its thread must be walked again."""
+        out: dict = {}
+        for book, kuri, kind, low in con.execute("SELECT book, kuri, kind, low FROM ends WHERE archive=?", (scope,)):
+            out.setdefault(book, []).append((kuri, kind, low))
+        kept: dict = {}
+        for book, kuri, seq, at in con.execute("SELECT book, kuri, seq, committed_at FROM commits WHERE archive=?", (scope,)):
+            if not any(kind in ("start", "bottom", "recheck") for _k, kind, _l in out.get(book, [])):
+                kept.setdefault(book, []).append((seq if isinstance(seq, int) else -1, kuri, at))
+        for book, rows in kept.items():
+            rows.sort(key=lambda r: r[0])
+            first = rows[0][0]
+            whole = first >= 0 and [r[0] for r in rows] == list(range(first, first + len(rows)))
+            out.setdefault(book, []).append((None, "recheck", None) if not whole else
+                                            (rows[0][1], "bottom" if first else "start", _low([r[2] for r in reversed(rows)])))
+        return out
+
+    def fill(self, archive: str, book: str, since: str, most: int = 400, until: Any = None) -> dict:
+        """Read the commits a walk left out: every missing one in the middle, and below the oldest kept back to `since` (until
+        `OLD_IN_A_ROW` in a row are older: a commit's time is its writer's clock). At most `most` for each. `{added, left}`; `left`
+        says that some may still be missing. With `until` (a test of a commit's kuri) the older history is read down to the first
+        commit it accepts, whatever the dates say. A poll never comes here again: its walk stops at the newest commit it knows."""
+        from content.commit import walk_commit_chain
+        from content.commit_root import stable_commit_head
+        row = next((b for b in self.books.books(archive) if b["uuid"] == book), None)
+        if row is None or not row.get("has_key") or row.get("channel") is None:
+            raise JoinError("this room holds no key for that book")
+        scope, channel, added, left = self._scope(archive), int(row["channel"]), 0, False
+        back_to = when(since)
+        if back_to is None:
+            raise JoinError("say back to when")
+        with self.books._build_lock(("feedpoll", archive)):
+            with contextlib.closing(self._db()) as con:
+                open_ends = [e[:2] for e in self.ends(con, scope).get(book, []) if e[1] != "start"]
+                known = {r[0] for r in con.execute("SELECT kuri FROM commits WHERE archive=? AND book=?", (scope, book))}
+            if not known:
+                raise JoinError("nothing of that book was read yet; check for changes first")
+            dep_dir = self.books._fresh_dep_dir(archive, "feedfill-")
+            try:
+                origin, _local, _key, _signer = _call(self.books._stacks_for, archive, book, channel, dep_dir)
+                store = origin.book_store(book)
+                for end, kind in open_ends:
+                    if kind == "head":
+                        left = True                             # the next poll tries it again
+                        continue
+                    rows, stop, old, steps, last, dates = [], "stopped", 0, 0, end, []
+                    try:
+                        walk = walk_commit_chain(store, end or _call(stable_commit_head, origin.mnembook, channel, store))
+                    except Exception:  # noqa: BLE001 - its newest commit cannot be read now
+                        left = True
+                        continue
+                    while steps <= most:
+                        try:
+                            kuri, commit = next(walk)
+                            if kuri == end:
+                                continue
+                            if kuri in known and kind != "recheck":
+                                stop = "joined"
+                                break
+                            got = self._row(scope, book, channel, kuri, commit)
+                        except StopIteration:
+                            stop = "start"
+                            break
+                        except Exception:  # noqa: BLE001 - an unreadable ancestor: what was read is kept, `left` says it
+                            break
+                        steps, last = steps + 1, kuri
+                        dates.append(got[5])
+                        if kuri not in known:
+                            rows.append(got)
+                        t = when(got[5])
+                        old = old + 1 if t is not None and t < back_to else 0
+                        if until(kuri) if until and kind == "bottom" else kind != "middle" and old >= OLD_IN_A_ROW:
+                            stop = "far enough"
+                            break
+                    left = left or stop == "stopped"
+                    known |= {r[3] for r in rows}
+                    added += len(rows)
+                    with contextlib.closing(self._db()) as con, con:
+                        con.executemany("INSERT OR IGNORE INTO commits VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+                        if kind != "middle":
+                            con.executemany("INSERT OR IGNORE INTO filled VALUES (?,?,?)", [r[:2] + (r[3],) for r in rows])
+                        if stop == "stopped" and last == end:
+                            continue                            # nothing more could be read: the end stays as it is
+                        con.execute("DELETE FROM ends WHERE archive=? AND book=? AND kuri=?", (scope, book, end))
+                        if stop != "joined" and last is not None:
+                            con.execute("INSERT OR REPLACE INTO ends VALUES (?,?,?,?,?)",
+                                        (scope, book, last, {"start": "start", "far enough": "bottom"}.get(stop, kind), _low(dates)))
+            finally:
+                shutil.rmtree(dep_dir, ignore_errors=True)
+        return {"added": added, "left": left}
+
+    @staticmethod
+    def _row(scope: str, book: str, channel: int, kuri: str, commit: dict) -> tuple:
+        """What is kept of a commit. Any writer of the book wrote it, so nothing in it is trusted to have the right shape."""
+        def text(x) -> Optional[str]:
+            return clean(x) if isinstance(x, str) else None
+
+        def number(x) -> Optional[int]:
+            return x if isinstance(x, int) and not isinstance(x, bool) and abs(x) < 2 ** 62 else None
+
+        def clean(x: str) -> str:
+            return x.encode("utf-8", "replace").decode()        # a lone surrogate can be neither stored nor sent
+        summary, docs = commit.get("summary"), commit.get("documents")
+        docs = [{k: v for k, v in d.items() if k not in ("path", "change", "kuri") or isinstance(v, str)}
+                for d in docs if isinstance(d, dict)] if isinstance(docs, list) else []
+        return (scope, book, channel, kuri, number(commit.get("seq")), text(commit.get("committed_at")), text(commit.get("signer")),
+                text((summary if isinstance(summary, dict) else {}).get("title")) or text(commit.get("description")) or "",
+                clean(json.dumps(docs, ensure_ascii=False)), number(commit.get("size_delta_bytes")))
 
     # ------------------------------------------------------------------ page
 

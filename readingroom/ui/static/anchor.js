@@ -18,7 +18,7 @@
   var text = document.getElementById('anchor-text');
   var now = document.getElementById('anchor-now');
   var POLL_BUSY = 1500, POLL_IDLE = 6000;
-  var timer = null, tick = null, closesAt = null, waiting = 0;
+  var was = null, timer = null, tick = null, closesAt = null, waiting = 0;
 
   function say(state, note) {
     bar.dataset.state = state;
@@ -29,7 +29,8 @@
     // offered only when there is something to close: the cadence is right for a burst and wrong for a
     // lone ask, and an operator who wants theirs on chain now should not have to count to eighteen
     // `signature`: a wallet identity's anchor waits on the person — pressing it asks the wallet once more
-    if (now) now.hidden = !(state === 'waiting' || state === 'owed' || state === 'failed' || state === 'signature');
+    if (now) now.hidden = !(state === 'waiting' || state === 'owed' || state === 'failed' || state === 'signature' ||
+                          state === 'asleep');
   }
 
   // the countdown runs in the page between polls — a bar that only moved when the server answered
@@ -43,6 +44,8 @@
 
   function render(d) {
     closesAt = null; waiting = 0;
+    if (d.state === 'landed' && was && was !== 'landed') window.dispatchEvent(new Event('rr-landed'));   // it was paid for
+    was = d.state;
     if (d.state === 'waiting' && typeof d.closes_in === 'number') {
       waiting = d.waiting; closesAt = Date.now() / 1000 + d.closes_in; countdown();
       if (now) now.hidden = false;

@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import ExitStack
+from functools import partial
 from typing import Any, Callable, Optional
 
-from .acting import attributed
+from .acting import attributed, attributing
 
 
 _LOG = logging.getLogger("mnem.content.databook")
@@ -152,7 +154,18 @@ class Databook:
 
     # ---- the write verbs (the ONLY paths that file record leaves) ------------------------------------
 
-    def define_type(self, type_doc: dict, *, signer: Any, if_absent: bool = True) -> Optional[dict]:
+    def commit_carries_leaves(self, signer: Any) -> bool:
+        """Does this book's commit itself put the leaves it saves on the chain, in its one extrinsic (an ad-hoc channel
+        on a chain with the batch commit)? Then a caller that anchors in the same act needs no extrinsic per leaf
+        (`file_records`, `define_type(file_arikuri=False)`): each waits a block, for what the commit writes anyway.
+        Only for a `signer` with a write seat: a leaf of its own needs one, while the commit also takes a channel's
+        custodian without a seat, and what the chain refused them before must not pass now."""
+        from content.commit_root import batch_commit_capable
+        chain, who = self.archiver.mnembook, getattr(signer, "ss58_address", None) or str(signer)
+        return batch_commit_capable(chain, self.channel_id) and who in {str(a) for a in chain.channel_actants(self.channel_id)}
+
+    def define_type(self, type_doc: dict, *, signer: Any, if_absent: bool = True,
+                    file_arikuri: bool = True) -> Optional[dict]:
         """Register a book-local yType in `/.ytypes/<name>.ytype` and TRACK the leaf in the pending
         changelog. Returns the pending record `{path, kuri, change}` when a leaf was filed this call — it
         is ALREADY in `pending`, the return is informational. Does not anchor; batch with the record write.
@@ -164,7 +177,8 @@ class Databook:
         strict validation (`additionalProperties: False`, resolved against the BOOK's own copy) rejects
         the first record carrying the new field on every pre-existing ledger. `if_absent=False` supersedes
         unconditionally (a deliberate re-definition, version-blind — including a DOWNGRADE, so use it only
-        where you mean exactly that)."""
+        where you mean exactly that). `file_arikuri=False` leaves
+        the leaf to the anchor: only for a caller that anchors in the same act, where `commit_carries_leaves`."""
         from content.book_local_types import (TYPE_AHEAD, TYPE_CURRENT, TYPE_MAJOR_MISMATCH,
                                               define_local_type, local_type_path, local_type_state)
         from content.cascade import normalize_path
@@ -176,7 +190,7 @@ class Databook:
                 TYPE_CURRENT, TYPE_AHEAD, TYPE_MAJOR_MISMATCH):
             return None
         change = "modified" if self._tree.has_path(path) else "added"
-        kuri = define_local_type(self._tree, type_doc, key=self.key, signer=signer)
+        kuri = define_local_type(self._tree, type_doc, key=self.key, signer=signer, file_arikuri=file_arikuri)
         record = {"path": normalize_path(path), "kuri": kuri, "change": change}
         self._pending.append(record)
         return record
@@ -217,6 +231,43 @@ class Databook:
                 raise ValueError("file_record(anchor=True) needs committed_at")
             self.anchor(signer=signer, committed_at=committed_at)
         return kuri, normalize_path(path)
+
+    def file_records(self, records: Any, *, signer: Any, public: bool = False) -> list:
+        """`file_record` for MANY records that one anchor saves: `[(yobj, path), …]`, every one validated before
+        any is recorded, the tree rebuilt ONCE. Where the commit carries its leaves nothing else is sent, so the CALLER
+        ANCHORS in the same act; on another chain each leaf still goes out by itself. Returns the paths."""
+        records = list(records)
+        with ExitStack() as acting:                # each record is stamped as `file_record` stamps its one
+            for yobj, _path in records:
+                acting.enter_context(attributing(yobj, signer))
+            return self._file_records(records, signer=signer, public=public)
+
+    def _file_records(self, records: list, *, signer: Any, public: bool) -> list:
+        from content.book_local_types import book_local_resolver
+        from content.cascade import normalize_path, record_facts
+        from content.schema import validate_yobj
+        self._ensure_current()
+        resolver, docs = book_local_resolver(self._tree, key=self.key), {}
+
+        def load(name: str) -> dict:
+            if name not in docs:
+                docs[name] = resolver(name)
+            return docs[name]
+
+        checked = []
+        for yobj, path in records:
+            validate_yobj(yobj, strict=True, require_schema=True, load=load)
+            checked.append((normalize_path(path), _canon(yobj), record_facts(yobj, load, self.key)))
+        if not checked:
+            return []
+        put = self.archiver.archive if self.commit_carries_leaves(signer) else partial(self.archiver.upload, signer=signer)
+        add = [(path, put(data, self.channel_id, key=self.key, public=public), facts["ytypes"][0], len(data), facts)
+               for path, data, facts in checked]
+        pending = [{"path": path, "kuri": kuri, "change": "modified" if self._tree.has_path(path) else "added"}
+                   for path, kuri, *_ in add]
+        self._tree.apply_leaves(add=add)
+        self._pending.extend(pending)
+        return [path for path, *_ in add]
 
     def file_leaf(self, path: str, data: bytes, *, signer: Any, ytype: Optional[str] = None,
                   public: bool = False, anchor: bool = False,
@@ -402,7 +453,9 @@ class Databook:
 
         chain = self.archiver.mnembook
         tree = self._tree
-        if self._inexact and self._base is not None and from_root == self._base and from_root != tree.root_kuri:
+        # Against the pin, whatever base is known: the commit must name what an earlier session left in this tree, or
+        # those leaves are in the saved root and never on the chain.
+        if self._inexact and from_root != tree.root_kuri:
             self._pending = self._changelog(from_root, self._changes(from_root, tree.root_kuri))
             self._inexact = False
         if from_root == tree.root_kuri and not self._pending:

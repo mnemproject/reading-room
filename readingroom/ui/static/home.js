@@ -85,12 +85,16 @@
           meta.textContent = ' ' + where + (a.endpoints.rpc ? ' · chain ' + a.endpoints.rpc : '');
           b.title = 'add ' + v.identity + ' from the operator vault and act as it on ' + a.archive;
           b.addEventListener('click', function () {
+            // one that was set aside is taken back only on purpose, as the identity switcher asks
+            var aside = v.status && v.status !== 'active';
+            if (aside && !window.confirm(v.identity + ' is ' + v.status + ' in the vault. Add it anyway?')) return;
             b.disabled = true;
             var fd = new FormData(); fd.append('identity', v.identity);
+            if (aside) fd.append('allow_retired', '1');
             fetch('/api/archives/' + encodeURIComponent(a.archive) + '/identities/adopt', { method: 'POST', body: fd })
               .then(parse).then(function (res) {
                 if (!res.ok) { b.disabled = false; meta.textContent = ' ' + (res.j.error || 'could not add'); return; }
-                location.href = '/?archive=' + encodeURIComponent(a.archive);
+                location.href = '/old?archive=' + encodeURIComponent(a.archive);
               });
           });
           row.appendChild(b); row.appendChild(meta); list.appendChild(row);

@@ -457,6 +457,14 @@ class BookService:
         # the room's write lane: filings ride an 18-second window and anchor ONCE, signed here with
         # the user's own key (see readingroom/anchoring.py)
         self.anchoring = Anchoring(self)
+        # an archive whose chain node may be asleep: looking never wakes it, an act does (readingroom/chain_awake.py)
+        from .chain_awake import ChainAwake
+        self.awake = ChainAwake(self._relay_door)
+        #: the one asker of the index (readingroom/asker.py), which the front page's service brings
+        self.asker: Any = None
+        # what the archive says it can carry out: asked before a request few archives know is filed (readingroom/archive_can.py)
+        from .archive_can import ArchiveCan
+        self.archive_can = ArchiveCan(join)
 
     def _ident(self, archive: str):
         """The identity acting on `archive` — part of every cache and lock key below, because two
@@ -512,6 +520,7 @@ class BookService:
         every other MNEM_* it consults — an operator's ambient archivist env (including a
         different deployment's relay bearer) can never leak into an archive's connection."""
         from bootstrap.kilai import build_stacks
+        from .chain_awake import look_only
         ws = self.join.workspace(archive)
         resp = self._response(archive)
         keys = self.join.keys(archive) or {}
@@ -554,7 +563,37 @@ class BookService:
         with _env_window(env):
             # cache_writes=False: what the room SEALS goes to origin and is not copied again into the local
             # cache — a 15 GB upload would otherwise cost 15 GB more of this machine's disk. Reads still cache.
-            return build_stacks(dep_dir, book, channel, shallow=True, signer=signer, cache_writes=False)
+            stacks = build_stacks(dep_dir, book, channel, shallow=True, signer=signer, cache_writes=False)
+        look_only(getattr(stacks[0], "mnembook", None), archive, self.awake, root=lambda: self._index_says(archive, book)[0],
+                  commit=lambda: self._index_says(archive, book)[1])
+        return stacks
+
+    def _relay_door(self, archive: str) -> Optional[tuple]:
+        """(the relay's address, this identity's token), or None when the room reaches this archive's chain another way."""
+        door = self.chain_door(archive)
+        if door["chain_door"] != "relay" or not door.get("relay_url"):
+            return None
+        return door["relay_url"], self._response(archive).get("relay_token") or None
+
+    def _index_says(self, archive: str, book: str) -> tuple:
+        """(the book's root, its latest commit) as the index has them, read while the chain sleeps. The chain goes to sleep only
+        when the index has read all of it, so these are the chain's own."""
+        import httpx
+        from .chain_awake import DOWN, ChainAsleep
+        try:
+            client = self._index_client(archive)
+            r = client.get(f"/books/{book}/root_kuri")
+            if r.status_code == 404:
+                return None, None                       # nothing was ever saved in it
+            root = r.json().get("root_kuri") if r.status_code == 200 else None
+            if not root:
+                raise ChainAsleep(archive, DOWN, f"The chain is asleep, and the index did not say how this book stands ({r.status_code})")
+            h = client.get(f"/books/{book}/head")
+            row = h.json() if h.status_code == 200 else None
+        except (httpx.HTTPError, OSError, ValueError) as e:
+            raise ChainAsleep(archive, DOWN, f"The chain is asleep, and the index did not answer ({type(e).__name__})") from e
+        own = isinstance(row, dict) and row.get("root_kuri") in (None, root)
+        return root, row.get("commit_kuri") if own else None
 
     # ------------------------------------------------------------------ reads
 
@@ -583,6 +622,35 @@ class BookService:
             row["permalink_host"] = permalink_host(name)
             out.append(row)
         return out
+
+    def archives_brief(self) -> list[dict]:
+        """The archives for a page that only names them: name, who the room acts as, the join's step and how many books it
+        shows. `state()` opens the identity's keys several times for each archive, for the join pages; an archive whose
+        custodian accepted this identity, and that has books here, is `done` without opening any. Any other is asked in
+        full. One that does not read is a row that says so, never the whole list's failure."""
+        out = []
+        for name in self.join.deployments():
+            try:
+                me, n = self.join.active_identity(name), 0
+                if me and (self.join._read(name, "join-response.json", secrets=False) or {}).get("status") == "accepted":
+                    n = len(self._shown(name))
+                if n:
+                    out.append({"name": name, "identity": me, "identities": self.join.identities(name), "step": "done", "books": n})
+                    continue
+            except (JoinError, ValueError, OSError):
+                pass                    # state() says what is wrong with it
+            try:
+                st = self.join.state(name)
+                out.append({"name": name, "identity": st.get("identity"), "identities": st.get("identities") or [],
+                            "step": st.get("step"), "books": len(self._shown(name)) if st.get("identity") else 0})
+            except (JoinError, ValueError, OSError):
+                out.append({"name": name, "identity": None, "identities": [], "step": "misconfigured", "books": 0})
+        return out
+
+    def _shown(self, archive: str) -> dict:
+        """The books `books()` offers, as books.json has them: all but the request book."""
+        rb = (self.join._read(archive, "requests.json") or {}).get("book")    # an adopted one is labelled: hidden too
+        return {u: i for u, i in (self.join._read(archive, "books.json") or {}).items() if u != rb and not _is_request_book(i)}
 
     def books(self, archive: str) -> list[dict]:
         """The archive's books as the room OFFERS them — which deliberately excludes the request book.
@@ -764,18 +832,18 @@ class BookService:
         ws = self.join.workspace(archive)
         try:
             kl, _ = self.worktree(archive, pb["book"])
-            raw = kl.read_shallow("/whoami.yobj")
+            try:
+                root = kl.root_kuri
+            except Exception:  # noqa: BLE001
+                root = None
+            # read AT that root: the caller keeps it as the whoami of this very version
+            raw = kl.read_shallow("/whoami.yobj", root=root) if root else kl.read_shallow("/whoami.yobj")
             whoami = json.loads(raw)
         except Exception:  # noqa: BLE001 — no leaf / no key / no reach: the vault copy is the fallback
             return None
         if not isinstance(whoami, dict) or whoami.get("ytype") != "/ytypes/whoami/":
             return None
         self._remember_request_book(ws, self._named_request_book(whoami))
-        root = None
-        try:
-            root = kl.root_kuri
-        except Exception:  # noqa: BLE001
-            root = None
         return whoami, root
 
     def custodian_address(self, archive: str) -> Optional[str]:
@@ -863,6 +931,8 @@ class BookService:
         `projects` lists what the whoami says even when it is EMPTY, because "you are on no projects yet"
         is the finding an operator needs (and the thing the inbox's `join_project` action answers)."""
         from content import operator_vault as ov
+
+        from .vault_copy import keep_whoami
         root, ident = self._vault_identity(archive)
         rows = {b["uuid"]: dict(b) for b in self.books(archive)}
         projects: list = []
@@ -881,7 +951,7 @@ class BookService:
                     cached = None
                 if cached != whoami:
                     try:
-                        ov.write_whoami(root, archive, ident, whoami, principal_root=live_root)
+                        keep_whoami(self, archive, root, ident, whoami, live_root)
                     except Exception:  # noqa: BLE001 — the page still shows the truth it read
                         pass
             try:
@@ -1525,12 +1595,28 @@ class BookService:
         made over. In memory only: after a restart, `head` is the index's word alone."""
         if not (commit_kuri and root):
             return
+        if awake := getattr(self, "awake", None):
+            awake.acted(archive)            # a long push may land minutes after it was let in: it cost MAI now
+        if asker := getattr(self, "asker", None):
+            with contextlib.suppress(Exception):      # a note for the pages, never worth a landed push
+                asker.note_saved(archive, book, root, from_root)
         last = self._landed.get((archive, book))
         before = {from_root} if from_root else set()
         if last and time.monotonic() - last["at"] < self.PUSH_SEEN_S:
             before |= last["before"] | {last["root_kuri"]}
         self._landed[(archive, book)] = {"commit_kuri": commit_kuri, "root_kuri": root, "seq": seq,
                                          "before": before - {root}, "at": time.monotonic()}
+
+    def seen_root(self, archive: str, book: str, *, now: bool = False) -> Optional[str]:
+        """The book's version as the room last asked: for what every page shows by itself. One question covers all the books
+        held and stands for five minutes, for every page and tab. None when it is not known, or the index did not answer.
+        `now`: the person waits for a change, so it is asked now, and every page then knows it. It is a memory: to SHOW
+        something, never to replace or remove a copy (vault_copy.py). Whoever must know the book as it is NOW asks `head`."""
+        if self.asker is None:
+            return (self.head(archive, book) or {}).get("root_kuri")
+        from . import asker
+        known = self.asker.check(archive, force=now, every=asker.EVERY, open_books=[book])
+        return None if known["error"] else (known["books"].get(book) or {}).get("root")
 
     def head(self, archive: str, book: str) -> dict:
         """What the deployment's index says is anchored: `root_kuri`, and `head`, the latest commit's row, when the
@@ -1823,7 +1909,8 @@ class BookService:
             elif door.get("relay_url"):
                 from mnembook.relay_client import RelayMnembook
                 resp = self._response(archive)
-                mb = RelayMnembook(door["relay_url"], token=resp.get("relay_token") or None)
+                from .chain_awake import look_only
+                mb = look_only(RelayMnembook(door["relay_url"], token=resp.get("relay_token") or None), archive, self.awake)
             else:
                 return None
             ch = mb.channel_for_book(book)
@@ -1917,7 +2004,8 @@ class BookService:
         # an archivist older than NS1a has no create_namespace: the vocabulary is still served, without it
         ns_params = getattr(_pr, "CREATE_NAMESPACE_PARAMS", None)
         kinds = [k for k in getattr(_pr, "REQUEST_KINDS", ()) if (ns_params is not None or k != "create_namespace")
-                 and k != "design_namespaces"]      # drawn, previewed and sent on its own page, never typed as JSON
+                 # each made, shown and sent on its own page, never typed as JSON
+                 and k not in ("design_namespaces", "invite_address")]
         return {"roles": list(WHOAMI_ROLES), "codebook_sources": list(CODEBOOK_SOURCES),
                 "service_kinds": list(SERVICE_KINDS),
                 # the kinds the archivist's validator knows — the form offers `create_namespace` only when the
@@ -1959,6 +2047,7 @@ class BookService:
         leaf is immutable, so a filing that drops them drops them permanently — they travel with the
         continuation below for the same reason."""
         self._refuse_what_the_room_must_not_file(kind, params)
+        self.archive_can.need(archive, kind, fresh=True)        # every request the room files itself: a page, a form, the API
         if kind == "top_up":
             # one top-up at a time per archive: the "already open" check and the filing happen under one lock, so
             # a double click (or two tabs) files once and the second reads the first as open
@@ -2085,6 +2174,7 @@ class BookService:
             target = derived
         elif not (target or "").strip():
             raise JoinError(f"a {kind} request names its target (the book uuid, or the subject)")
+        self.awake.need(archive)            # from a page it is awake already (chain_awake.ACTS)
         now = _now()
         lane = self.anchoring.lane(archive, rb["book"], rb["channel"])
         kl = lane.window.kilai

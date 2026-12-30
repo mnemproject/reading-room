@@ -30,6 +30,7 @@ from typing import Any, Callable, Optional
 
 from . import market as mk
 from . import media_lists as ml
+from .chain_awake import ChainAsleep
 from .licenses import PRESETS
 from .mnembyte_connect import ConnectError, MnembyteConnect, archive_name, within
 from .mnembyte_setup_words import LICENSES, MEDIUMS, STEPS, WORDS
@@ -577,6 +578,8 @@ class MnembyteSetup:
                                        confirm_unlinked=confirm or None)
         except UnlinkedItems as e:
             raise Unlinked(list(e.coverage["unlinked"])) from None
+        except ChainAsleep as e:
+            raise SetupError("asleep", str(e)) from None
         except JoinError as e:
             raise SetupError("save_failed", str(e)) from None
         except Exception as e:  # noqa: BLE001 — it may have been signed: never said to be saved, never said not to be

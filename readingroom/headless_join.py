@@ -73,6 +73,12 @@ def join_headless(svc: JoinService, *, link_file: str, nickname: str, out: TextI
     why = interactive_refusal(look.get("brings"))
     if why:
         raise HeadlessRefusal(why)
+    if (look.get("brings") or {}).get("unreadable"):
+        raise HeadlessRefusal("part of this invite's preview could not be read, so this cannot tell what it is for: refused "
+                              "(ask your custodian for a new link). Nothing was made or sent")
+    if (look.get("brings") or {}).get("for_address"):
+        raise HeadlessRefusal("this invite is for one address, and a headless machine makes a new one. Ask for a machine "
+                              "invite. Nothing was made or sent")
     dep = look.get("name")
     if not dep:
         raise HeadlessRefusal(look.get("note") or "this machine cannot hold that archive under its own name")

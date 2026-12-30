@@ -1,7 +1,8 @@
 """The balance watch's routes (`readingroom.topup`). Nothing here files or signs: a yes from the person files the
 ask through the ordinary request route (`POST /api/archives/<a>/requests`).
 
-    GET  /api/archives/<a>/top-up            what the sheet shows (state, balance, the exact ask when low)
+    GET  /api/archives/<a>/top-up            what the sheet shows (state, balance, the exact ask when low); `?kept=1`: what
+                                             was last read, while that stands; `?fresh=1`: read now
     POST /api/archives/<a>/top-up/settings   enabled, below_mai, fund_to_mai
     POST /api/archives/<a>/top-up/snooze     "not now": ask again after a day
 """
@@ -20,9 +21,9 @@ def _err(e: JoinError) -> JSONResponse:
 
 def mount_topup(app: FastAPI, svc: TopUpService) -> None:
     @app.get("/api/archives/{archive}/top-up")
-    def top_up_check(archive: str, fresh: int = 0):
+    def top_up_check(archive: str, fresh: int = 0, kept: int = 0):
         try:
-            return svc.check(archive, fresh=bool(fresh))
+            return svc.check(archive, fresh=bool(fresh), kept=bool(kept))
         except JoinError as e:
             return _err(e)
 

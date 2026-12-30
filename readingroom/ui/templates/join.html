@@ -1,11 +1,53 @@
 {% extends "base.html" %}
-{% block title %}Join an archive{% endblock %}
+{% block title %}{{ "Join another archive" if joined else "Set up your Reading Room" }}{% endblock %}
 {% block content %}
-<h1 class="join-title">Join an archive</h1>
+<h1 class="join-title" id="join-title">{{ "Join another archive" if joined else "Set up your Reading Room" }}</h1>
+<p class="sub" id="own-intro" hidden>{{ "Send your address to the archive, then paste the link they send you." if joined else "Three steps: your identity, your address, then the link they send you." }} Your keys never leave this computer.</p>
 <p class="sub" id="join-intro">Paste the link your custodian sent you. You join nothing until you confirm on the next step, and your
 keys never leave this computer.</p>
 
 <div id="wizard">
+  <!-- YOUR IDENTITY COMES FIRST (the invite path, 2026-12-29): no archive is needed to have one. It lives in the vault's own/
+       folder (own_identity.py) and joins every archive with the same address. An invite link opened directly
+       (the token in its #fragment) and a link that names an archive skip these two screens. -->
+  <section id="own-first" class="join-section" hidden>
+    <h2>Your identity</h2>
+    <p class="sub">An identity is how an archive knows you. You need one, and it can join every archive.</p>
+    <div id="own-have" hidden>
+      <h3>Choose one on this computer</h3>
+      <div id="own-list" class="own-list"></div>
+    </div>
+    <div class="restore-line">
+      <div><h3>New here?</h3> <span>Make an identity on this computer.</span></div>
+      <button type="button" id="own-make" class="primary">Make a new identity</button>
+    </div>
+  </section>
+
+  <section id="own-address" class="join-section" hidden>
+    <h2>Your address</h2>
+    <div class="link-card">
+      <p class="sub">Send this to someone in the archive. They ask the custodian to invite it.</p>
+      <p id="own-addr" class="mono own-addr"></p>
+      <div class="own-buttons">
+        <button type="button" id="own-copy" class="primary">Copy address</button>
+        <button type="button" id="own-share" class="secondary" aria-expanded="false" aria-controls="own-share-box">Share</button>
+        <span id="own-copied" class="note ok" role="status"></span>
+      </div>
+      <div id="own-share-box" hidden>
+        <label for="own-message">A message you can send</label>
+        <textarea id="own-message" rows="7" readonly></textarea>
+        <button type="button" id="own-copy-message" class="secondary">Copy message</button>
+        <figure><img id="own-qr" alt="QR code of your address" width="180" height="180">
+          <figcaption class="note">Your address as a QR code</figcaption></figure>
+      </div>
+      <p class="note"><span id="own-who"></span>
+        <button type="button" id="own-other" class="linkish">Use another identity</button> · <a href="/settings">Settings</a></p>
+    </div>
+    <p id="own-todo" class="will-happen own-todo" hidden><strong>Your backup is still to do.</strong> You can share your address
+      now. Nothing is sent to an archive until the backup is done. <a id="own-todo-link" hidden>Do it now</a></p>
+    <div id="own-backup"></div>
+  </section>
+
   <!-- 0 · RESTORE FIRST. A person with an identity already (a handover to a new machine, a lost laptop) is not made to
        find an invite: the words (12 classic, 24 post-quantum) or the encrypted backup file come first, then the archive. -->
   <section id="restore-first" class="join-section">
@@ -62,7 +104,9 @@ keys never leave this computer.</p>
           </label>
           <p class="note">Paste the archive's intake URL <strong>without</strong> the invite token. A restore needs
             no invite: your seat already exists. If you paste an invite link by mistake, the token is dropped before
-            anything is sent. Leave this empty only if you picked an archive this room already holds.</p>
+            anything is sent. Not in an archive yet? Leave this empty: your backup file, or both your phrases, bring
+            your identity back without one. With no archive to ask, the room cannot check that two phrases belong together:
+            take both from the same paper.</p>
           <label id="restore-alias-row" class="mono" hidden>a name for this archive on this machine (lowercase letters, digits and hyphens)
             <input id="restore-alias" class="mono" placeholder="e.g. family-archive" autocomplete="off">
           </label>
@@ -75,15 +119,56 @@ keys never leave this computer.</p>
             if this archive takes joins by invite only, paste the invite link again where the join request is sent (step 1).</p>
           <button id="restore-join" class="secondary">Send a join request with these words</button>
         </div>
+        <!-- Two typed phrases would take the place of an identity used with one phrase: said and asked before anything moves. -->
+        <section id="unchecked-pair" class="warn-panel one-phrase" aria-labelledby="unchecked-pair-title" hidden>
+          <h3 id="unchecked-pair-title" tabindex="-1">Are both phrases from the same paper?</h3>
+          <p>You already use this identity here with one phrase. <strong>This room cannot check that these two phrases belong
+            together.</strong></p>
+          <ul>
+            <li>If they do, you get your full identity back.</li>
+            <li>If the second one belongs to something else, you get a key that does not fit your identity.</li>
+            <li>Either way, the identity you use now is set aside. It is kept on this computer, not deleted, but neither it
+              nor its newer backup file can be used on this computer after that. An archive that already took it goes on with it.</li>
+          </ul>
+          <p>Not sure? Stop here, or use your older backup file instead. Nothing was changed.</p>
+          <button type="button" id="unchecked-pair-go" class="primary">Yes, they belong together</button>
+          <button type="button" id="unchecked-pair-stop" class="secondary">Stop</button>
+        </section>
+        <!-- ONE PHRASE (2026-12-30: someone who only ever had one may keep their identity). Shown only after the
+             words alone were refused. It asks to look for the rest first; the statement is one step further, never ticked. -->
+        <section id="one-phrase" class="warn-panel one-phrase" aria-labelledby="one-phrase-title" hidden>
+          <h3 id="one-phrase-title" tabindex="-1">These words may not be your whole identity</h3>
+          <p id="one-phrase-why" hidden>This archive does not know this address, so it cannot check these words.</p>
+          <p>Many identities have a second phrase of 24 words, called “PQ words”. Look on the same paper, or for a backup file.
+            If you have one of them, give it above and press Restore.</p>
+          <p><strong>Can't find it?</strong> Stop here and come back when you have it. Nothing was changed.</p>
+          <p id="one-phrase-link">Already in an archive? Paste its link above and press Restore. This room can then check your words there.</p>
+          <button type="button" id="one-phrase-open" class="secondary" aria-controls="one-phrase-say" aria-expanded="false">I never had a second phrase</button>
+          <div id="one-phrase-say" hidden>
+            <p><strong>Go on only if you are sure.</strong> If this identity did have a second phrase, every archive you join from
+              here gets a weaker key, without post-quantum protection.</p>
+            <p id="one-phrase-12" hidden>This is an older, shorter phrase. Did you ever save a backup file for this identity? Then use that file: it
+              can hold a key that these words do not make.</p>
+            <ul>
+              <li>Your identity comes back marked as not backed up.</li>
+              <li>Nothing is sent to an archive until you save a new backup file.</li>
+              <li>If you find a second phrase or an older backup file later, use it here to get your full identity back. An
+                archive that already took this one keeps the weaker key until its custodian changes it.</li>
+            </ul>
+            <label class="one-phrase-ok"><input type="checkbox" id="one-phrase-ok" autocomplete="off">
+              <span>This identity was made with one phrase only. I did not lose a second one.</span></label>
+            <button type="button" id="one-phrase-go" class="primary" disabled>Bring it back with one phrase</button>
+          </div>
+        </section>
     </div>
   </section>
 
   <!-- 1 · WHICH ARCHIVE. THE NAME COMES FROM THE LINK (docs/archive-name-build-plan.md): the archive is held under
        the name its intake gives it, which is also its permalink host <name>.local. Nobody types it. -->
   <section id="pick-archive" class="join-section">
-    <h2>1 · Which archive</h2>
+    <h2 id="pick-title">1 · Which archive</h2>
     <div class="link-card">
-      <label for="link">Archive link</label>
+      <label for="link" id="link-label">Archive link</label>
       <div class="join-link-row">
         <input id="link" class="mono" type="text" inputmode="url" placeholder="https://join.example.net/join/archive?invite=…"
                autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="link-error new-identity-second">
@@ -126,7 +211,7 @@ keys never leave this computer.</p>
   <p id="done-archive" class="join-done" hidden><span class="tick" aria-hidden="true">✓</span> <span>Archive: <strong id="done-archive-name"></strong></span>
     <button type="button" id="change-archive" class="secondary">Use a different link</button></p>
   <section id="who" class="join-section" hidden>
-    <h2>2 · Who you join as</h2>
+    <h2 id="who-title">2 · Who you join as</h2>
     <p id="name-line" class="sub mono">archive <strong id="dep-name"></strong> <span id="dep-host"></span></p>
     <p id="dep-held" class="sub"></p>
     <div id="who-list" class="who-list" role="radiogroup" aria-label="who you join as"></div>
@@ -135,14 +220,24 @@ keys never leave this computer.</p>
     <!-- JOIN WITH A BROWSER WALLET (E5): wallet.js draws the wallet, the account and the sign-in here -->
     <div id="wallet-box" class="id-ext wallet-box" hidden></div>
     <div id="reuse-extra" hidden>
-      <label class="mono"><input type="checkbox" id="reuse-ok"> I understand: the SAME address on both archives —
+      <label class="mono" id="reuse-ok-row"><input type="checkbox" id="reuse-ok"> I understand: the SAME address on both archives —
         anyone who reads both chains sees one person, and that cannot be undone</label>
       <input id="reuse-label" class="mono" placeholder="label on this archive (optional — needed if yours is taken here)">
+    </div>
+    <!-- an invite for ONE address: who asked for it, and a plain stop when it is not the address chosen here -->
+    <p id="invite-from" hidden></p>
+    <div id="invite-for" aria-live="polite" hidden>
+      <p class="danger">This invite is for another address.</p>
+      <p id="invite-for-text"></p>
+      <p id="invite-for-next"></p>
+      <button type="button" id="invite-for-use" class="primary" hidden></button>
     </div>
     <!-- what the invite brings (the custodian's preview at the intake), shown before the deposit -->
     <div id="invite-brings" class="invite-brings" aria-live="polite" hidden></div>
     <p id="will-happen" class="will-happen" aria-live="polite"></p>
+    <button type="button" id="own-again" class="primary" hidden>Use this address again</button>
     <button id="go" class="primary next">Continue</button>
+    <button type="button" id="who-other" class="secondary" hidden>Use another identity</button>
   </section>
 
   <!-- 3 · the join itself, for exactly the identity named in this banner -->
@@ -152,8 +247,8 @@ keys never leave this computer.</p>
 
   <section id="steps" hidden>
     <div id="step-mint" hidden>
-      <h2>Mint the new identity</h2>
-      <p class="sub">Mint your identity on this machine, then back it up (your 24 words, or an encrypted file).</p>
+      <h2 id="mint-title">Mint the new identity</h2>
+      <p class="sub" id="mint-sub">Mint your identity on this machine, then back it up (your 24 words, or an encrypted file).</p>
       <!-- ONE FIELD (actants design §6, Q11): the machine's nickname. No name and no email at the join: your custodian
            entered your details when they created you. The nickname names THIS MACHINE, never you. -->
       <p class="note mono" id="build-line"></p>
@@ -169,19 +264,23 @@ keys never leave this computer.</p>
             <code>-</code>, <code>_</code> or <code>.</code>. Your custodian sees it on the approval card, and it must differ
             from your other machines' nicknames.</p>
         </div>
-        <button class="big primary">Mint identity</button>
+        <button class="big primary" id="mint-go">Mint identity</button>
       </form>
+      <button type="button" id="own-back" class="secondary" hidden>Back</button>
     </div>
 
     <!-- NOT a step: a standing reminder, shown beside whatever step you are on until the ack is
          recorded. Backing up is not optional in substance — a lost key is an unrecoverable seat — but
          being held at this form is what made the wizard feel like a wall. -->
+    <div id="backup-parts">
     <div id="backup-notice" class="warn-panel" hidden>
       <h2 id="backup-title">Back up your new identity</h2>
       <p class="sub">Your address: <span id="addr" class="mono"></span></p>
       <p class="sub" id="wallet-backup-line" hidden>This identity’s chain key is in your browser wallet — back it up
         there, with the wallet’s own backup. The room keeps one more key for it, the encryption key your book keys are
         sealed to: save it as an encrypted file below.</p>
+      <p class="sub" id="one-phrase-line" hidden>This identity came back with one phrase and is <strong>not backed up</strong>.
+        Save a new encrypted backup file. Nothing is sent to an archive before that.</p>
       <!-- TWO WAYS, EQUALS (2026-11-29): the encrypted file is a first-class way, not an “…or” under the words. Either is a full backup. -->
       <p class="sub" id="backup-ways-line">Choose one way — either is a full backup of this identity.</p>
       <div class="who-list backup-ways" id="backup-ways" role="radiogroup" aria-label="how to back up">
@@ -240,7 +339,7 @@ keys never leave this computer.</p>
       </div>
       </div>
       <div id="file-backup" hidden>
-        <p class="sub">A file holding both your keys, locked with a password you choose. It is locked here in your
+        <p class="sub"><span id="file-what">One file with everything needed to bring this identity back</span>, locked with a password you choose. It is locked here in your
           browser — the password never leaves this page — and saved where you pick. Forget the password and the file
           cannot be opened by anyone.</p>
         <form id="file-form" class="mint-form" autocomplete="off">
@@ -273,6 +372,7 @@ keys never leave this computer.</p>
          opens the same file form again; the gate is not re-recorded (it records the first backup only). -->
     <p id="backup-again" class="note" hidden><span id="backup-again-text">This identity is backed up.</span>
       <button type="button" id="backup-again-btn" class="secondary">Save an encrypted backup file…</button></p>
+    </div>
 
     <div id="step-deposit" hidden>
       <h2 id="deposit-title">Send the join request</h2>
@@ -358,6 +458,10 @@ keys never leave this computer.</p>
       <button type="button" class="primary next resend">Send the request again</button>
     </div>
   </section>
+
+  <!-- a person whose key is in a browser wallet makes no identity here: the archive comes first, then the wallet -->
+  <p id="own-wallet-line" class="note" hidden>Is your key in a browser wallet?
+    <button type="button" id="own-wallet" class="linkish">Start from the archive's link</button></p>
 
   <p id="join-notice" class="mono sub" role="status" hidden></p>
   <p id="join-error" class="mono" style="color: var(--danger)" hidden></p>

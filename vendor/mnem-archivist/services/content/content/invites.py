@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 from uuid import UUID, uuid5
@@ -56,6 +57,8 @@ MAX_INVITE_DAYS = 30          # the intake's own ceiling (intake.app.MAX_INVITE_
 #: (docs/actants-and-invites-design.md Q5); one a person ASKED for (`request_uuid`, a self-invite) at most 72 hours.
 ATTACH_INVITE_MAX_DAYS = 7
 REQUESTED_INVITE_MAX_HOURS = 72
+#: 1.5.0: an invite for ONE ADDRESS (`for_address`, an `invite_address` request) lives at most 7 days.
+ADDRESS_INVITE_MAX_DAYS = 7
 #: 1.2.0: what the seat creates. A person (the default) or one more machine of an existing person (`machine_of`).
 INVITE_KINDS = ("person", "machine")
 #: 1.2.0: what a machine invite may ask the machine to be. Never `workstation` (only the custodian's tick writes it).
@@ -80,7 +83,16 @@ INVITE_LOCAL_TYPE: dict = {
     # 1.4.0: `grants.namespaces[].ends_at` (optional, additive): when that seat ENDS, a UTC instant
     #        (docs/seat-expiry-design.md §2 in mnem-reading-room). The seat writes a `seat_term`
     #        (`content.seat_terms`) for it; an invite without it, and every 1.3.0 invite, seats with no end.
-    "$version": "1.4.0",
+    # 1.5.0: `for_address` (optional, additive): the one address this invite is for. Someone in the archive asked for
+    #        it (`invite_address`, so `request_uuid` is set) and `invited_by` is the asker. A join from any other
+    #        address is refused. It grants namespaces only, binds no person and adds no machine.
+    #        `invited_by_name` (optional, beside it): the name the directory held for the asker when the custodian
+    #        approved. The joiner is shown it.
+    # 1.6.0: `auto_seat` (optional, additive; only with `for_address`): `{by, at, declines, machine_kind?}`. The custodian said, when
+    #        approving the ask by hand, that this address may be let in without a second approval, and the chain permission
+    #        and funds it needs are in place. `machine_kind` is "workstation", the custodian's own tick, exactly when the
+    #        invite names an actant seat.
+    "$version": "1.6.0",
     "$role": "type-definition",
     "name": "invite",
     "label": "Invite",
@@ -114,7 +126,10 @@ INVITE_LOCAL_TYPE: dict = {
                     "channel": {"type": "integer"}, "book_uuid": {"type": "string"},
                     "ends_at": {"type": "string"}},
                     "required": ["path", "seat"]}}}},
-            "attach_handle": {"type": "string"},
+            "attach_handle": {"type": "string"}, "for_address": {"type": "string"}, "invited_by_name": {"type": "string"},
+            "auto_seat": {"type": "object", "properties": {
+                "by": {"type": "string"}, "at": {"type": "string"}, "declines": {"type": "integer", "minimum": 0},
+                "machine_kind": {"type": "string", "enum": ["workstation"]}}, "required": ["by", "at", "declines"]},
             "kind": {"type": "string", "enum": list(INVITE_KINDS)},
             "machine_of": {"type": "string"},
             "machine_kind": {"type": "string", "enum": list(INVITE_MACHINE_KINDS)},
@@ -303,6 +318,86 @@ def check_invite_kind(kind: Any, *, attach_handle: Optional[str], machine_of: An
     return kind, mo, mk
 
 
+def check_for_address(value: Any) -> Optional[str]:
+    """None, or a full chain address in its one accepted spelling (prefix 42, checksum checked)."""
+    from mnem_core.namespace_design import _is_address  # noqa: PLC0415
+    if value is None:
+        return None
+    if not _is_address(value):
+        raise ValueError("for_address is not a full chain address")
+    return value
+
+
+def inviter_name(value: Any) -> Optional[str]:
+    """The name an invite for one address may SAY its asker has, or None (then nothing is said, never a guess): what the
+    directory holds, when it is a name and reads as one. Nothing holding an email, a web address or a chain address (whole or cut
+    in two), whatever characters it is written with, no line break, control or direction character. The person may have typed it
+    themselves when they joined, so it is short. The two joiners are kept: names in Indic scripts are written with them."""
+    name = value.strip() if isinstance(value, str) else ""
+    plain = unicodedata.normalize("NFKC", name)
+    if not name or max(len(name), len(plain)) > 60 or any(c in plain for c in "@/\\"):
+        return None
+    if any(len(w) >= 30 or (len(w) >= 20 and any(c.isdigit() for c in w)) or re.search(r"[^.]{2}\.[^.]{2}", w) for w in plain.split()):
+        return None
+    if not all(c.isprintable() or c in "\u200c\u200d" for c in name) or not any(c.isalnum() for c in name):
+        return None
+    return " ".join(name.split())
+
+
+def _check_address_invite(for_address: Optional[str], *, kind: str, attach_handle: Optional[str], request_uuid: Any,
+                          projects: list, books: list, namespaces: list, at: datetime, until: datetime) -> None:
+    """The shape of an invite for one address (1.5.0), else ValueError. The same at build and on every read."""
+    if for_address is None:
+        return
+    if kind != "person" or attach_handle:
+        raise ValueError("an invite for one address (for_address) binds no person and adds no machine")
+    if not isinstance(request_uuid, str) or not _PROJECT_ID_RE.match(request_uuid):
+        raise ValueError("an invite for one address fulfils a request (request_uuid)")
+    if projects or books or not namespaces:
+        raise ValueError("an invite for one address grants namespaces only, at least one")
+    if until > at + timedelta(days=ADDRESS_INVITE_MAX_DAYS):
+        raise ValueError(f"an invite for one address expires at most {ADDRESS_INVITE_MAX_DAYS} days after invited_at")
+
+
+def _check_auto_seat(doc: dict) -> None:
+    """The shape of `auto_seat` (1.6.0), else ValueError. The same when it is added and on every read."""
+    auto = doc.get("auto_seat")
+    if not doc.get("for_address"):
+        raise ValueError("auto_seat is only for an invite for one address")
+    if not isinstance(auto, dict) or not {"by", "at", "declines"} <= set(auto) <= {"by", "at", "declines", "machine_kind"}:
+        raise ValueError("auto_seat is {by, at, declines, machine_kind?}")
+    if not isinstance(auto["by"], str) or not auto["by"]:
+        raise ValueError("auto_seat.by says who approved it")
+    _utc(auto["at"], "auto_seat.at")
+    if type(auto["declines"]) is not int or auto["declines"] < 0:
+        raise ValueError("auto_seat.declines is how many joins from the address had been declined at the approval")
+    writes = any(n.get("seat") == "actant" for n in doc["grants"].get("namespaces") or ())
+    if auto.get("machine_kind") != ("workstation" if writes else None) or ("machine_kind" in auto) != writes:
+        raise ValueError("auto_seat.machine_kind is \"workstation\" when a namespace is read and write, else absent")
+
+
+def with_auto_seat(doc: dict, *, by: str, now: str, workstation: bool, declines: int) -> dict:
+    """The open invite for one address with the custodian's word that it needs no second approval (1.6.0). `declines`: how many
+    joins from this address the custodian had declined when they approved. One more after that is a "no" to this approval."""
+    if doc.get("state") != "open":
+        raise ValueError("only an open invite takes auto_seat")
+    out = {**doc, "auto_seat": {"by": by, "at": now, "declines": declines, **({"machine_kind": "workstation"} if workstation is True else {})}}
+    _check_auto_seat(out)
+    return out
+
+
+def address_refusal(doc: dict, joiner: Any) -> Optional[str]:
+    """None when `joiner` may use this invite as far as `for_address` goes, else why not. Compared by the chain's
+    address KEY, never the text. An invite for no address in particular: None."""
+    from mnem_core.directory_machine import address_key, is_key_address  # noqa: PLC0415
+    wanted = doc.get("for_address")
+    if wanted is None:
+        return None
+    if is_key_address(wanted) and is_key_address(joiner) and address_key(wanted) == address_key(joiner):
+        return None
+    return f"invite {doc.get('invite_id')} is for another address; only the address it was made for can join through it"
+
+
 def attach_refusal(identity: Optional[dict], handle: str, *, joiner: Optional[str] = None) -> Optional[str]:
     """None when the person `handle` names (`identity`: their identity document, None when the directory does
     not know them) may have an invite's joiner bound to them, else why not. A person who is not active, or who
@@ -326,10 +421,13 @@ def build_invite(invite_id: str, *, genesis: str, deployment: str, first_name: O
                  books: Iterable[dict] = (), namespaces: Iterable[dict] = (),
                  attach_handle: Optional[str] = None, kind: Optional[str] = None,
                  machine_of: Optional[str] = None, machine_kind: Optional[str] = None,
-                 request_uuid: Optional[str] = None, cool_off_until: Optional[str] = None) -> dict:
-    """A new, `open` invite yObj (1.4.0). Names and email are optional. Errors name the field, never a personal
+                 request_uuid: Optional[str] = None, cool_off_until: Optional[str] = None,
+                 for_address: Optional[str] = None, invited_by_name: Optional[str] = None) -> dict:
+    """A new, `open` invite yObj (1.5.0). Names and email are optional. Errors name the field, never a personal
     value. An `attach_handle` invite expires within 7 days; a requested machine invite (`request_uuid`) within 72
-    hours, and only it may carry a cool-off (`cool_off_until`, between invited_at and expires_at)."""
+    hours, and only it may carry a cool-off (`cool_off_until`, between invited_at and expires_at). An invite for one
+    address (`for_address`) fulfils a request, grants namespaces only and expires within 7 days; `invited_by_name` is the
+    name the directory holds for its asker, which its joiner is shown (`inviter_name`; left out when it is not usable)."""
     from .directory_actant import normalize_email  # noqa: PLC0415
 
     check_invite_id(invite_id)
@@ -350,14 +448,14 @@ def build_invite(invite_id: str, *, genesis: str, deployment: str, first_name: O
     if request_uuid is not None:
         if not isinstance(request_uuid, str) or not _PROJECT_ID_RE.match(request_uuid):
             raise ValueError("request_uuid is not a request id")
-        if kind != "machine":
-            raise ValueError("only a machine invite fulfils a request (request_uuid)")
-        if until > at + timedelta(hours=REQUESTED_INVITE_MAX_HOURS):
+        if kind != "machine" and for_address is None:
+            raise ValueError("only a machine invite, or one for an address, fulfils a request (request_uuid)")
+        if for_address is None and until > at + timedelta(hours=REQUESTED_INVITE_MAX_HOURS):
             raise ValueError(f"a requested machine invite expires at most {REQUESTED_INVITE_MAX_HOURS} hours after "
                              f"invited_at")
     cool = None
     if cool_off_until is not None:
-        if request_uuid is None:
+        if request_uuid is None or for_address is not None:
             raise ValueError("only a requested machine invite carries a cool-off")
         c = _utc(cool_off_until, "cool_off_until")
         if not at <= c < until:
@@ -389,10 +487,17 @@ def build_invite(invite_id: str, *, genesis: str, deployment: str, first_name: O
         "kind": kind,
     }
     ns = check_namespaces(namespaces, after=invited_at)
+    for_address = check_for_address(for_address)
+    _check_address_invite(for_address, kind=kind, attach_handle=handle, request_uuid=request_uuid, projects=projects,
+                          books=books, namespaces=ns, at=at, until=until)
     if ns:                                   # absent when none: an invite without namespaces reads as before
         doc["grants"]["namespaces"] = ns
     if handle:
         doc["attach_handle"] = handle
+    if for_address:
+        doc["for_address"] = for_address
+        if inviter_name(invited_by_name):
+            doc["invited_by_name"] = inviter_name(invited_by_name)
     if machine_of:
         doc["machine_of"], doc["machine_kind"] = machine_of, machine_kind
     if request_uuid is not None:
@@ -428,15 +533,24 @@ def read_invite(raw: bytes, *, invite_id: str) -> Optional[dict]:
     if doc.get("first_name") is not None and not (isinstance(doc["first_name"], str) and doc["first_name"]):
         return None
     try:
-        _utc(doc.get("invited_at"), "invited_at")
-        _utc(doc.get("expires_at"), "expires_at")
+        at, until = _utc(doc.get("invited_at"), "invited_at"), _utc(doc.get("expires_at"), "expires_at")
         projects = check_projects(doc["grants"].get("projects") or ())
         books = check_books(doc["grants"].get("books") or ())
-        check_namespaces(doc["grants"].get("namespaces") or ())
+        namespaces = check_namespaces(doc["grants"].get("namespaces") or ())
         handle = check_attach_handle(doc.get("attach_handle"))
         # a 1.1.0 invite has no `kind`: it is a person invite
         check_invite_kind(doc.get("kind"), attach_handle=handle, machine_of=doc.get("machine_of"),
                           machine_kind=doc.get("machine_kind"), projects=projects, books=books)
+        if "for_address" in doc:
+            if doc["for_address"] is None:
+                return None
+            _check_address_invite(check_for_address(doc["for_address"]), kind=doc.get("kind") or "person",
+                                  attach_handle=handle, request_uuid=doc.get("request_uuid"), projects=projects,
+                                  books=books, namespaces=namespaces, at=at, until=until)
+        if "auto_seat" in doc:
+            _check_auto_seat(doc)
+        if "for_address" not in doc and doc.get("request_uuid") is not None and doc.get("kind") != "machine":
+            return None         # only a machine's or one address's invite answers a request: this one lost whom it is for
     except ValueError:
         return None
     return doc
@@ -515,8 +629,8 @@ def public_view(doc: dict, now: str) -> dict:
     custodian's own surface), status computed, its kind, and the person it binds (`attach_handle`) or adds a machine
     to (`machine_of`), which the joiner's preview never shows."""
     keys = ("invite_id", "first_name", "last_name", "email", "invited_by", "invited_at", "expires_at",
-            "attach_handle", "machine_of", "machine_kind", "request_uuid", "cool_off_until", "address", "handle",
-            "used_at", "revoked_at", "applied")
+            "attach_handle", "for_address", "auto_seat", "machine_of", "machine_kind", "request_uuid", "cool_off_until",
+            "address", "handle", "used_at", "revoked_at", "applied")
     view = {k: doc[k] for k in keys if doc.get(k) is not None}
     view["kind"] = invite_kind(doc)
     view["status"] = status_of(doc, now)
@@ -530,8 +644,9 @@ def public_view(doc: dict, now: str) -> dict:
 # keyless and cannot open the directory book, so the custodian's side publishes this preview to it when the
 # invite is made, and withdraws it when the invite is revoked. It carries ONLY what the invite grants, in the
 # words the joiner needs: each project with its role, each book's label, channel and access, each namespace's path
-# and seat. Never a name, an email, who invited, a book or project uuid, the directory handle it binds, or
-# anything else from the directory.
+# and seat. Never an email, an address of who invited, a book or project uuid, the directory handle it binds, or
+# anything else from the directory. One name, on one kind only: an invite for ONE ADDRESS says who asked for it
+# (`invited_by_name`: the name the directory held when the custodian approved), when the directory has one.
 
 MAX_PREVIEW_GRANTS = 64
 # control characters and bidi overrides: a label is shown to the joiner as it is, so it must read as it is
@@ -552,6 +667,10 @@ def joiner_preview(doc: dict, now: str) -> Optional[dict]:
                    "channel": int(b["channel"]), "access": b["access"]} for b in g.get("books") or ()]}
     if g.get("namespaces"):
         preview["namespaces"] = [{"path": n["path"], "seat": n["seat"]} for n in g["namespaces"]]
+    if doc.get("for_address"):               # the joiner's room says "not for this identity" before they deposit
+        preview["for_address"] = doc["for_address"]
+        if doc.get("invited_by_name"):
+            preview["invited_by_name"] = doc["invited_by_name"]
     return check_joiner_preview(preview)
 
 
@@ -605,12 +724,17 @@ def check_joiner_preview(obj: Any) -> dict:
     out = {"invite_id": invite_id, "expires_at": expires_at, "projects": projects, "books": books}
     if namespaces:
         out["namespaces"] = namespaces
+    if obj.get("for_address") is not None:
+        out["for_address"] = check_for_address(obj["for_address"])
+        if inviter_name(obj.get("invited_by_name")):        # only beside an address: no other invite says who made it
+            out["invited_by_name"] = inviter_name(obj["invited_by_name"])
     return out
 
 
 __all__ = ["INVITE_YTYPE", "INVITE_LOCAL_TYPE", "INVITE_STATES", "INVITE_KINDS", "INVITE_MACHINE_KINDS",
            "check_invite_kind", "invite_kind", "BOOK_ACCESS", "ACCESS_TIER", "NAMESPACE_SEATS",
            "SEAT_TIER", "check_namespace_path", "check_namespaces", "check_attach_handle", "attach_refusal",
+           "check_for_address", "address_refusal", "with_auto_seat", "inviter_name", "ADDRESS_INVITE_MAX_DAYS",
            "invite_path",
            "invite_uuid", "build_invite", "invite_bytes", "read_invite", "status_of", "prefill_of",
            "grants_summary", "mark_used", "mark_revoked", "with_confirmation", "public_view", "check_projects", "check_books",

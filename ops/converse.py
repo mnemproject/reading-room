@@ -52,6 +52,8 @@ from datetime import datetime, timezone
 
 import httpx
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _asleep import WaitForChain  # noqa: E402 - beside this script
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from readingroom import usage as U  # noqa: E402 — the repo's own module, found from the script's own folder
 
@@ -241,7 +243,7 @@ def main(argv=None) -> int:
                 usage(f"--delete only removes files under a temp folder, not {bad[0]}")
     room = a.room.rstrip("/")
     base = f"{room}/api/conversation"
-    c = httpx.Client(timeout=httpx.Timeout(30.0, read=600.0), headers={"Origin": room})
+    c = httpx.Client(timeout=httpx.Timeout(30.0, read=600.0), headers={"Origin": room}, transport=WaitForChain())
 
     if a.cmd == "where":
         print(json.dumps(_ok(c.get(f"{base}/where")), indent=2))

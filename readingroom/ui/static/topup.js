@@ -5,7 +5,7 @@
 // then reads back the request's status and the new balance.
 (function () {
   // the read-back lists the filed requests, which reads the request book: once a minute is enough
-  var CHECK_MS = 5 * 60 * 1000, READBACK_MS = 60 * 1000;
+  var READBACK_MS = 60 * 1000;
   var dlg = null, shownFor = {}, readback = null;
 
   function archiveOf() { return window.rrPageArchive ? window.rrPageArchive() : (window.rrArchive || null); }
@@ -129,7 +129,7 @@
     dl.appendChild(el('dt', 'faint', 'balance')); dl.appendChild(bal);
     form.appendChild(dl);
     var note = el('p', 'note', 'The custodian’s answer is read back here every minute while this is open, and is ' +
-      'kept with your requests on the home page.');
+      'kept with your requests, under Waiting on the front page.');
     form.appendChild(note);
     actions(form, [{ label: 'Close', primary: true, go: close }]);
     dlg.showModal();
@@ -169,7 +169,7 @@
               ? 'The custodian ' + e.status + ' the request, and this identity now holds ' + c.balance.mai +
                 ' MAI, back above the level that starts an ask.'
               : 'The custodian ' + e.status + ' the request, and the balance is still low. Their answer is with ' +
-                'your requests on the home page.');
+                'your requests, under Waiting on the front page.');
           });
         }
         st.textContent = (e.status || 'pending') + answer;
@@ -180,10 +180,11 @@
     tick();
   }
 
-  function check(fresh) {
+  // `fresh`: read now. `kept`: a page that opens shows what the room last read, and asks only when that no longer stands
+  function check(fresh, kept) {
     var a = archiveOf();
     if (!a || (dlg && dlg.open && !fresh)) return;
-    fetch(api(a, fresh ? '?fresh=1' : '')).then(parse).then(function (r) {
+    fetch(api(a, fresh ? '?fresh=1' : kept ? '?kept=1' : '')).then(parse).then(function (r) {
       if (!r.ok || !r.j) return;
       var c = r.j;
       if (c.state !== 'low' || !c.ask || !c.balance) { if (fresh && dlg && !readback) close(); return; }
@@ -193,9 +194,10 @@
     }).catch(function () {});
   }
 
-  function start() { setTimeout(function () { check(false); }, 4000); }
+  function start() { setTimeout(function () { check(false, true); }, 4000); }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
-  setInterval(function () { check(false); }, CHECK_MS);
-  window.addEventListener('rr-archive', function () { check(false); });
+  // no timer: the balance moves when something is paid from it, and then it is read
+  window.addEventListener('rr-archive', function () { check(false, true); });
+  window.addEventListener('rr-landed', function () { check(false); });
   window.rrTopUp = { check: check };
 })();

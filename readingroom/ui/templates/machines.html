@@ -5,7 +5,7 @@
 <p class="sub">This machine, the invite for one more machine of yours, the confirmation of a machine that joined as
   yours, and the cleanup commands your custodian sent. Nothing is filed until you say yes on a sheet; a cleanup answer
   is staged in your principal book and reaches the chain when you push it.</p>
-<p class="mono"><a class="hash" href="/me/{{ archive }}">← Directory profile</a> · <a class="hash" href="/profile/{{ archive }}">principal profile</a> · <a class="hash" href="/mailbox/{{ archive }}">mailbox</a></p>
+<p class="mono"><a class="hash" href="/me/{{ archive }}">← Directory profile</a> · <a class="hash" href="/profile/{{ archive }}">principal profile</a> · <a class="hash" href="/mailbox/{{ archive }}">mailbox</a>{% if can_invite_address() %} · <a class="hash" href="/invite/{{ archive }}">invite someone else</a>{% endif %}</p>
 <p id="mm-error" class="danger" hidden></p>
 
 <section class="card" id="mm-waiting" role="region" aria-labelledby="mm-waiting-h">

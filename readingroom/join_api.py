@@ -13,11 +13,19 @@ from fastapi import FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .session import JoinError, JoinService, NotSeated, TooManyAttempts
+from .session import OWN, OWN_SLOT, JoinError, JoinService, NotSeated, TooManyAttempts
+from .wrong_copies import SecondPhraseNeeded, UncheckedPair
 
 
 def _err(e: JoinError) -> JSONResponse:
-    return JSONResponse(status_code=409, content={"error": str(e)})
+    # the person's own slot has no name a person knows (own_identity.py)
+    return JSONResponse(status_code=409, content={"error": str(e).replace(f"{OWN_SLOT}: ", "")})
+
+
+def _at(svc: JoinService, dep: str) -> tuple:
+    """The service and slot a step acts on. `@own` is the person's own identities, with no archive: the steps that make,
+    back up and bring back an identity take it. Every other route refuses it, since it is no archive's name."""
+    return (svc.own, OWN_SLOT) if dep == OWN else (svc, dep)
 
 
 def _as(svc: JoinService, dep: str, identity: Optional[str], form_identity: Optional[str] = None):
@@ -41,7 +49,7 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
     restore checks its PQ words against (N5)."""
     @app.get("/join", response_class=HTMLResponse)
     def join_page() -> HTMLResponse:
-        return app.state.render("join.html", deployments=svc.held_summary())
+        return app.state.render("join.html", deployments=svc.held_summary(), joined=svc.has_joined())
 
     @app.get("/api/build-freshness")
     def build_freshness():
@@ -68,6 +76,10 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
             out["portable"] = svc.portable_identities(dep)
         except Exception as e:  # noqa: BLE001 — an unreadable vault must not hide the choice to mint
             out["portable"], out["portable_error"] = [], type(e).__name__
+        try:                                    # what "Add from vault" would offer here: public facts only
+            out["in_vault"] = [{k: v[k] for k in ("identity", "address", "status", "has_keys")} for v in svc.vault_identities(dep)]
+        except Exception:  # noqa: BLE001 — as above
+            out["in_vault"] = []
         return out
 
     @app.post("/api/join/lookup")
@@ -91,8 +103,9 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
     @app.get("/api/join/{dep}/state")
     def state(dep: str, identity: str = Query("")):
         try:
-            with _as(svc, dep, identity):
-                return svc.state(dep)
+            s, d = _at(svc, dep)
+            with _as(s, d, identity):
+                return dict(s.state(d), deployment=dep)
         except JoinError as e:
             return _err(e)
 
@@ -108,7 +121,8 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
                 seen = int(expect) if expect.strip() else None
             except ValueError:
                 raise JoinError("expect is the number of identities you saw") from None
-            out = svc.mint(dep, name, new=want, expect=seen)
+            s, d = _at(svc, dep)
+            out = s.mint(d, name, new=want, expect=seen)
         except JoinError as e:
             return _err(e)
         # the answer carries the recovery words: never cached
@@ -160,8 +174,9 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
         """The keys, for the page to encrypt into a backup file — the one response besides the mint's that
         carries them. A same-origin POST (never a GET a link or a cache could replay), answered `no-store`."""
         try:
-            with _as(svc, dep, identity, form_identity):
-                out = svc.backup_material(dep)
+            s, d = _at(svc, dep)
+            with _as(s, d, identity, form_identity):
+                out = s.backup_material(d)
         except JoinError as e:
             return _err(e)
         return JSONResponse(out, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
@@ -173,9 +188,10 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
         """The encrypted backup file is saved: its public fingerprint and file name, nothing secret. `pq=1` says the
         file carries the PQ words (a born-native identity's file must, N5)."""
         try:
-            with _as(svc, dep, identity, form_identity):
-                ack = svc.confirm_file(dep, filename, address.strip(), enc_public_hex.strip(),
-                                       pq_words=pq.strip().lower() in ("1", "true", "yes"))
+            s, d = _at(svc, dep)
+            with _as(s, d, identity, form_identity):
+                ack = s.confirm_file(d, filename, address.strip(), enc_public_hex.strip(),
+                                     pq_words=pq.strip().lower() in ("1", "true", "yes"))
             return {k: ack.get(k) for k in ("name", "kinds", "fingerprint", "backed_up_at")}
         except JoinError as e:
             return _err(e)
@@ -193,8 +209,9 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
 
         def run():
             # vault reads, key derivation and the identity lock: off the event loop
-            with _as(svc, dep, identity, who):
-                return svc.confirm_words(dep, checks, pq_checks=pq_checks)
+            s, d = _at(svc, dep)
+            with _as(s, d, identity, who):
+                return s.confirm_words(d, checks, pq_checks=pq_checks)
         try:
             ack = await run_in_threadpool(run)
             return {k: ack.get(k) for k in ("name", "kinds", "fingerprint", "backed_up_at")}
@@ -232,7 +249,8 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
     @app.post("/api/join/{dep}/restore")
     def restore(dep: str, words: str = Form(...), enc_private_hex: str = Form(""), intake_url: str = Form(""),
                 label: str = Form(""), join: str = Form(""), deployment: str = Form(""), package: str = Form(""),
-                pq_words: str = Form("")):
+                pq_words: str = Form(""), never_second: str = Form(""), one_phrase: str = Form(""),
+                pair_ok: str = Form("")):
         """“I have my recovery words” (or my backup file, which the PAGE opens with its password and sends as the words
         plus `enc_private_hex`): bring a seated identity back on `dep` — or, with `join=1`, file
         an ordinary join request with them when the chain does not seat the address. The words travel from the
@@ -240,13 +258,27 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
 
         `pq_words` (N5): a born-native identity's 24 PQ words, checked against the key its principal publishes before
         they are accepted. Without them such an identity gets its signing back and nothing sealed to its PQ-seed key,
-        and the answer says so (`pq_words_missing`)."""
+        and the answer says so (`pq_words_missing`).
+
+        `@own` names no archive: the identity comes back with none (own_identity.py `bring_back`). Only there may the
+        person say that they never had a second phrase (`never_second`); a refusal that lets them say it carries
+        `second_phrase_needed`. A refusal with `unchecked_pair` asks before two phrases nothing can check replace such an
+        identity; `pair_ok=yes` is the answer. `one_phrase=1` goes with a backup file that says it for them."""
+        marked_file, pair = one_phrase.strip() == "1", pair_ok.strip() == "yes"
         try:
-            out = svc.restore(dep, words, enc_private_hex=enc_private_hex or None, pq_words=pq_words or None,
-                              published=published,
-                              intake_url=intake_url or None, label=label or None,
-                              join=join.strip().lower() in ("1", "true", "yes"), collect=collect, forget=forget,
-                              intake_name=deployment or None)
+            if never_second.strip() and dep != OWN:
+                raise JoinError("say that there never was a second phrase with no archive named. Nothing was changed")
+            if dep == OWN:
+                out = svc.own.bring_back(words, enc_private_hex=enc_private_hex or None, pq_words=pq_words or None,
+                                         label=label or None, never_second=never_second, one_phrase=marked_file,
+                                         pair_ok=pair)
+            else:
+                out = svc.restore(dep, words, enc_private_hex=enc_private_hex or None, pq_words=pq_words or None,
+                                  published=published,
+                                  intake_url=intake_url or None, label=label or None,
+                                  join=join.strip().lower() in ("1", "true", "yes"), collect=collect, forget=forget,
+                                  intake_name=deployment or None, one_phrase="file" if marked_file else None,
+                                  pair_ok=pair)
             if package.strip():      # a restore that came from an opened handover package: it is used now (public fingerprint only)
                 marked = False
                 try:
@@ -257,8 +289,12 @@ def mount_join(app: FastAPI, svc: JoinService, collect=None, forget=None, publis
                     out = dict(out, package_note=ho.MSG_NOT_MARKED)
             return out
         except NotSeated as e:
-            return JSONResponse(status_code=409, content={"error": str(e), "unseated": True,
-                                                          "address": e.address})
+            return JSONResponse(status_code=409, content={"error": str(e), "unseated": True, "address": e.address,
+                                                          "second_phrase_needed": e.words_alone})
+        except UncheckedPair as e:
+            return JSONResponse(status_code=409, content={"error": str(e), "unchecked_pair": True})
+        except SecondPhraseNeeded as e:
+            return JSONResponse(status_code=409, content={"error": str(e), "second_phrase_needed": True})
         except JoinError as e:
             return _err(e)
 

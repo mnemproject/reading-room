@@ -32,6 +32,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Optional
 
+from .chain_awake import ChainAsleep, State
 from .environments import Environments, EnvironmentError_, _write
 
 GATE_HEADER = "X-Mnem-Person-Word"
@@ -85,6 +86,23 @@ def issue_gate(env_dir: str, step: str, *, now: Optional[float] = None) -> str:
     return token
 
 
+def gate_holds(env_dir: str, step: str, token: Optional[str], *, now: Optional[float] = None) -> bool:
+    """Whether `consume_gate` would say yes. Spends nothing."""
+    try:
+        with open(_gate_path(env_dir), encoding="utf-8") as f:
+            return _gate_is(json.load(f), step, token, now)
+    except (OSError, ValueError):
+        return False
+
+
+def _gate_is(rec: object, step: str, token: Optional[str], now: Optional[float]) -> bool:
+    if not token or not isinstance(rec, dict) or rec.get("step") != step:
+        return False
+    if (time.time() if now is None else now) > float(rec.get("expires") or 0):
+        return False
+    return _secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), str(rec.get("sha256") or ""))
+
+
 def consume_gate(env_dir: str, step: str, token: Optional[str], *, now: Optional[float] = None) -> bool:
     """True once, for the one step the token was issued for. The file is removed FIRST, so a token is never usable twice,
     whatever happens next."""
@@ -95,11 +113,7 @@ def consume_gate(env_dir: str, step: str, token: Optional[str], *, now: Optional
         os.unlink(path)
     except (OSError, ValueError):
         return False
-    if not token or not isinstance(rec, dict) or rec.get("step") != step:
-        return False
-    if (time.time() if now is None else now) > float(rec.get("expires") or 0):
-        return False
-    return _secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), str(rec.get("sha256") or ""))
+    return _gate_is(rec, step, token, now)
 
 
 def fingerprint(env: dict, step: str, intake_url: str = "", nonce: str = "") -> str:
@@ -172,7 +186,7 @@ class AgentRegistration:
                 "fingerprint": fingerprint(env, step, intake, nonce),
                 "confirm": f"send {{\"confirm\": {{\"word\": \"{_WORD}\", \"fingerprint\": <fingerprint>}}}} to act"}
 
-    def _take(self, slug: str, step: str, intake: str, conf) -> None:
+    def _take(self, slug: str, step: str, intake: str, conf) -> str:
         """Spend the card's nonce if `conf` is the person's word for exactly it; refuse (nothing sent) otherwise. The nonce is
         removed FIRST: a replayed or double-clicked word finds nothing."""
         env = self.envs.read(slug)
@@ -183,6 +197,7 @@ class AgentRegistration:
         if not ok:
             raise RegistrationRefused(f"nothing was sent: this needs the person's word, `{_WORD}`, for a card you have just "
                                       "been shown (a card is good for one use and a minute): ask for the card again")
+        return held[0]
 
     def _base(self, slug: str) -> str:
         view = self.envs.start(slug)
@@ -225,7 +240,7 @@ class AgentRegistration:
         if step not in WRITE_STEPS:
             raise RegistrationRefused(f"a step is one of {', '.join(WRITE_STEPS)}")
         with self._slug_lock(slug):                       # one write per agent at a time
-            self._take(slug, step, intake, body.get("confirm"))
+            nonce = self._take(slug, step, intake, body.get("confirm"))
             env = self.envs.read(slug)
             base = self._base(slug)
             dep = env["deployment"]
@@ -233,8 +248,15 @@ class AgentRegistration:
             token = issue_gate(self.envs.env_dir(slug), step)
             try:
                 form = {"intake_url": intake} if step == "deposit" else {}
-                out = self._ok(*self._call("POST", f"{base}/api/join/{dep}/{WRITE_STEPS[step]}?identity={urllib.parse.quote(ident)}",
-                                           form, {GATE_HEADER: token}))
+                status, got = self._call("POST", f"{base}/api/join/{dep}/{WRITE_STEPS[step]}?identity={urllib.parse.quote(ident)}",
+                                         form, {GATE_HEADER: token})
+                if status == 503 and isinstance(got, dict) and got.get("asleep") is True and got.get("waking") is True:
+                    # its chain is waking and nothing was done, so the card is good for one more minute: the page sends the same
+                    # word again until the agent's room lets it in, and a page that is closed sends nothing
+                    with self._lock:
+                        self._nonces[(slug, step, intake)] = (nonce, self._now() + NONCE_TTL)
+                    raise ChainAsleep(dep, State(False, str(got.get("phase") or "waking"), str(got.get("words") or "")))
+                out = self._ok(status, got)
             finally:
                 try:
                     os.unlink(_gate_path(self.envs.env_dir(slug)))       # an unused token never waits around

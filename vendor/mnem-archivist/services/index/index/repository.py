@@ -14,6 +14,7 @@ Protocol-first so "local" and "cloud" are two wirings of the same index, same su
 from __future__ import annotations
 
 import sqlite3
+import threading
 from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, runtime_checkable
 
 
@@ -490,6 +491,9 @@ class Repository(Protocol):
         ...
 
     def root_kuri(self, book_uuid: str) -> Optional[str]: ...
+    def root_kuris(self, book_uuids: Iterable[str]) -> dict[str, str]:
+        """`root_kuri` for MANY books in one read: `{book_uuid: root_kuri}`, a book with none left out."""
+        ...
     def kuri_for(self, book_uuid: str, path: str) -> Optional[str]: ...
     def paths(self, book_uuid: str) -> list[str]: ...
 
@@ -786,12 +790,29 @@ class Repository(Protocol):
         ...
 
 
+#: a book change the watcher reported and the index has not filed yet: the kind of its row is this and the reported root, so
+#: that one change is cleared without touching another. Kept with the alarms (`first_seen` = since when), but it is ordinary for a few seconds, so it is no alarm of `/integrity/status`: `projection_status` says it.
+ADOPT_WAITING = "adopt_waiting "
+ADOPT_LATE_SECONDS = 600
+
+
+def projection_status(repo: "Repository", now: float) -> dict:
+    """The `GET /projection/status` payload: does what the watcher reports reach the paths people look up? The reports answer
+    200 as soon as they are queued, so a queue that leads nowhere looked well from every side (2026-12-28)."""
+    rows = [r for r in repo.integrity_alarms() if r["kind"].startswith(ADOPT_WAITING)]
+    oldest = int(max((now - r["first_seen"] for r in rows), default=0))
+    ok = oldest <= ADOPT_LATE_SECONDS
+    books = len({r["book_uuid"] for r in rows})
+    return {"ok": ok, "waiting": books, "oldest_seconds": max(0, oldest),
+            "reason": "ok" if ok else f"{books} book(s) changed and are not filed, the oldest for {oldest // 60} minutes"}
+
+
 def integrity_status(repo: "Repository") -> dict:
     """The `GET /integrity/status` payload over a repository — the infra-loop probe beside `/acl/status`
     (same contract: always 200; `ok: false` IS the alert signal). `ok` is false while ANY unresolved
     alarm exists; each alarm names the book, channel, root, and missing kuri so the custodian can act
     (restore the bytes, or re-anchor a good root) without grepping the watcher's journal."""
-    alarms = repo.integrity_alarms()
+    alarms = [r for r in repo.integrity_alarms() if not r["kind"].startswith(ADOPT_WAITING)]
     return {"ok": not alarms,
             "reason": "ok" if not alarms else
             f"{len(alarms)} unresolved integrity alarm(s): anchored content missing from the store "
@@ -934,6 +955,10 @@ class InMemoryRepository:
     def root_kuri(self, book_uuid: str) -> Optional[str]:
         book = self._books.get(book_uuid)
         return book["root"] if book else None
+
+    def root_kuris(self, book_uuids):
+        roots = {str(b): self.root_kuri(str(b)) for b in book_uuids}
+        return {b: r for b, r in roots.items() if r is not None}
 
     def kuri_for(self, book_uuid: str, path: str) -> Optional[str]:
         book = self._books.get(book_uuid)
@@ -1341,6 +1366,9 @@ class SqliteRepository:
         # check_same_thread=False so a future multi-threaded index server can share the connection;
         # writes go through the single put_book transaction (serialize with a lock when the server lands).
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        # Two threads running the SAME statement text on one connection share its cached statement: one rebinds it
+        # while the other reads its rows, which then come back missing or as another caller's. Held for a whole read.
+        self._roots_lock = threading.Lock()
         # TWO PROCESSES now share this file: the index server (reads per authorize) and the chain-watcher
         # daemon (writes the ACL projection per finalized block). WAL lets the reader proceed during a
         # write; the busy timeout absorbs the brief writer lock instead of raising SQLITE_BUSY.
@@ -1552,10 +1580,22 @@ class SqliteRepository:
             f"SELECT {self._FACT_COLS} FROM paths WHERE book_uuid = ? ORDER BY path", (book_uuid,))}
 
     def root_kuri(self, book_uuid: str) -> Optional[str]:
-        row = self._conn.execute(
-            "SELECT root_kuri FROM books WHERE book_uuid = ?", (book_uuid,)
-        ).fetchone()
+        with self._roots_lock:
+            row = self._conn.execute(
+                "SELECT root_kuri FROM books WHERE book_uuid = ?", (book_uuid,)
+            ).fetchone()
         return row[0] if row else None
+
+    def root_kuris(self, book_uuids):
+        asked, out = list(dict.fromkeys(str(b) for b in book_uuids)), {}
+        for i in range(0, len(asked), 500):             # SQLite allows 999 variables in an older build
+            some = asked[i:i + 500]
+            with self._roots_lock:
+                rows = self._conn.execute(
+                    f"SELECT book_uuid, root_kuri FROM books WHERE book_uuid IN ({','.join('?' * len(some))})",
+                    some).fetchall()
+            out.update((b, r) for b, r in rows if r is not None)
+        return out
 
     def set_root(self, book_uuid: str, root_kuri: str) -> None:
         with self._conn:

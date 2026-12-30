@@ -176,6 +176,31 @@ def envelope_actions(item: dict, *, my_books: list, my_address: str) -> list:
     return out
 
 
+def mail_state_ok(state: Any) -> bool:
+    """Whether `mailbox-state.json` holds what this module writes there."""
+    return (isinstance(state, dict) and isinstance(state.get("cache") or {}, dict)
+            and all(isinstance(state.get(k) or [], list) for k in ("listing", "seen", "applied"))
+            and all(isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("lane", "path", "uuid"))
+                    for e in state.get("listing") or [])
+            and all(isinstance(m, dict) for m in (state.get("cache") or {}).values())
+            and all(isinstance(k, str) for n in ("seen", "applied") for k in state.get(n) or []))
+
+
+def sound_mail_state(state: Any) -> dict:
+    """The state without what is damaged in it, which is read again. What the person has read, and what the room has done,
+    can be read nowhere else: every good entry of those is kept."""
+    if mail_state_ok(state):
+        return state
+    if not isinstance(state, dict):
+        return {}
+    out = {k: v for k, v in state.items() if k not in ("cache", "listing", "walked_root", "every_page")}
+    for k in ("seen", "applied"):
+        out[k] = [x for x in state[k] if isinstance(x, str)] if isinstance(state.get(k), list) else []
+    cache = state.get("cache")
+    out["cache"] = {k: v for k, v in cache.items() if isinstance(v, dict)} if isinstance(cache, dict) else {}
+    return out
+
+
 class MailboxService:
     def __init__(self, books: BookService, browse: BrowseService,
                  on_namespace_reply: Optional[Callable[[str], Any]] = None):
@@ -196,9 +221,10 @@ class MailboxService:
     def _load(self, archive: str) -> dict:
         try:
             with open(self._state_path(archive), encoding="utf-8") as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
+                state = json.load(f)
+        except (FileNotFoundError, ValueError):
             return {}
+        return sound_mail_state(state)
 
     def _save(self, archive: str, state: dict) -> None:
         from content.keyring import atomic_write_text
@@ -263,9 +289,8 @@ class MailboxService:
     def _walk(self, archive: str, book: str) -> tuple[list[dict], list[str]]:
         """Every envelope in the three lanes, and the listings that FAILED.
 
-        A lane the book has never received lists as empty, and an index that refused or timed out ALSO
-        raises `JoinError` — telling them apart is the difference between "there is nothing" and "we
-        could not look". A truncated walk stamped as complete is invisible until the root moves again,
+        A lane the book has never received lists as empty; a listing that RAISES is one we could not look
+        at, whatever its words are (a page that is no listing too), never "there is nothing". A truncated walk stamped as complete is invisible until the root moves again,
         so the failures come back with the listing and the caller declines to remember it."""
         rc = self._rc()
         failed: list[str] = []
@@ -274,11 +299,7 @@ class MailboxService:
             try:
                 return self.browse.list_all(archive, book, folder)
             except JoinError as e:
-                msg = str(e)
-                # the listing names the two cases differently: an unreachable/refusing index says so,
-                # while a folder the book simply does not have resolves to an empty listing
-                if "unreachable" in msg or "refused" in msg or "does not serve" in msg:
-                    failed.append(f"{folder}: {msg}")
+                failed.append(f"{folder}: {e}")
                 return []
 
         out: list[dict] = []
@@ -345,12 +366,13 @@ class MailboxService:
             out.append({**payload, "path": path, "kuri": e.get("kuri")})
         return out
 
-    def delivered_services(self, archive: str, code_books=None) -> list:
+    def delivered_services(self, archive: str, code_books=None, unread: Optional[list] = None) -> list:
         """The delivered service copies for the namespace page and the book row (namespaces design §4, §6 PR 3), one
         per path, narrowed and safe to draw: no filter on who asked for the deploy (every actant gets a copy), and
         no seat check either: the namespace service shows a copy only under a book the person holds an actant seat
         over (`NamespaceService.services_for`). Status is the custodian's INTENT as of the copy's last change
-        (`delivered_at`), never health. `code_books` (a set of uuids) limits the read to those books' copies."""
+        (`delivered_at`), never health. `code_books` (a set of uuids) limits the read to those books' copies.
+        A copy that could not be opened is left out, and its path is added to `unread` when the caller gives one."""
         import content.correspondence as corr
         from content.keywrap import KeyUnwrapError
         rc = self._rc()
@@ -366,6 +388,8 @@ class MailboxService:
         out = []
         for rec in self._delivered(archive, list_fn, kl, rc, corr, KeyUnwrapError, code_books):
             if rec.get("unreadable"):
+                if unread is not None:
+                    unread.append(rec["path"])
                 continue
             segs = [x for x in str(rec["path"]).split("/") if x]
             # /deployments/<project>/<code_book>[/<service>]/service.yobj
@@ -374,6 +398,7 @@ class MailboxService:
             out.append({"code_book": str(rec.get("code_book") or ""), "project_uuid": rec.get("project_uuid"),
                         "service": str(name) if name else None, "status": str(rec.get("status") or "unknown")[:40],
                         "endpoint": ep if isinstance(ep, str) and re.match(r"https?://", ep) else None,
+                        "provider_ref": rec.get("provider_ref") if isinstance(rec.get("provider_ref"), str) else None,
                         "last_change": rec.get("delivered_at"), "path": rec["path"]})
         return out
 
@@ -560,14 +585,18 @@ class MailboxService:
             before = (state.get("listing"), state.get("walked_root"))
         failed: list = []
         named_namespace = False
-        if force or root is None or root != walked_root or not listing:
-            listing, failed = self._walk(archive, pb["book"]) if root else ([], [])
+        # without the book's version there is nothing to walk, and a walk that failed in part saw a part: what was listed
+        # before stands until a whole walk says otherwise
+        if root and (force or root != walked_root or not listing):
+            found, failed = self._walk(archive, pb["book"])
+            paths = {e.get("path") for e in found}
+            listing = found + [e for e in listing if e.get("path") not in paths] if failed else found
         items = []
         for e in listing:
             k = e.get("kuri")
             # a row cached under an OLDER summary shape is re-read: same bytes, better reading
-            stale = cache.pop(k, None) if k and (cache.get(k) or {}).get("_v") != SUMMARY_VERSION else None
-            if k and k not in cache:
+            stale = cache.pop(k, None) if root and k and (cache.get(k) or {}).get("_v") != SUMMARY_VERSION else None
+            if root and k and k not in cache:            # with no root the archive is not answering: nothing is opened either
                 try:
                     cache[k] = self._summary(self.open_item(archive, e["lane"], k, e["path"]))
                     if cache[k].get("namespace") or cache[k].get("design"):

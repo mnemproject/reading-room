@@ -42,6 +42,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+from . import chain_batch
 from .lifecycle import change_of, is_archived, namespace_state, trusted_child, under
 
 UNSORTED = "(unsorted)"
@@ -241,6 +242,8 @@ class NamespaceService:
             new = [c for c in mine if c not in settled]
             todo = [c for c in mine if c in settled and (c in namespaces or c in known_ns)] + new[:SEATED_MAX]
             left = len(new) - len(new[:SEATED_MAX])
+            chain_batch.bring(reader, "seated", new[:SEATED_MAX], [c for c in todo if c in settled])
+            start = self._clock()       # a batch that stalled must not use up the time of the reads that would say so
             for i, ch in enumerate(todo):
                 if self._clock() - start > SEATED_SECONDS:
                     left += len(todo) - i
@@ -289,6 +292,10 @@ class NamespaceService:
             except Exception as exc:  # noqa: BLE001 — a read that cannot be made is a reason, never "no namespace"
                 return unread(f"could not ask the chain whether it has namespaces: {type(exc).__name__}: {exc}")
             got, failed = {}, {}
+            if supported:                       # many channels in one question; what it does not bring is asked below
+                reader = chain_batch.of(reader)
+                chain_batch.bring(reader, "places", {*channels, *told})
+                chain_batch.bring(reader, "kinds", {*channels, *namespaces_also, *told})
             for ch in channels:
                 try:
                     got[ch] = [int(a) for a in reader.namespace_ancestors(ch)]
@@ -337,7 +344,9 @@ class NamespaceService:
             members: dict = {}
             if callable(getattr(reader, "channel_actants", None)) and callable(getattr(reader, "channel_listeners",
                                                                                      None)):
-                for ch in sorted(set(channels) | set(got) | {c for chain in got.values() for c in chain}):
+                everyone = set(channels) | set(got) | {c for chain in got.values() for c in chain}
+                chain_batch.bring(reader, "people", everyone)
+                for ch in sorted(everyone):
                     try:
                         members[ch] = {"actants": set(reader.channel_actants(ch)),
                                        "listeners": set(reader.channel_listeners(ch))}
